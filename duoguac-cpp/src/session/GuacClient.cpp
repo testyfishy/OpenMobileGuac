@@ -102,9 +102,10 @@ void GuacClient::setSendCallback(SendCallback callback)
 void GuacClient::setAudioMuted(bool muted)
 {
     audioMuted_ = muted;
-    for (auto it = audioPlayers_.begin(); it != audioPlayers_.end(); ++it) {
-        if (it.value()) {
-            it.value()->setMuted(muted);
+    for (auto& [streamId, player] : audioPlayers_) {
+        Q_UNUSED(streamId);
+        if (player) {
+            player->setMuted(muted);
         }
     }
 }
@@ -300,8 +301,8 @@ void GuacClient::processInstruction(const GuacInstruction& instruction)
         const QByteArray decoded = QByteArray::fromBase64(argAt(args, 1).toLatin1());
         if (it->kind == IncomingStream::Kind::Audio) {
             auto playerIt = audioPlayers_.find(streamIdx);
-            if (playerIt != audioPlayers_.end() && playerIt.value()) {
-                playerIt.value()->writePcm(decoded);
+            if (playerIt != audioPlayers_.end() && playerIt->second) {
+                playerIt->second->writePcm(decoded);
             }
         } else {
             it->buffer.append(decoded);
@@ -339,7 +340,7 @@ void GuacClient::processInstruction(const GuacInstruction& instruction)
             emit argumentValueReceived(finished.name, QString::fromUtf8(finished.buffer));
             break;
         case IncomingStream::Kind::Audio:
-            audioPlayers_.remove(streamIdx);
+            audioPlayers_.erase(streamIdx);
             break;
         }
         return;
@@ -349,9 +350,10 @@ void GuacClient::processInstruction(const GuacInstruction& instruction)
         const qint64 timestamp = argAt(args, 0).toLongLong();
         const int frames = argInt(args, 1, 0);
         display_.flush(timestamp, frames, [this, timestamp]() {
-            for (auto it = audioPlayers_.begin(); it != audioPlayers_.end(); ++it) {
-                if (it.value()) {
-                    it.value()->sync();
+            for (auto& [streamId, player] : audioPlayers_) {
+                Q_UNUSED(streamId);
+                if (player) {
+                    player->sync();
                 }
             }
             if (timestamp != lastSyncedTimestamp_) {
@@ -624,7 +626,7 @@ void GuacClient::processInstruction(const GuacInstruction& instruction)
             return;
         }
         player->setMuted(audioMuted_);
-        audioPlayers_.insert(streamIdx, std::move(player));
+        audioPlayers_[streamIdx] = std::move(player);
         IncomingStream stream;
         stream.kind = IncomingStream::Kind::Audio;
         stream.mimetype = mime;

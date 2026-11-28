@@ -26,7 +26,7 @@ GuacLayer& GuacDisplay::ensureLayer(int index)
 {
     auto it = layers_.find(index);
     if (it != layers_.end()) {
-        return *it.value();
+        return *it->second;
     }
 
     const bool isBuffer = index < 0;
@@ -43,14 +43,14 @@ GuacLayer& GuacDisplay::ensureLayer(int index)
     }
 
     GuacLayer& ref = *created;
-    layers_.insert(index, std::move(created));
+    layers_.emplace(index, std::move(created));
     return ref;
 }
 
 const GuacLayer* GuacDisplay::layer(int index) const
 {
-    const auto it = layers_.constFind(index);
-    return (it != layers_.constEnd()) ? it.value().get() : nullptr;
+    const auto it = layers_.find(index);
+    return (it != layers_.end()) ? it->second.get() : nullptr;
 }
 
 void GuacDisplay::scheduleTask(
@@ -409,7 +409,7 @@ void GuacDisplay::disposeLayer(int layerIndex)
         return;
     }
     scheduleTask([this, layerIndex]() {
-        layers_.remove(layerIndex);
+        layers_.erase(layerIndex);
     });
 }
 
@@ -453,8 +453,8 @@ QImage GuacDisplay::renderComposite() const
     }
 
     bool hasVisibleChildren = false;
-    for (auto it = layers_.cbegin(); it != layers_.cend(); ++it) {
-        if (it.key() > 0 && it.value()->parentIndex >= 0 && it.value()->alpha > 0) {
+    for (const auto& [idx, ptr] : layers_) {
+        if (idx > 0 && ptr->parentIndex >= 0 && ptr->alpha > 0) {
             hasVisibleChildren = true;
             break;
         }
@@ -504,9 +504,9 @@ void GuacDisplay::compositeLayerRecursive(
         const GuacLayer* ptr;
     };
     QVector<ChildEntry> children;
-    for (auto it = layers_.cbegin(); it != layers_.cend(); ++it) {
-        if (it.key() > 0 && it.value()->parentIndex == currentIndex) {
-            children.append({it.key(), it.value().get()});
+    for (const auto& [idx, ptr] : layers_) {
+        if (idx > 0 && ptr->parentIndex == currentIndex) {
+            children.append({idx, ptr.get()});
         }
     }
 

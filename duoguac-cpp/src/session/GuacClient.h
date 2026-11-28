@@ -19,6 +19,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <unordered_map>
 
 namespace duoguac {
 
@@ -113,8 +114,8 @@ private:
     qint64 lastSyncedTimestamp_ = -1;
 
     QHash<int, IncomingStream> incomingStreams_;
-    QHash<int, std::unique_ptr<GuacAudioPlayer>> audioPlayers_;
-    QHash<int, std::unique_ptr<GuacParser>> nestedParsers_;
+    std::unordered_map<int, std::unique_ptr<GuacAudioPlayer>> audioPlayers_;
+    std::unordered_map<int, std::unique_ptr<GuacParser>> nestedParsers_;
     QSet<int> activeOutputStreams_;
 };
 

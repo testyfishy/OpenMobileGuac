@@ -2,7 +2,6 @@
 
 #include "session/GuacLayer.h"
 
-#include <QHash>
 #include <QImage>
 #include <QObject>
 #include <QPoint>
@@ -12,6 +11,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <unordered_map>
 
 namespace duoguac {
 
@@ -175,7 +175,7 @@ private:
         int layerIndex,
         qreal inheritedAlpha) const;
 
-    QHash<int, std::unique_ptr<GuacLayer>> layers_;
+    std::unordered_map<int, std::unique_ptr<GuacLayer>> layers_;
     QSize displaySize_;
     quint64 nextCreationOrder_ = 1;
 
