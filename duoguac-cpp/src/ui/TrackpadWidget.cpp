@@ -26,13 +26,14 @@ constexpr qreal kScrollStepPx = 28.0;
 
 class TrackpadWidget::PadSurface : public QWidget {
 public:
-    explicit PadSurface(TrackpadWidget* owner)
+    explicit PadSurface(TrackpadWidget* owner, bool compact = false)
         : QWidget(owner)
         , owner_(owner)
+        , compact_(compact)
     {
         setAttribute(Qt::WA_AcceptTouchEvents, true);
         setFocusPolicy(Qt::NoFocus);
-        setMinimumHeight(140);
+        setMinimumHeight(compact_ ? 110 : 140);
     }
 
 protected:
@@ -42,19 +43,20 @@ protected:
         p.setRenderHint(QPainter::Antialiasing, true);
         p.fillRect(rect(), QColor(18, 22, 29));
 
-        const QRectF r = QRectF(rect()).adjusted(4.0, 4.0, -4.0, -4.0);
+        const qreal inset = compact_ ? 2.0 : 4.0;
+        const QRectF r = QRectF(rect()).adjusted(inset, inset, -inset, -inset);
         p.setPen(QPen(QColor(49, 58, 75), 1.5));
         p.setBrush(QColor(22, 27, 36));
         p.drawRoundedRect(r, 10.0, 10.0);
 
         p.setPen(QColor(110, 124, 148));
         QFont f = font();
-        f.setPointSize(10);
+        f.setPointSize(compact_ ? 9 : 10);
         p.setFont(f);
-        p.drawText(
-            r,
-            Qt::AlignCenter,
-            QStringLiteral("Trackpad\n1-finger move / tap=Left   •   2-finger tap=Right / drag=Scroll"));
+        const QString hint = compact_
+            ? QStringLiteral("Trackpad\n1-finger move/tap • 2-finger tap/scroll")
+            : QStringLiteral("Trackpad\n1-finger move / tap=Left   •   2-finger tap=Right / drag=Scroll");
+        p.drawText(r.adjusted(8.0, 8.0, -8.0, -8.0), Qt::AlignCenter | Qt::TextWordWrap, hint);
     }
 
     bool event(QEvent* ev) override
@@ -177,6 +179,7 @@ private:
     }
 
     TrackpadWidget* owner_ = nullptr;
+    bool compact_ = false;
     QElapsedTimer timer_;
     bool touchActive_ = false;
     bool moved_ = false;
@@ -190,23 +193,25 @@ private:
     QPointF lastMousePos_;
 };
 
-TrackpadWidget::TrackpadWidget(QWidget* parent)
+TrackpadWidget::TrackpadWidget(QWidget* parent, bool compact)
     : QWidget(parent)
 {
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(6, 4, 6, 6);
-    root->setSpacing(6);
+    root->setContentsMargins(compact ? 2 : 6, 4, compact ? 2 : 6, 6);
+    root->setSpacing(5);
 
-    surface_ = new PadSurface(this);
+    surface_ = new PadSurface(this, compact);
     root->addWidget(surface_, 1);
 
-    auto* btnRow = new QHBoxLayout();
-    btnRow->setSpacing(6);
+    const int primaryHeight = compact ? 36 : 42;
+    auto* btnRow1 = new QHBoxLayout();
+    btnRow1->setSpacing(5);
 
     auto makeHoldButton = [&](const QString& label, int buttonBit) {
         auto* btn = new QPushButton(label, this);
         btn->setFocusPolicy(Qt::NoFocus);
-        btn->setMinimumHeight(38);
+        btn->setMinimumWidth(0);
+        btn->setMinimumHeight(primaryHeight);
         connect(btn, &QPushButton::pressed, this, [this, buttonBit]() {
             emit mouseButtonChanged(buttonBit, true);
         });
@@ -216,46 +221,63 @@ TrackpadWidget::TrackpadWidget(QWidget* parent)
         return btn;
     };
 
-    btnRow->addWidget(makeHoldButton(QStringLiteral("Left"), 1), 2);
+    btnRow1->addWidget(makeHoldButton(QStringLiteral("Left"), 1), 3);
 
     dragLockButton_ = new QPushButton(QStringLiteral("Drag Lock"), this);
     dragLockButton_->setFocusPolicy(Qt::NoFocus);
     dragLockButton_->setCheckable(true);
-    dragLockButton_->setMinimumHeight(38);
+    dragLockButton_->setMinimumWidth(0);
+    dragLockButton_->setMinimumHeight(primaryHeight);
     connect(dragLockButton_, &QPushButton::toggled, this, [this](bool checked) {
         setDragLocked(checked);
     });
-    btnRow->addWidget(dragLockButton_, 2);
+    btnRow1->addWidget(dragLockButton_, 2);
 
-    btnRow->addWidget(makeHoldButton(QStringLiteral("Middle"), 2), 1);
-    btnRow->addWidget(makeHoldButton(QStringLiteral("Right"), 4), 2);
+    btnRow1->addWidget(makeHoldButton(QStringLiteral("Middle"), 2), 1);
+    btnRow1->addWidget(makeHoldButton(QStringLiteral("Right"), 4), 3);
+    root->addLayout(btnRow1);
+
+    auto* btnRow2 = new QHBoxLayout();
+    btnRow2->setSpacing(5);
 
     auto* scrUp = new QPushButton(QStringLiteral("Scr ↑"), this);
     scrUp->setFocusPolicy(Qt::NoFocus);
-    scrUp->setMinimumHeight(38);
+    scrUp->setMinimumWidth(0);
+    scrUp->setMinimumHeight(32);
     connect(scrUp, &QPushButton::clicked, this, [this]() { emit wheelScroll(1); });
-    btnRow->addWidget(scrUp, 1);
+    btnRow2->addWidget(scrUp, 1);
 
     auto* scrDn = new QPushButton(QStringLiteral("Scr ↓"), this);
     scrDn->setFocusPolicy(Qt::NoFocus);
-    scrDn->setMinimumHeight(38);
+    scrDn->setMinimumWidth(0);
+    scrDn->setMinimumHeight(32);
     connect(scrDn, &QPushButton::clicked, this, [this]() { emit wheelScroll(-1); });
-    btnRow->addWidget(scrDn, 1);
+    btnRow2->addWidget(scrDn, 1);
 
     auto* speedLbl = new QLabel(QStringLiteral("Speed"), this);
-    btnRow->addWidget(speedLbl);
+    btnRow2->addWidget(speedLbl);
 
     speedSlider_ = new QSlider(Qt::Horizontal, this);
     speedSlider_->setFocusPolicy(Qt::NoFocus);
+    speedSlider_->setMinimumWidth(60);
+    speedSlider_->setMinimumHeight(32);
     speedSlider_->setRange(5, 30);
     speedSlider_->setValue(14);
-    speedSlider_->setMaximumWidth(120);
+    btnRow2->addWidget(speedSlider_, 2);
+
+    speedValueLabel_ = new QLabel(QStringLiteral("1.4x"), this);
+    speedValueLabel_->setMinimumWidth(34);
+    speedValueLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    btnRow2->addWidget(speedValueLabel_);
+
     connect(speedSlider_, &QSlider::valueChanged, this, [this](int val) {
         sensitivity_ = static_cast<qreal>(val) / 10.0;
+        if (speedValueLabel_ != nullptr) {
+            speedValueLabel_->setText(QString::number(sensitivity_, 'f', 1) + QLatin1Char('x'));
+        }
     });
-    btnRow->addWidget(speedSlider_);
 
-    root->addLayout(btnRow);
+    root->addLayout(btnRow2);
 }
 
 void TrackpadWidget::setSensitivity(qreal sensitivity)
@@ -263,6 +285,9 @@ void TrackpadWidget::setSensitivity(qreal sensitivity)
     sensitivity_ = std::clamp(sensitivity, 0.5, 3.0);
     if (speedSlider_ != nullptr) {
         speedSlider_->setValue(static_cast<int>(std::round(sensitivity_ * 10.0)));
+    }
+    if (speedValueLabel_ != nullptr) {
+        speedValueLabel_->setText(QString::number(sensitivity_, 'f', 1) + QLatin1Char('x'));
     }
 }
 

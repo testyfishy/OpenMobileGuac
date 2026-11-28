@@ -44,9 +44,11 @@ public:
         QWidget* parent = nullptr);
 
     void setScreenInfoProvider(ScreenInfoProvider provider);
+    void selectTabByName(const QString& tabName);
 
 signals:
     void swapScreensRequested();
+    void quitRequested();
 
 private:
     void buildUi();

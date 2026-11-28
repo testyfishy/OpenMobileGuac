@@ -56,6 +56,7 @@ duoguac
 - `--swap-screens` — Swap top and bottom display assignments
 - `--windowed` — Run dual windows in normal decorated windows instead of fullscreen
 - `--top-screen <name>` / `--bottom-screen <name>` — Override screen selection by Qt connector name (e.g. `DSI-1`, `DP-1`)
+- `--tab <name>` — Open a specific bottom-screen tab at startup (`keyboard`, `trackpad`, `split`, `clipboard`, `servers`)
 
 ### Manual Build & Tests
 ```sh

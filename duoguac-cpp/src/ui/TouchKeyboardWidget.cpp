@@ -254,6 +254,7 @@ QPushButton* TouchKeyboardWidget::makeKeyButton(const QString& text, const QStri
     auto* btn = new QPushButton(escapeButtonText(text), this);
     btn->setFocusPolicy(Qt::NoFocus);
     btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    btn->setMinimumWidth(0);
     btn->setMinimumHeight(34);
     if (!role.isEmpty()) {
         btn->setProperty("keyRole", role);
@@ -275,8 +276,8 @@ void TouchKeyboardWidget::buildUi()
         "  padding: 2px 4px;"
         "}"
         "QPushButton:pressed { background-color: #3a465e; }"
-        "QPushButton[keyRole=\"util\"] { background-color: #1c222e; color: #b7c3d6; font-size: 12px; }"
-        "QPushButton[keyRole=\"macro\"] { background-color: #243044; color: #9fc5ff; font-size: 11px; }"
+        "QPushButton[keyRole=\"util\"] { background-color: #1c222e; color: #b7c3d6; font-size: 12px; padding: 2px 2px; }"
+        "QPushButton[keyRole=\"macro\"] { background-color: #243044; color: #9fc5ff; font-size: 11px; padding: 2px 2px; }"
         "QPushButton[modState=\"once\"] { background-color: #2b4c7e; border-color: #5b9bff; color: #ffffff; }"
         "QPushButton[modState=\"locked\"] { background-color: #1d6fe8; border-color: #93c5fd; color: #ffffff; }"));
 
@@ -296,7 +297,6 @@ void TouchKeyboardWidget::buildUi()
     };
 
     addNamedBtn(utilRow, QStringLiteral("Esc"), keysym::Escape);
-    addNamedBtn(utilRow, QStringLiteral("Tab"), keysym::Tab);
 
     fnButton_ = makeKeyButton(QStringLiteral("Fn"), QStringLiteral("util"));
     connect(fnButton_, &QPushButton::clicked, this, [this]() { setFnActive(!fnActive_); });
@@ -315,7 +315,7 @@ void TouchKeyboardWidget::buildUi()
         connect(btn, &QPushButton::clicked, this, [this, ctrl, alt, shift, super, ks]() {
             triggerCombo(ctrl, alt, shift, super, ks);
         });
-        utilRow->addWidget(btn, 1);
+        utilRow->addWidget(btn, 2);
     };
 
     addMacroBtn(QStringLiteral("C+A+Del"), true, true, false, false, keysym::Delete);
