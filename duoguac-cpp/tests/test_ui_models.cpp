@@ -1,9 +1,13 @@
+#include "ui/ControlDeckWidget.h"
 #include "ui/DualScreenManager.h"
+#include "ui/SessionManager.h"
 #include "ui/TouchKeyboardWidget.h"
 #include "ui/TrackpadWidget.h"
 #include "ui/ViewportModel.h"
 
 #include <QSignalSpy>
+#include <QStandardPaths>
+#include <QTabWidget>
 #include <QtTest/QTest>
 
 using namespace duoguac;
@@ -142,6 +146,37 @@ private slots:
         QVERIFY(!pad.isDragLocked());
         QCOMPARE(btnSpy.count(), 2);
         QCOMPARE(btnSpy.at(1).at(1).toBool(), false);
+    }
+
+    void compactTrackpadAndTabSelection()
+    {
+        TrackpadWidget compactPad(nullptr, true);
+        QCOMPARE(compactPad.sensitivity(), 1.4);
+        compactPad.setSensitivity(2.2);
+        QCOMPARE(compactPad.sensitivity(), 2.2);
+        compactPad.setDragLocked(true);
+        QVERIFY(compactPad.isDragLocked());
+
+        QStandardPaths::setTestModeEnabled(true);
+        SessionManager session;
+        ControlDeckWidget deck(&session, nullptr);
+        auto* tabs = deck.findChild<QTabWidget*>();
+        QVERIFY(tabs != nullptr);
+
+        deck.selectTabByName(QStringLiteral("keyboard"));
+        QCOMPARE(tabs->currentIndex(), 0);
+        deck.selectTabByName(QStringLiteral("TrackPad"));
+        QCOMPARE(tabs->currentIndex(), 1);
+        deck.selectTabByName(QStringLiteral("SPLIT"));
+        QCOMPARE(tabs->currentIndex(), 2);
+        deck.selectTabByName(QStringLiteral("clipboard"));
+        QCOMPARE(tabs->currentIndex(), 3);
+        deck.selectTabByName(QStringLiteral("Macros"));
+        QCOMPARE(tabs->currentIndex(), 3);
+        deck.selectTabByName(QStringLiteral("Servers"));
+        QCOMPARE(tabs->currentIndex(), 4);
+        deck.selectTabByName(QStringLiteral("nonexistent"));
+        QCOMPARE(tabs->currentIndex(), 4);
     }
 };
 

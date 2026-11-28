@@ -35,12 +35,17 @@ int main(int argc, char* argv[])
         QStringLiteral("bottom-screen"),
         QStringLiteral("Override bottom display by Qt screen name (e.g. DP-1)."),
         QStringLiteral("name"));
+    const QCommandLineOption tabOpt(
+        QStringLiteral("tab"),
+        QStringLiteral("Initial bottom-screen tab (keyboard, trackpad, split, clipboard, servers)."),
+        QStringLiteral("name"));
 
     parser.addOption(singleOpt);
     parser.addOption(swapOpt);
     parser.addOption(windowedOpt);
     parser.addOption(topOpt);
     parser.addOption(bottomOpt);
+    parser.addOption(tabOpt);
     parser.process(app);
 
     duoguac::DualScreenManager::Options opts;
@@ -49,6 +54,7 @@ int main(int argc, char* argv[])
     opts.windowed = parser.isSet(windowedOpt);
     opts.topScreenName = parser.value(topOpt);
     opts.bottomScreenName = parser.value(bottomOpt);
+    opts.initialTab = parser.value(tabOpt);
 
     duoguac::SessionManager session;
     duoguac::DualScreenManager manager(&session, opts);

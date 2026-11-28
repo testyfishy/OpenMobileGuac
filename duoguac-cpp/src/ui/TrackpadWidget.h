@@ -5,6 +5,8 @@
 #include <QSlider>
 #include <QWidget>
 
+class QLabel;
+
 namespace duoguac {
 
 /**
@@ -21,7 +23,7 @@ class TrackpadWidget : public QWidget {
     Q_OBJECT
 
 public:
-    explicit TrackpadWidget(QWidget* parent = nullptr);
+    explicit TrackpadWidget(QWidget* parent = nullptr, bool compact = false);
 
     void setSensitivity(qreal sensitivity);
     [[nodiscard]] qreal sensitivity() const noexcept { return sensitivity_; }
@@ -51,6 +53,7 @@ private:
     PadSurface* surface_ = nullptr;
     QPushButton* dragLockButton_ = nullptr;
     QSlider* speedSlider_ = nullptr;
+    QLabel* speedValueLabel_ = nullptr;
 };
 
 } // namespace duoguac

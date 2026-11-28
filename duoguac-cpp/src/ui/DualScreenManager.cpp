@@ -75,6 +75,11 @@ DualScreenManager::DualScreenManager(
     connect(displayWidget_, &RemoteDisplayWidget::mouseInput, session_, &SessionManager::sendPointerAbsolute);
     connect(displayWidget_, &RemoteDisplayWidget::keyInput, session_, &SessionManager::sendKeyEvent);
     connect(controlDeck_, &ControlDeckWidget::swapScreensRequested, this, &DualScreenManager::swapScreens);
+    connect(controlDeck_, &ControlDeckWidget::quitRequested, this, &DualScreenManager::requestQuit);
+
+    if (!options_.initialTab.isEmpty()) {
+        controlDeck_->selectTabByName(options_.initialTab);
+    }
 
     connect(
         session_,
@@ -205,6 +210,8 @@ void DualScreenManager::applyLayout()
 
         topWindow_ = std::make_unique<QWidget>();
         topWindow_->setWindowTitle(QStringLiteral("DuoGuac Display"));
+        topWindow_->setAttribute(Qt::WA_StyledBackground, true);
+        topWindow_->setStyleSheet(QStringLiteral("background-color: #000000;"));
         topWindow_->installEventFilter(this);
         auto* topLayout = new QVBoxLayout(topWindow_.get());
         topLayout->setContentsMargins(0, 0, 0, 0);
@@ -213,6 +220,8 @@ void DualScreenManager::applyLayout()
 
         bottomWindow_ = std::make_unique<QWidget>();
         bottomWindow_->setWindowTitle(QStringLiteral("DuoGuac Controls"));
+        bottomWindow_->setAttribute(Qt::WA_StyledBackground, true);
+        bottomWindow_->setStyleSheet(QStringLiteral("background-color: #141820;"));
         bottomWindow_->installEventFilter(this);
         auto* bottomLayout = new QVBoxLayout(bottomWindow_.get());
         bottomLayout->setContentsMargins(0, 0, 0, 0);
@@ -244,6 +253,8 @@ void DualScreenManager::applyLayout()
 
     singleWindow_ = std::make_unique<QWidget>();
     singleWindow_->setWindowTitle(QStringLiteral("DuoGuac"));
+    singleWindow_->setAttribute(Qt::WA_StyledBackground, true);
+    singleWindow_->setStyleSheet(QStringLiteral("background-color: #141820;"));
     singleWindow_->installEventFilter(this);
     auto* root = new QVBoxLayout(singleWindow_.get());
     root->setContentsMargins(0, 0, 0, 0);
@@ -259,15 +270,23 @@ void DualScreenManager::applyLayout()
     singleWindow_->show();
 }
 
+void DualScreenManager::requestQuit()
+{
+    if (shuttingDown_) {
+        return;
+    }
+    shuttingDown_ = true;
+    if (session_ != nullptr) {
+        session_->disconnectSession();
+    }
+    qApp->quit();
+}
+
 bool DualScreenManager::eventFilter(QObject* watched, QEvent* event)
 {
     if (!shuttingDown_ && event->type() == QEvent::Close
         && (watched == topWindow_.get() || watched == bottomWindow_.get() || watched == singleWindow_.get())) {
-        shuttingDown_ = true;
-        if (session_ != nullptr) {
-            session_->disconnectSession();
-        }
-        qApp->quit();
+        requestQuit();
     }
     return QObject::eventFilter(watched, event);
 }

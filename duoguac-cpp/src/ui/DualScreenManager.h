@@ -46,6 +46,7 @@ public:
         bool windowed = false;
         QString topScreenName;
         QString bottomScreenName;
+        QString initialTab;
     };
 
     DualScreenManager(SessionManager* session, const Options& options, QObject* parent = nullptr);
@@ -68,6 +69,7 @@ protected:
 private:
     void applyLayout();
     void tearDownWindows();
+    void requestQuit();
     QScreen* screenAtIndex(int index) const;
     int findScreenIndexByName(const QString& name) const;
 

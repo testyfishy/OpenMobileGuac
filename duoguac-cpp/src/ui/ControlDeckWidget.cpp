@@ -23,6 +23,7 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSizePolicy>
 #include <QSplitter>
 #include <QTabWidget>
 #include <QTreeWidget>
@@ -40,7 +41,16 @@ QPushButton* makeBarButton(const QString& text, QWidget* parent, bool checkable 
     auto* btn = new QPushButton(text, parent);
     btn->setFocusPolicy(Qt::NoFocus);
     btn->setCheckable(checkable);
+    btn->setMinimumWidth(0);
     btn->setMinimumHeight(30);
+    return btn;
+}
+
+QPushButton* makeTopBarButton(const QString& text, QWidget* parent, bool checkable = false)
+{
+    QPushButton* btn = makeBarButton(text, parent, checkable);
+    btn->setProperty("barBtn", true);
+    btn->setMinimumHeight(28);
     return btn;
 }
 
@@ -125,17 +135,43 @@ void ControlDeckWidget::setScreenInfoProvider(ScreenInfoProvider provider)
     screenInfoProvider_ = std::move(provider);
 }
 
+void ControlDeckWidget::selectTabByName(const QString& tabName)
+{
+    if (tabs_ == nullptr) {
+        return;
+    }
+    const QString key = tabName.trimmed().toLower();
+    if (key == QLatin1String("keyboard")) {
+        tabs_->setCurrentIndex(0);
+    } else if (key == QLatin1String("trackpad")) {
+        tabs_->setCurrentIndex(1);
+    } else if (key == QLatin1String("split")) {
+        tabs_->setCurrentIndex(2);
+    } else if (key == QLatin1String("clipboard") || key == QLatin1String("macros")) {
+        tabs_->setCurrentIndex(3);
+    } else if (key == QLatin1String("servers")) {
+        tabs_->setCurrentIndex(4);
+    }
+}
+
 void ControlDeckWidget::buildUi()
 {
+    setAttribute(Qt::WA_StyledBackground, true);
     setStyleSheet(QStringLiteral(
         "QWidget { background-color: #141820; color: #e5ebf5; }"
         "QTabWidget::pane { border: 1px solid #2a3140; background: #141820; }"
-        "QTabBar::tab { background: #1c222e; color: #b7c3d6; padding: 7px 14px; border: 1px solid #2a3140; border-bottom: none; border-top-left-radius: 6px; border-top-right-radius: 6px; margin-right: 2px; font-weight: 600; }"
+        "QTabBar::tab { background: #1c222e; color: #b7c3d6; padding: 6px 12px; border: 1px solid #2a3140; border-bottom: none; border-top-left-radius: 6px; border-top-right-radius: 6px; margin-right: 2px; font-weight: 600; }"
         "QTabBar::tab:selected { background: #263147; color: #ffffff; }"
         "QPushButton { background-color: #232936; color: #e6ecf5; border: 1px solid #323a4b; border-radius: 5px; padding: 4px 10px; font-weight: 600; }"
         "QPushButton:hover { background-color: #2c3445; }"
         "QPushButton:pressed { background-color: #3a465e; }"
         "QPushButton:checked { background-color: #1d6fe8; border-color: #93c5fd; color: #ffffff; }"
+        "QPushButton[barBtn=\"true\"] { padding: 3px 6px; font-size: 12px; }"
+        "QPushButton[splitBtn=\"true\"] { padding: 2px 3px; font-size: 12px; }"
+        "QPushButton[btnRole=\"accent\"] { background-color: #1f4f99; border-color: #4b86db; color: #ffffff; }"
+        "QPushButton[btnRole=\"danger\"] { background-color: #5c2329; border-color: #8f3b43; }"
+        "QPushButton[btnRole=\"danger\"]:disabled { background-color: #2a1c20; color: #7e686d; border-color: #452930; }"
+        "QPushButton[btnRole=\"exit\"] { background-color: #3a2630; border-color: #6b4252; color: #f0d7de; }"
         "QLineEdit, QPlainTextEdit, QListWidget, QTreeWidget { background-color: #1b202b; color: #eef3fb; border: 1px solid #323a4b; border-radius: 5px; }"));
 
     auto* root = new QVBoxLayout(this);
@@ -159,7 +195,7 @@ void ControlDeckWidget::buildUi()
     tabs_->addTab(keyboard_, QStringLiteral("Keyboard"));
     tabs_->addTab(trackpad_, QStringLiteral("Trackpad"));
     tabs_->addTab(buildSplitTab(), QStringLiteral("Split"));
-    tabs_->addTab(buildClipboardTab(), QStringLiteral("Clipboard & Macros"));
+    tabs_->addTab(buildClipboardTab(), QStringLiteral("Clipboard && Macros"));
     tabs_->addTab(buildServersTab(), QStringLiteral("Servers"));
 
     if (session_->profiles().isEmpty() || !session_->isLoggedIn()) {
@@ -174,14 +210,15 @@ QWidget* ControlDeckWidget::buildTopBar()
     auto* bar = new QWidget(this);
     auto* layout = new QHBoxLayout(bar);
     layout->setContentsMargins(2, 2, 2, 2);
-    layout->setSpacing(4);
+    layout->setSpacing(3);
 
     statusLabel_ = new QLabel(QStringLiteral("Disconnected"), bar);
-    statusLabel_->setMinimumWidth(140);
+    statusLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    statusLabel_->setMinimumWidth(80);
     statusLabel_->setStyleSheet(QStringLiteral("color: #9bb0cf; font-weight: 600; padding-left: 4px;"));
     layout->addWidget(statusLabel_, 1);
 
-    auto* fitBtn = makeBarButton(QStringLiteral("Fit"), bar);
+    auto* fitBtn = makeTopBarButton(QStringLiteral("Fit"), bar);
     connect(fitBtn, &QPushButton::clicked, this, [this]() {
         if (display_ != nullptr) {
             display_->setFitMode(ViewportModel::FitMode::FitScreen);
@@ -189,7 +226,7 @@ QWidget* ControlDeckWidget::buildTopBar()
     });
     layout->addWidget(fitBtn);
 
-    auto* fitWBtn = makeBarButton(QStringLiteral("Fit W"), bar);
+    auto* fitWBtn = makeTopBarButton(QStringLiteral("Fit W"), bar);
     connect(fitWBtn, &QPushButton::clicked, this, [this]() {
         if (display_ != nullptr) {
             display_->setFitMode(ViewportModel::FitMode::FitWidth);
@@ -197,7 +234,7 @@ QWidget* ControlDeckWidget::buildTopBar()
     });
     layout->addWidget(fitWBtn);
 
-    auto* oneToOneBtn = makeBarButton(QStringLiteral("1:1"), bar);
+    auto* oneToOneBtn = makeTopBarButton(QStringLiteral("1:1"), bar);
     connect(oneToOneBtn, &QPushButton::clicked, this, [this]() {
         if (display_ != nullptr) {
             display_->setFitMode(ViewportModel::FitMode::OneToOne);
@@ -205,7 +242,7 @@ QWidget* ControlDeckWidget::buildTopBar()
     });
     layout->addWidget(oneToOneBtn);
 
-    auto* zoomOutBtn = makeBarButton(QStringLiteral("-"), bar);
+    auto* zoomOutBtn = makeTopBarButton(QStringLiteral("-"), bar);
     connect(zoomOutBtn, &QPushButton::clicked, this, [this]() {
         if (display_ != nullptr) {
             display_->zoomBy(0.8);
@@ -213,7 +250,7 @@ QWidget* ControlDeckWidget::buildTopBar()
     });
     layout->addWidget(zoomOutBtn);
 
-    auto* zoomInBtn = makeBarButton(QStringLiteral("+"), bar);
+    auto* zoomInBtn = makeTopBarButton(QStringLiteral("+"), bar);
     connect(zoomInBtn, &QPushButton::clicked, this, [this]() {
         if (display_ != nullptr) {
             display_->zoomBy(1.25);
@@ -221,7 +258,7 @@ QWidget* ControlDeckWidget::buildTopBar()
     });
     layout->addWidget(zoomInBtn);
 
-    auto* resetZoomBtn = makeBarButton(QStringLiteral("Reset"), bar);
+    auto* resetZoomBtn = makeTopBarButton(QStringLiteral("Reset"), bar);
     connect(resetZoomBtn, &QPushButton::clicked, this, [this]() {
         if (display_ != nullptr) {
             display_->resetZoom();
@@ -229,11 +266,11 @@ QWidget* ControlDeckWidget::buildTopBar()
     });
     layout->addWidget(resetZoomBtn);
 
-    muteButton_ = makeBarButton(QStringLiteral("Mute"), bar, true);
+    muteButton_ = makeTopBarButton(QStringLiteral("Mute"), bar, true);
     connect(muteButton_, &QAbstractButton::toggled, session_, &SessionManager::setAudioMuted);
     layout->addWidget(muteButton_);
 
-    auto* pasteBtn = makeBarButton(QStringLiteral("Paste"), bar);
+    auto* pasteBtn = makeTopBarButton(QStringLiteral("Paste"), bar);
     connect(pasteBtn, &QPushButton::clicked, this, [this]() {
         if (const QClipboard* cb = QGuiApplication::clipboard()) {
             const QString text = cb->text();
@@ -244,15 +281,20 @@ QWidget* ControlDeckWidget::buildTopBar()
     });
     layout->addWidget(pasteBtn);
 
-    auto* swapBtn = makeBarButton(QStringLiteral("Swap"), bar);
+    auto* swapBtn = makeTopBarButton(QStringLiteral("Swap"), bar);
     connect(swapBtn, &QPushButton::clicked, this, &ControlDeckWidget::swapScreensRequested);
     layout->addWidget(swapBtn);
 
-    disconnectButton_ = makeBarButton(QStringLiteral("Disconnect"), bar);
+    disconnectButton_ = makeTopBarButton(QStringLiteral("Disconnect"), bar);
     disconnectButton_->setEnabled(false);
-    disconnectButton_->setStyleSheet(QStringLiteral("background-color: #5c2329; border-color: #8f3b43;"));
+    disconnectButton_->setProperty("btnRole", QStringLiteral("danger"));
     connect(disconnectButton_, &QPushButton::clicked, session_, &SessionManager::disconnectSession);
     layout->addWidget(disconnectButton_);
+
+    auto* exitBtn = makeTopBarButton(QStringLiteral("Exit"), bar);
+    exitBtn->setProperty("btnRole", QStringLiteral("exit"));
+    connect(exitBtn, &QPushButton::clicked, this, &ControlDeckWidget::quitRequested);
+    layout->addWidget(exitBtn);
 
     return bar;
 }
@@ -271,6 +313,7 @@ QWidget* ControlDeckWidget::buildSplitTab()
 
     auto addKey = [&](int r, int c, const QString& label, uint32_t ks, int rSpan = 1, int cSpan = 1) {
         auto* btn = makeBarButton(label, padPanel);
+        btn->setProperty("splitBtn", true);
         btn->setMinimumHeight(38);
         connect(btn, &QPushButton::clicked, this, [this, ks]() {
             session_->sendKeyEvent(true, ks);
@@ -280,6 +323,7 @@ QWidget* ControlDeckWidget::buildSplitTab()
     };
     auto addCombo = [&](int r, int c, const QString& label, bool ctrl, bool alt, bool shift, bool super, uint32_t ks, char32_t ch = 0) {
         auto* btn = makeBarButton(label, padPanel);
+        btn->setProperty("splitBtn", true);
         btn->setMinimumHeight(38);
         connect(btn, &QPushButton::clicked, this, [this, ctrl, alt, shift, super, ks, ch]() {
             session_->sendKeyEvents(buildChordEvents(ctrl, alt, shift, super, ks, ch));
@@ -309,7 +353,7 @@ QWidget* ControlDeckWidget::buildSplitTab()
 
     layout->addWidget(padPanel, 2);
 
-    splitTrackpad_ = new TrackpadWidget(container);
+    splitTrackpad_ = new TrackpadWidget(container, true);
     connect(splitTrackpad_, &TrackpadWidget::relativeMove, session_, &SessionManager::sendPointerDelta);
     connect(splitTrackpad_, &TrackpadWidget::mouseButtonChanged, session_, &SessionManager::sendMouseButton);
     connect(splitTrackpad_, &TrackpadWidget::mouseClick, session_, &SessionManager::sendMouseClick);
@@ -332,7 +376,9 @@ QWidget* ControlDeckWidget::buildClipboardTab()
     leftCol->addWidget(clipboardEdit_, 1);
 
     auto* clipBtns = new QHBoxLayout();
-    auto* pullBtn = makeBarButton(QStringLiteral("Pull OS Clipboard"), container);
+    clipBtns->setSpacing(5);
+    auto* pullBtn = makeBarButton(QStringLiteral("Pull OS"), container);
+    pullBtn->setMinimumHeight(34);
     connect(pullBtn, &QPushButton::clicked, this, [this]() {
         if (const QClipboard* cb = QGuiApplication::clipboard()) {
             clipboardEdit_->setPlainText(cb->text());
@@ -341,18 +387,21 @@ QWidget* ControlDeckWidget::buildClipboardTab()
     clipBtns->addWidget(pullBtn);
 
     auto* sendBtn = makeBarButton(QStringLiteral("Send"), container);
+    sendBtn->setMinimumHeight(34);
     connect(sendBtn, &QPushButton::clicked, this, [this]() {
         session_->sendClipboardText(clipboardEdit_->toPlainText(), false);
     });
     clipBtns->addWidget(sendBtn);
 
-    auto* sendPasteBtn = makeBarButton(QStringLiteral("Send & Paste"), container);
+    auto* sendPasteBtn = makeBarButton(QStringLiteral("Send && Paste"), container);
+    sendPasteBtn->setMinimumHeight(34);
     connect(sendPasteBtn, &QPushButton::clicked, this, [this]() {
         session_->sendClipboardText(clipboardEdit_->toPlainText(), true);
     });
     clipBtns->addWidget(sendPasteBtn);
 
     auto* typeBtn = makeBarButton(QStringLiteral("Type Keys"), container);
+    typeBtn->setMinimumHeight(34);
     connect(typeBtn, &QPushButton::clicked, this, [this]() {
         session_->typeClipboardAsKeys(clipboardEdit_->toPlainText());
     });
@@ -406,10 +455,13 @@ QWidget* ControlDeckWidget::buildServersTab()
 
     auto* srvBtns = new QHBoxLayout();
     auto* addBtn = makeBarButton(QStringLiteral("Add"), leftPane);
+    addBtn->setMinimumHeight(36);
+    addBtn->setProperty("btnRole", QStringLiteral("accent"));
     connect(addBtn, &QPushButton::clicked, this, [this]() { promptAddOrEditServer(nullptr); });
     srvBtns->addWidget(addBtn);
 
     auto* editBtn = makeBarButton(QStringLiteral("Edit"), leftPane);
+    editBtn->setMinimumHeight(36);
     connect(editBtn, &QPushButton::clicked, this, [this]() {
         const int row = serverList_->currentRow();
         if (row >= 0 && row < session_->profiles().size()) {
@@ -420,6 +472,7 @@ QWidget* ControlDeckWidget::buildServersTab()
     srvBtns->addWidget(editBtn);
 
     auto* delBtn = makeBarButton(QStringLiteral("Delete"), leftPane);
+    delBtn->setMinimumHeight(36);
     connect(delBtn, &QPushButton::clicked, this, [this]() {
         const int row = serverList_->currentRow();
         if (row >= 0 && row < session_->profiles().size()) {
@@ -429,6 +482,7 @@ QWidget* ControlDeckWidget::buildServersTab()
     srvBtns->addWidget(delBtn);
 
     auto* signInBtn = makeBarButton(QStringLiteral("Sign In"), leftPane);
+    signInBtn->setMinimumHeight(36);
     connect(signInBtn, &QPushButton::clicked, this, &ControlDeckWidget::promptLoginForSelectedServer);
     srvBtns->addWidget(signInBtn);
 
@@ -442,22 +496,29 @@ QWidget* ControlDeckWidget::buildServersTab()
 
     auto* searchRow = new QHBoxLayout();
     treeSearchEdit_ = new QLineEdit(rightPane);
+    treeSearchEdit_->setMinimumHeight(34);
     treeSearchEdit_->setPlaceholderText(QStringLiteral("Search connections..."));
     connect(treeSearchEdit_, &QLineEdit::textChanged, this, &ControlDeckWidget::filterConnectionTree);
     searchRow->addWidget(treeSearchEdit_, 1);
 
     auto* refreshBtn = makeBarButton(QStringLiteral("Refresh"), rightPane);
+    refreshBtn->setMinimumHeight(36);
     connect(refreshBtn, &QPushButton::clicked, session_, &SessionManager::refreshConnectionTrees);
     searchRow->addWidget(refreshBtn);
 
     auto* connectBtn = makeBarButton(QStringLiteral("Connect"), rightPane);
+    connectBtn->setMinimumHeight(36);
+    connectBtn->setProperty("btnRole", QStringLiteral("accent"));
     connect(connectBtn, &QPushButton::clicked, this, &ControlDeckWidget::connectSelectedItem);
     searchRow->addWidget(connectBtn);
     rightLayout->addLayout(searchRow);
 
     connectionTree_ = new QTreeWidget(rightPane);
     connectionTree_->setHeaderLabels({QStringLiteral("Connection"), QStringLiteral("Protocol"), QStringLiteral("Active")});
+    connectionTree_->header()->setStretchLastSection(false);
     connectionTree_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    connectionTree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    connectionTree_->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
     connectionTree_->setSelectionMode(QAbstractItemView::SingleSelection);
     connect(connectionTree_, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem*, int) {
         connectSelectedItem();
@@ -584,12 +645,16 @@ void ControlDeckWidget::promptAddOrEditServer(const ServerProfile* existing)
 {
     QDialog dlg(this);
     dlg.setWindowTitle(existing != nullptr ? QStringLiteral("Edit Guacamole Server") : QStringLiteral("Add Guacamole Server"));
+    dlg.setMinimumWidth(420);
     auto* form = new QFormLayout(&dlg);
 
     auto* nameEdit = new QLineEdit(existing != nullptr ? existing->name : QString(), &dlg);
+    nameEdit->setMinimumHeight(34);
     auto* urlEdit = new QLineEdit(existing != nullptr ? existing->baseUrl : QString(), &dlg);
+    urlEdit->setMinimumHeight(34);
     urlEdit->setPlaceholderText(QStringLiteral("https://guac.example/guacamole"));
     auto* userEdit = new QLineEdit(existing != nullptr ? existing->username : QString(), &dlg);
+    userEdit->setMinimumHeight(34);
 
     form->addRow(QStringLiteral("Name:"), nameEdit);
     form->addRow(QStringLiteral("Server URL:"), urlEdit);
@@ -634,10 +699,13 @@ void ControlDeckWidget::promptLoginForSelectedServer()
 
     QDialog dlg(this);
     dlg.setWindowTitle(QStringLiteral("Sign In — %1").arg(profile.name.isEmpty() ? profile.baseUrl : profile.name));
+    dlg.setMinimumWidth(420);
     auto* form = new QFormLayout(&dlg);
 
     auto* userEdit = new QLineEdit(profile.username, &dlg);
+    userEdit->setMinimumHeight(34);
     auto* passEdit = new QLineEdit(&dlg);
+    passEdit->setMinimumHeight(34);
     passEdit->setEchoMode(QLineEdit::Password);
 
     form->addRow(QStringLiteral("Username:"), userEdit);
@@ -671,6 +739,7 @@ void ControlDeckWidget::promptAdditionalCredentials(
 {
     QDialog dlg(this);
     dlg.setWindowTitle(QStringLiteral("Additional Credentials Required"));
+    dlg.setMinimumWidth(420);
     auto* layout = new QVBoxLayout(&dlg);
 
     if (!message.isEmpty()) {
@@ -685,11 +754,13 @@ void ControlDeckWidget::promptAdditionalCredentials(
         if (field.extra.contains(QStringLiteral("secret"))) {
             const QString secret = field.extra.value(QStringLiteral("secret")).toString();
             auto* secretLbl = new QLineEdit(secret, &dlg);
+            secretLbl->setMinimumHeight(34);
             secretLbl->setReadOnly(true);
             form->addRow(QStringLiteral("TOTP Enrolment Secret:"), secretLbl);
         }
 
         auto* edit = new QLineEdit(&dlg);
+        edit->setMinimumHeight(34);
         if (field.type == QLatin1String("PASSWORD") || field.name.contains(QLatin1String("password"), Qt::CaseInsensitive)) {
             edit->setEchoMode(QLineEdit::Password);
         }
@@ -751,11 +822,13 @@ void ControlDeckWidget::promptRequiredParameters(const QStringList& names)
 {
     QDialog dlg(this);
     dlg.setWindowTitle(QStringLiteral("Connection Credentials Required"));
+    dlg.setMinimumWidth(420);
     auto* form = new QFormLayout(&dlg);
     QMap<QString, QLineEdit*> edits;
 
     for (const QString& name : names) {
         auto* edit = new QLineEdit(&dlg);
+        edit->setMinimumHeight(34);
         if (name.contains(QLatin1String("password"), Qt::CaseInsensitive)) {
             edit->setEchoMode(QLineEdit::Password);
         }
