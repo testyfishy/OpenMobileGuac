@@ -1,0 +1,53 @@
+name: DuoGuac C++ CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'duoguac-cpp/**'
+      - '.github/workflows/duoguac-cpp.yml'
+  pull_request:
+    paths:
+      - 'duoguac-cpp/**'
+      - '.github/workflows/duoguac-cpp.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: duoguac-cpp-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (Ubuntu Qt 6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Qt 6 and C++ build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            g++ \
+            qt6-base-dev \
+            qt6-websockets-dev \
+            qt6-multimedia-dev
+
+      - name: Configure
+        run: |
+          cmake -S duoguac-cpp -B duoguac-cpp/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DDUOGUAC_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build duoguac-cpp/build --parallel
+
+      - name: Run unit tests
+        run: ctest --test-dir duoguac-cpp/build --output-on-failure
