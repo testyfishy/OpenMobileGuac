@@ -177,8 +177,10 @@ ControlDeckWidget::ControlDeckWidget(
             disconnectButton_->setEnabled(active);
             if (state == SessionManager::ConnectionState::Disconnected) {
                 keyboard_->releaseLockedModifiers();
-                for (TouchKeyboardWidget* kb : splitKeyboards_) {
-                    kb->releaseLockedModifiers();
+                for (const QPointer<TouchKeyboardWidget>& kb : splitKeyboards_) {
+                    if (!kb.isNull()) {
+                        kb->releaseLockedModifiers();
+                    }
                 }
             } else if (state == SessionManager::ConnectionState::Connected && tabs_->currentIndex() == 4) {
                 tabs_->setCurrentIndex(0);
@@ -189,8 +191,10 @@ ControlDeckWidget::ControlDeckWidget(
         if (clipboardEdit_ != nullptr) {
             clipboardEdit_->setPlainText(text);
         }
-        for (QPlainTextEdit* edit : splitClipboardEdits_) {
-            edit->setPlainText(text);
+        for (const QPointer<QPlainTextEdit>& edit : splitClipboardEdits_) {
+            if (!edit.isNull()) {
+                edit->setPlainText(text);
+            }
         }
     });
 
@@ -200,6 +204,8 @@ ControlDeckWidget::ControlDeckWidget(
         }
     });
 }
+
+ControlDeckWidget::~ControlDeckWidget() = default;
 
 void ControlDeckWidget::setScreenInfoProvider(ScreenInfoProvider provider)
 {
@@ -476,10 +482,8 @@ QWidget* ControlDeckWidget::createSplitModule(SplitPaneKind kind, QWidget* paren
     case SplitPaneKind::Keyboard: {
         auto* kb = new TouchKeyboardWidget(parent, true);
         wireKeyboard(kb);
+        splitKeyboards_.removeIf([](const QPointer<TouchKeyboardWidget>& p) { return p.isNull(); });
         splitKeyboards_.append(kb);
-        connect(kb, &QObject::destroyed, this, [this, kb]() {
-            splitKeyboards_.removeOne(kb);
-        });
         return kb;
     }
     case SplitPaneKind::Trackpad: {
@@ -547,10 +551,8 @@ QWidget* ControlDeckWidget::createSplitModule(SplitPaneKind kind, QWidget* paren
         if (clipboardEdit_ != nullptr && !clipboardEdit_->toPlainText().isEmpty()) {
             edit->setPlainText(clipboardEdit_->toPlainText());
         }
+        splitClipboardEdits_.removeIf([](const QPointer<QPlainTextEdit>& p) { return p.isNull(); });
         splitClipboardEdits_.append(edit);
-        connect(edit, &QObject::destroyed, this, [this, edit]() {
-            splitClipboardEdits_.removeOne(edit);
-        });
         vbox->addWidget(edit, 1);
 
         auto* btnGrid = new QGridLayout();
@@ -585,7 +587,7 @@ void ControlDeckWidget::rebuildSplitSide(bool isLeft, SplitPaneKind kind)
     QLayout* layout = host->layout();
     while (QLayoutItem* item = layout->takeAt(0)) {
         if (QWidget* w = item->widget()) {
-            w->setParent(nullptr);
+            w->hide();
             w->deleteLater();
         }
         delete item;

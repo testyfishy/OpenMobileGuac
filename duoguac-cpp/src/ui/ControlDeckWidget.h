@@ -2,8 +2,11 @@
 
 #include "core/GuacModels.h"
 #include "ui/SessionManager.h"
+#include "ui/TouchKeyboardWidget.h"
 
 #include <QMap>
+#include <QPlainTextEdit>
+#include <QPointer>
 #include <QSize>
 #include <QVector>
 #include <QWidget>
@@ -52,6 +55,7 @@ public:
         SessionManager* session,
         RemoteDisplayWidget* display,
         QWidget* parent = nullptr);
+    ~ControlDeckWidget() override;
 
     void setScreenInfoProvider(ScreenInfoProvider provider);
     void selectTabByName(const QString& tabName);
@@ -128,8 +132,8 @@ private:
     QWidget* splitRightHost_ = nullptr;
     SplitPaneKind splitLeftKind_ = SplitPaneKind::Keyboard;
     SplitPaneKind splitRightKind_ = SplitPaneKind::Trackpad;
-    QVector<TouchKeyboardWidget*> splitKeyboards_;
-    QVector<QPlainTextEdit*> splitClipboardEdits_;
+    QVector<QPointer<TouchKeyboardWidget>> splitKeyboards_;
+    QVector<QPointer<QPlainTextEdit>> splitClipboardEdits_;
 
     QListWidget* serverList_ = nullptr;
     QLineEdit* treeSearchEdit_ = nullptr;
