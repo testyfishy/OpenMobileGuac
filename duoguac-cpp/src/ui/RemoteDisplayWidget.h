@@ -9,6 +9,8 @@
 
 #include <cstdint>
 
+class QTouchEvent;
+
 namespace duoguac {
 
 /**
