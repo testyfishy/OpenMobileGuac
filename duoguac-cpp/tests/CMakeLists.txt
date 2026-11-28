@@ -1,0 +1,16 @@
+function(duoguac_add_test TARGET_NAME SOURCE_FILE)
+    add_executable(${TARGET_NAME} ${SOURCE_FILE})
+    target_link_libraries(${TARGET_NAME} PRIVATE duoguac_core Qt6::Test)
+    target_compile_options(${TARGET_NAME}
+        PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:/W4>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
+    )
+    add_test(NAME ${TARGET_NAME} COMMAND ${TARGET_NAME})
+endfunction()
+
+duoguac_add_test(test_parser test_parser.cpp)
+duoguac_add_test(test_keysyms test_keysyms.cpp)
+duoguac_add_test(test_url test_url.cpp)
+duoguac_add_test(test_models_and_profiles test_models_and_profiles.cpp)
+duoguac_add_test(test_tls_pinstore test_tls_pinstore.cpp)
