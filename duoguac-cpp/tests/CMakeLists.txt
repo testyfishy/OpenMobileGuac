@@ -16,3 +16,4 @@ duoguac_add_test(test_models_and_profiles test_models_and_profiles.cpp duoguac_c
 duoguac_add_test(test_tls_pinstore test_tls_pinstore.cpp duoguac_core)
 duoguac_add_test(test_display test_display.cpp duoguac_session)
 duoguac_add_test(test_audio_and_client test_audio_and_client.cpp duoguac_session)
+duoguac_add_test(test_ui_models test_ui_models.cpp duoguac_ui)

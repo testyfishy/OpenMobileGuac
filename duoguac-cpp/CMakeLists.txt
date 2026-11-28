@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(DuoGuac VERSION 0.2.0 LANGUAGES CXX)
+project(DuoGuac VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,7 +9,7 @@ set(CMAKE_AUTOMOC ON)
 
 option(DUOGUAC_BUILD_TESTS "Build DuoGuac unit tests" ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Network WebSockets Multimedia)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network WebSockets Multimedia)
 
 add_library(duoguac_core STATIC
     src/core/GuacAuthClient.cpp
@@ -80,13 +80,47 @@ target_compile_options(duoguac_session
         $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
 )
 
+add_library(duoguac_ui STATIC
+    src/ui/ControlDeckWidget.cpp
+    src/ui/ControlDeckWidget.h
+    src/ui/DualScreenManager.cpp
+    src/ui/DualScreenManager.h
+    src/ui/RemoteDisplayWidget.cpp
+    src/ui/RemoteDisplayWidget.h
+    src/ui/SessionManager.cpp
+    src/ui/SessionManager.h
+    src/ui/TouchKeyboardWidget.cpp
+    src/ui/TouchKeyboardWidget.h
+    src/ui/TrackpadWidget.cpp
+    src/ui/TrackpadWidget.h
+    src/ui/ViewportModel.cpp
+    src/ui/ViewportModel.h
+)
+
+target_include_directories(duoguac_ui
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_link_libraries(duoguac_ui
+    PUBLIC
+        duoguac_session
+        Qt6::Widgets
+)
+
+target_compile_options(duoguac_ui
+    PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
+)
+
 add_executable(duoguac
     src/main.cpp
 )
 
 target_link_libraries(duoguac
     PRIVATE
-        duoguac_session
+        duoguac_ui
 )
 
 target_compile_options(duoguac
