@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(DuoGuac VERSION 0.1.0 LANGUAGES CXX)
+project(DuoGuac VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,7 +9,7 @@ set(CMAKE_AUTOMOC ON)
 
 option(DUOGUAC_BUILD_TESTS "Build DuoGuac unit tests" ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Network WebSockets)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network WebSockets Multimedia)
 
 add_library(duoguac_core STATIC
     src/core/GuacAuthClient.cpp
@@ -50,13 +50,43 @@ target_compile_options(duoguac_core
         $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
 )
 
+add_library(duoguac_session STATIC
+    src/session/GuacAudioPlayer.cpp
+    src/session/GuacAudioPlayer.h
+    src/session/GuacClient.cpp
+    src/session/GuacClient.h
+    src/session/GuacDisplay.cpp
+    src/session/GuacDisplay.h
+    src/session/GuacLayer.cpp
+    src/session/GuacLayer.h
+    src/session/RawAudioFormat.h
+)
+
+target_include_directories(duoguac_session
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_link_libraries(duoguac_session
+    PUBLIC
+        duoguac_core
+        Qt6::Gui
+        Qt6::Multimedia
+)
+
+target_compile_options(duoguac_session
+    PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
+)
+
 add_executable(duoguac
     src/main.cpp
 )
 
 target_link_libraries(duoguac
     PRIVATE
-        duoguac_core
+        duoguac_session
 )
 
 target_compile_options(duoguac

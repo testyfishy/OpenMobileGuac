@@ -1,6 +1,6 @@
-function(duoguac_add_test TARGET_NAME SOURCE_FILE)
+function(duoguac_add_test TARGET_NAME SOURCE_FILE LIB_NAME)
     add_executable(${TARGET_NAME} ${SOURCE_FILE})
-    target_link_libraries(${TARGET_NAME} PRIVATE duoguac_core Qt6::Test)
+    target_link_libraries(${TARGET_NAME} PRIVATE ${LIB_NAME} Qt6::Test)
     target_compile_options(${TARGET_NAME}
         PRIVATE
             $<$<CXX_COMPILER_ID:MSVC>:/W4>
@@ -9,8 +9,10 @@ function(duoguac_add_test TARGET_NAME SOURCE_FILE)
     add_test(NAME ${TARGET_NAME} COMMAND ${TARGET_NAME})
 endfunction()
 
-duoguac_add_test(test_parser test_parser.cpp)
-duoguac_add_test(test_keysyms test_keysyms.cpp)
-duoguac_add_test(test_url test_url.cpp)
-duoguac_add_test(test_models_and_profiles test_models_and_profiles.cpp)
-duoguac_add_test(test_tls_pinstore test_tls_pinstore.cpp)
+duoguac_add_test(test_parser test_parser.cpp duoguac_core)
+duoguac_add_test(test_keysyms test_keysyms.cpp duoguac_core)
+duoguac_add_test(test_url test_url.cpp duoguac_core)
+duoguac_add_test(test_models_and_profiles test_models_and_profiles.cpp duoguac_core)
+duoguac_add_test(test_tls_pinstore test_tls_pinstore.cpp duoguac_core)
+duoguac_add_test(test_display test_display.cpp duoguac_session)
+duoguac_add_test(test_audio_and_client test_audio_and_client.cpp duoguac_session)
