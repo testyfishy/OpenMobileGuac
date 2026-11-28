@@ -12,26 +12,27 @@ class TestModelsAndProfiles : public QObject {
 private slots:
     void parsesTotpInsufficientCredentialsError()
     {
-        const QByteArray json = R"json({
-            "message": "A TOTP authentication code is required",
-            "translatableMessage": {
-                "key": "TOTP.INFO_ENROLL_REQUIRED",
-                "variables": { "COUNT": 1 }
-            },
-            "statusCode": null,
-            "expected": [
-                {
-                    "name": "guac-totp",
-                    "type": "GUAC_TOTP_CODE",
-                    "secret": "JBSWY3DPEHPK3PXP",
-                    "digits": 6,
-                    "period": 30,
-                    "mode": "SHA1",
-                    "keyUri": "otpauth://totp/Guac:alice?secret=JBSWY3DPEHPK3PXP"
-                }
-            ],
-            "type": "INSUFFICIENT_CREDENTIALS"
-        })json";
+        const QByteArray json =
+            "{"
+            "\"message\": \"A TOTP authentication code is required\","
+            "\"translatableMessage\": {"
+            "  \"key\": \"TOTP.INFO_ENROLL_REQUIRED\","
+            "  \"variables\": { \"COUNT\": 1 }"
+            "},"
+            "\"statusCode\": null,"
+            "\"expected\": ["
+            "  {"
+            "    \"name\": \"guac-totp\","
+            "    \"type\": \"GUAC_TOTP_CODE\","
+            "    \"secret\": \"JBSWY3DPEHPK3PXP\","
+            "    \"digits\": 6,"
+            "    \"period\": 30,"
+            "    \"mode\": \"SHA1\","
+            "    \"keyUri\": \"otpauth://totp/Guac:alice?secret=JBSWY3DPEHPK3PXP\""
+            "  }"
+            "],"
+            "\"type\": \"INSUFFICIENT_CREDENTIALS\""
+            "}";
 
         const auto err = parseApiError(json, 403);
         QVERIFY(err.has_value());
@@ -47,12 +48,13 @@ private slots:
 
     void parsesAuthSessionWithFallbackDataSource()
     {
-        const QByteArray json = R"json({
-            "authToken": "ABCDEF",
-            "username": "alice",
-            "dataSource": "postgresql",
-            "availableDataSources": []
-        })json";
+        const QByteArray json =
+            "{"
+            "\"authToken\": \"ABCDEF\","
+            "\"username\": \"alice\","
+            "\"dataSource\": \"postgresql\","
+            "\"availableDataSources\": []"
+            "}";
 
         const auto session = parseAuthSession(json, QStringLiteral("https://guac.example/guacamole/"));
         QVERIFY(session.has_value());
@@ -64,44 +66,45 @@ private slots:
 
     void parsesNestedConnectionTree()
     {
-        const QByteArray json = R"json({
-            "identifier": "ROOT",
-            "name": "ROOT",
-            "type": "ORGANIZATIONAL",
-            "activeConnections": 1,
-            "childConnections": [
-                {
-                    "identifier": "1",
-                    "parentIdentifier": "ROOT",
-                    "name": "Workstation",
-                    "protocol": "rdp",
-                    "activeConnections": 1,
-                    "lastActive": 1730000000000,
-                    "sharingProfiles": [
-                        { "identifier": "sp1", "name": "View only" }
-                    ]
-                }
-            ],
-            "childConnectionGroups": [
-                {
-                    "identifier": "g1",
-                    "parentIdentifier": "ROOT",
-                    "name": "Servers",
-                    "type": "ORGANIZATIONAL",
-                    "activeConnections": 0,
-                    "childConnections": [
-                        {
-                            "identifier": "2",
-                            "parentIdentifier": "g1",
-                            "name": "SSH Box",
-                            "protocol": "ssh",
-                            "activeConnections": 0,
-                            "lastActive": "2026-11-20T12:00:00Z"
-                        }
-                    ]
-                }
-            ]
-        })json";
+        const QByteArray json =
+            "{"
+            "\"identifier\": \"ROOT\","
+            "\"name\": \"ROOT\","
+            "\"type\": \"ORGANIZATIONAL\","
+            "\"activeConnections\": 1,"
+            "\"childConnections\": ["
+            "  {"
+            "    \"identifier\": \"1\","
+            "    \"parentIdentifier\": \"ROOT\","
+            "    \"name\": \"Workstation\","
+            "    \"protocol\": \"rdp\","
+            "    \"activeConnections\": 1,"
+            "    \"lastActive\": 1730000000000,"
+            "    \"sharingProfiles\": ["
+            "      { \"identifier\": \"sp1\", \"name\": \"View only\" }"
+            "    ]"
+            "  }"
+            "],"
+            "\"childConnectionGroups\": ["
+            "  {"
+            "    \"identifier\": \"g1\","
+            "    \"parentIdentifier\": \"ROOT\","
+            "    \"name\": \"Servers\","
+            "    \"type\": \"ORGANIZATIONAL\","
+            "    \"activeConnections\": 0,"
+            "    \"childConnections\": ["
+            "      {"
+            "        \"identifier\": \"2\","
+            "        \"parentIdentifier\": \"g1\","
+            "        \"name\": \"SSH Box\","
+            "        \"protocol\": \"ssh\","
+            "        \"activeConnections\": 0,"
+            "        \"lastActive\": \"2026-11-20T12:00:00Z\""
+            "      }"
+            "    ]"
+            "  }"
+            "]"
+            "}";
 
         const auto tree = parseConnectionGroupTree(json, QStringLiteral("postgresql"));
         QVERIFY(tree.has_value());
