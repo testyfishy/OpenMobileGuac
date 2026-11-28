@@ -39,6 +39,14 @@ int main(int argc, char* argv[])
         QStringLiteral("tab"),
         QStringLiteral("Initial bottom-screen tab (keyboard, trackpad, split, clipboard, servers)."),
         QStringLiteral("name"));
+    const QCommandLineOption splitLeftOpt(
+        QStringLiteral("split-left"),
+        QStringLiteral("Initial left pane in Split mode (keyboard, trackpad, macros, clipboard)."),
+        QStringLiteral("kind"));
+    const QCommandLineOption splitRightOpt(
+        QStringLiteral("split-right"),
+        QStringLiteral("Initial right pane in Split mode (keyboard, trackpad, macros, clipboard)."),
+        QStringLiteral("kind"));
 
     parser.addOption(singleOpt);
     parser.addOption(swapOpt);
@@ -46,6 +54,8 @@ int main(int argc, char* argv[])
     parser.addOption(topOpt);
     parser.addOption(bottomOpt);
     parser.addOption(tabOpt);
+    parser.addOption(splitLeftOpt);
+    parser.addOption(splitRightOpt);
     parser.process(app);
 
     duoguac::DualScreenManager::Options opts;
@@ -55,6 +65,8 @@ int main(int argc, char* argv[])
     opts.topScreenName = parser.value(topOpt);
     opts.bottomScreenName = parser.value(bottomOpt);
     opts.initialTab = parser.value(tabOpt);
+    opts.splitLeft = parser.value(splitLeftOpt);
+    opts.splitRight = parser.value(splitRightOpt);
 
     duoguac::SessionManager session;
     duoguac::DualScreenManager manager(&session, opts);

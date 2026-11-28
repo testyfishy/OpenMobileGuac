@@ -178,6 +178,58 @@ private slots:
         deck.selectTabByName(QStringLiteral("nonexistent"));
         QCOMPARE(tabs->currentIndex(), 4);
     }
+
+    void compactTouchKeyboardAndCustomSplitPanes()
+    {
+        TouchKeyboardWidget compactKb(nullptr, true);
+        QVERIFY(!compactKb.isSymbolsActive());
+        QVERIFY(!compactKb.isFnActive());
+
+        compactKb.setSymbolsActive(true);
+        QVERIFY(compactKb.isSymbolsActive());
+        QVERIFY(!compactKb.isFnActive());
+
+        // Enabling Fn automatically turns off 123 symbols mode.
+        compactKb.setFnActive(true);
+        QVERIFY(compactKb.isFnActive());
+        QVERIFY(!compactKb.isSymbolsActive());
+
+        compactKb.tapModifier(TouchKeyboardWidget::Modifier::Shift);
+        const auto shiftedQ = compactKb.pressCharKey(U'q');
+        QCOMPARE(
+            shiftedQ,
+            (QVector<KeyEvent>{
+                {true, keysym::ShiftL},
+                {true, 0x51},
+                {false, 0x51},
+                {false, keysym::ShiftL},
+            }));
+
+        QVERIFY(ControlDeckWidget::parseSplitPaneKind(QStringLiteral("keyboard"))
+            == ControlDeckWidget::SplitPaneKind::Keyboard);
+        QVERIFY(ControlDeckWidget::parseSplitPaneKind(QStringLiteral("TrackPad"))
+            == ControlDeckWidget::SplitPaneKind::Trackpad);
+        QVERIFY(ControlDeckWidget::parseSplitPaneKind(QStringLiteral("macros"))
+            == ControlDeckWidget::SplitPaneKind::Macros);
+        QVERIFY(ControlDeckWidget::parseSplitPaneKind(QStringLiteral("CLIPBOARD"))
+            == ControlDeckWidget::SplitPaneKind::Clipboard);
+        QVERIFY(!ControlDeckWidget::parseSplitPaneKind(QStringLiteral("invalid")).has_value());
+
+        QStandardPaths::setTestModeEnabled(true);
+        SessionManager session;
+        ControlDeckWidget deck(&session, nullptr);
+        deck.setSplitPanes(
+            ControlDeckWidget::SplitPaneKind::Trackpad,
+            ControlDeckWidget::SplitPaneKind::Macros);
+        QCOMPARE(deck.leftSplitPane(), ControlDeckWidget::SplitPaneKind::Trackpad);
+        QCOMPARE(deck.rightSplitPane(), ControlDeckWidget::SplitPaneKind::Macros);
+
+        deck.setSplitPanes(
+            ControlDeckWidget::SplitPaneKind::Clipboard,
+            ControlDeckWidget::SplitPaneKind::Keyboard);
+        QCOMPARE(deck.leftSplitPane(), ControlDeckWidget::SplitPaneKind::Clipboard);
+        QCOMPARE(deck.rightSplitPane(), ControlDeckWidget::SplitPaneKind::Keyboard);
+    }
 };
 
 QTEST_MAIN(TestUiModels)

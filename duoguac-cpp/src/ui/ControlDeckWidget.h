@@ -9,13 +9,16 @@
 #include <QWidget>
 
 #include <functional>
+#include <optional>
 #include <utility>
 
+class QComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
 class QPlainTextEdit;
 class QPushButton;
+class QSplitter;
 class QTabWidget;
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -36,6 +39,13 @@ class ControlDeckWidget : public QWidget {
     Q_OBJECT
 
 public:
+    enum class SplitPaneKind {
+        Keyboard,
+        Trackpad,
+        Macros,
+        Clipboard,
+    };
+
     using ScreenInfoProvider = std::function<std::pair<QSize, int>()>;
 
     ControlDeckWidget(
@@ -45,6 +55,11 @@ public:
 
     void setScreenInfoProvider(ScreenInfoProvider provider);
     void selectTabByName(const QString& tabName);
+    void setSplitPanes(SplitPaneKind left, SplitPaneKind right);
+
+    [[nodiscard]] SplitPaneKind leftSplitPane() const noexcept { return splitLeftKind_; }
+    [[nodiscard]] SplitPaneKind rightSplitPane() const noexcept { return splitRightKind_; }
+    [[nodiscard]] static std::optional<SplitPaneKind> parseSplitPaneKind(const QString& name);
 
 signals:
     void swapScreensRequested();
@@ -56,6 +71,22 @@ private:
     QWidget* buildSplitTab();
     QWidget* buildClipboardTab();
     QWidget* buildServersTab();
+
+    QWidget* createSplitModule(SplitPaneKind kind, QWidget* parent);
+    void rebuildSplitSide(bool isLeft, SplitPaneKind kind);
+    void applyDefaultSplitSizes();
+    void swapSplitSides();
+    void cycleFitMode();
+    void loadSplitPreferences();
+    void saveSplitPreferences() const;
+    void wireKeyboard(TouchKeyboardWidget* kb);
+    void wireTrackpad(TrackpadWidget* pad);
+    void bindClipboardControls(
+        QPlainTextEdit* edit,
+        QPushButton* pullBtn,
+        QPushButton* sendBtn,
+        QPushButton* sendPasteBtn,
+        QPushButton* typeBtn);
 
     void refreshServerList();
     void populateConnectionTree(const QVector<ConnectionGroupNode>& trees);
@@ -80,14 +111,25 @@ private:
     ScreenInfoProvider screenInfoProvider_;
 
     QLabel* statusLabel_ = nullptr;
+    QPushButton* fitModeButton_ = nullptr;
+    int fitModeIndex_ = 0;
     QPushButton* muteButton_ = nullptr;
     QPushButton* disconnectButton_ = nullptr;
     QTabWidget* tabs_ = nullptr;
 
     TouchKeyboardWidget* keyboard_ = nullptr;
     TrackpadWidget* trackpad_ = nullptr;
-    TrackpadWidget* splitTrackpad_ = nullptr;
     QPlainTextEdit* clipboardEdit_ = nullptr;
+
+    QComboBox* splitLeftCombo_ = nullptr;
+    QComboBox* splitRightCombo_ = nullptr;
+    QSplitter* splitSplitter_ = nullptr;
+    QWidget* splitLeftHost_ = nullptr;
+    QWidget* splitRightHost_ = nullptr;
+    SplitPaneKind splitLeftKind_ = SplitPaneKind::Keyboard;
+    SplitPaneKind splitRightKind_ = SplitPaneKind::Trackpad;
+    QVector<TouchKeyboardWidget*> splitKeyboards_;
+    QVector<QPlainTextEdit*> splitClipboardEdits_;
 
     QListWidget* serverList_ = nullptr;
     QLineEdit* treeSearchEdit_ = nullptr;

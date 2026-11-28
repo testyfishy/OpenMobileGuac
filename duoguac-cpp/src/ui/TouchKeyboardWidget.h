@@ -36,13 +36,15 @@ public:
         Locked,
     };
 
-    explicit TouchKeyboardWidget(QWidget* parent = nullptr);
+    explicit TouchKeyboardWidget(QWidget* parent = nullptr, bool compact = false);
 
     [[nodiscard]] ModState modifierState(Modifier mod) const noexcept;
     [[nodiscard]] bool isFnActive() const noexcept { return fnActive_; }
+    [[nodiscard]] bool isSymbolsActive() const noexcept { return symbolsActive_; }
 
     void tapModifier(Modifier mod);
     void setFnActive(bool active);
+    void setSymbolsActive(bool active);
     void releaseLockedModifiers();
 
     QVector<KeyEvent> pressCharKey(char32_t unshiftedChar);
@@ -76,7 +78,20 @@ private:
         QString fnLabel;
     };
 
+    struct CompactKeyBinding {
+        QPushButton* button = nullptr;
+        char32_t normalChar = 0;
+        QString normalLabel;
+        QString shiftedLabel;
+        char32_t symChar = 0;
+        QString symLabel;
+        uint32_t fnKeysym = 0;
+        QString fnLabel;
+    };
+
     void buildUi();
+    void buildCompactUi();
+    void applyKeyboardStyle();
     void updateModifierStyles();
     void updateKeycapLabels();
     void clearOneShotModifiers();
@@ -88,8 +103,12 @@ private:
     QMap<Modifier, QVector<QPushButton*>> modButtons_;
     QVector<CharKeyBinding> charKeys_;
     QVector<NumFnBinding> numFnKeys_;
+    QVector<CompactKeyBinding> compactKeys_;
     QPushButton* fnButton_ = nullptr;
+    QPushButton* symbolsButton_ = nullptr;
+    bool compact_ = false;
     bool fnActive_ = false;
+    bool symbolsActive_ = false;
 };
 
 } // namespace duoguac

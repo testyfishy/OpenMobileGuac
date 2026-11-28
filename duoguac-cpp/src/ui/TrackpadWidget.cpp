@@ -196,14 +196,23 @@ private:
 TrackpadWidget::TrackpadWidget(QWidget* parent, bool compact)
     : QWidget(parent)
 {
+    setStyleSheet(QStringLiteral(
+        "QSlider::groove:horizontal { height: 8px; background: #2a3345; border-radius: 4px; }"
+        "QSlider::handle:horizontal { background: #3b82f6; border: 2px solid #93c5fd; width: 26px; height: 26px; margin: -9px 0; border-radius: 13px; }"));
+
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(compact ? 2 : 6, 4, compact ? 2 : 6, 6);
-    root->setSpacing(5);
+    root->setSpacing(6);
 
     surface_ = new PadSurface(this, compact);
     root->addWidget(surface_, 1);
 
-    const int primaryHeight = compact ? 36 : 42;
+    const int primaryHeight = compact ? 44 : 52;
+    const int secondaryHeight = compact ? 38 : 44;
+    const QString primaryFontStyle = compact
+        ? QStringLiteral("padding: 2px 4px; font-size: 13px;")
+        : QStringLiteral("font-size: 14px;");
+
     auto* btnRow1 = new QHBoxLayout();
     btnRow1->setSpacing(5);
 
@@ -212,6 +221,7 @@ TrackpadWidget::TrackpadWidget(QWidget* parent, bool compact)
         btn->setFocusPolicy(Qt::NoFocus);
         btn->setMinimumWidth(0);
         btn->setMinimumHeight(primaryHeight);
+        btn->setStyleSheet(primaryFontStyle);
         connect(btn, &QPushButton::pressed, this, [this, buttonBit]() {
             emit mouseButtonChanged(buttonBit, true);
         });
@@ -223,17 +233,22 @@ TrackpadWidget::TrackpadWidget(QWidget* parent, bool compact)
 
     btnRow1->addWidget(makeHoldButton(QStringLiteral("Left"), 1), 3);
 
-    dragLockButton_ = new QPushButton(QStringLiteral("Drag Lock"), this);
+    dragLockButton_ = new QPushButton(
+        compact ? QStringLiteral("Drag") : QStringLiteral("Drag Lock"),
+        this);
     dragLockButton_->setFocusPolicy(Qt::NoFocus);
     dragLockButton_->setCheckable(true);
     dragLockButton_->setMinimumWidth(0);
     dragLockButton_->setMinimumHeight(primaryHeight);
+    dragLockButton_->setStyleSheet(primaryFontStyle);
     connect(dragLockButton_, &QPushButton::toggled, this, [this](bool checked) {
         setDragLocked(checked);
     });
     btnRow1->addWidget(dragLockButton_, 2);
 
-    btnRow1->addWidget(makeHoldButton(QStringLiteral("Middle"), 2), 1);
+    btnRow1->addWidget(
+        makeHoldButton(compact ? QStringLiteral("Mid") : QStringLiteral("Middle"), 2),
+        compact ? 2 : 1);
     btnRow1->addWidget(makeHoldButton(QStringLiteral("Right"), 4), 3);
     root->addLayout(btnRow1);
 
@@ -243,14 +258,14 @@ TrackpadWidget::TrackpadWidget(QWidget* parent, bool compact)
     auto* scrUp = new QPushButton(QStringLiteral("Scr ↑"), this);
     scrUp->setFocusPolicy(Qt::NoFocus);
     scrUp->setMinimumWidth(0);
-    scrUp->setMinimumHeight(32);
+    scrUp->setMinimumHeight(secondaryHeight);
     connect(scrUp, &QPushButton::clicked, this, [this]() { emit wheelScroll(1); });
     btnRow2->addWidget(scrUp, 1);
 
     auto* scrDn = new QPushButton(QStringLiteral("Scr ↓"), this);
     scrDn->setFocusPolicy(Qt::NoFocus);
     scrDn->setMinimumWidth(0);
-    scrDn->setMinimumHeight(32);
+    scrDn->setMinimumHeight(secondaryHeight);
     connect(scrDn, &QPushButton::clicked, this, [this]() { emit wheelScroll(-1); });
     btnRow2->addWidget(scrDn, 1);
 
@@ -260,7 +275,7 @@ TrackpadWidget::TrackpadWidget(QWidget* parent, bool compact)
     speedSlider_ = new QSlider(Qt::Horizontal, this);
     speedSlider_->setFocusPolicy(Qt::NoFocus);
     speedSlider_->setMinimumWidth(60);
-    speedSlider_->setMinimumHeight(32);
+    speedSlider_->setMinimumHeight(secondaryHeight);
     speedSlider_->setRange(5, 30);
     speedSlider_->setValue(14);
     btnRow2->addWidget(speedSlider_, 2);
