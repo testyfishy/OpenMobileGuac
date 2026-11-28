@@ -1,0 +1,25 @@
+FROM --platform=linux/amd64 debian:trixie
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN dpkg --add-architecture arm64 \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        cmake \
+        file \
+        g++-aarch64-linux-gnu \
+        gcc-aarch64-linux-gnu \
+        libgl-dev:arm64 \
+        libvulkan-dev:arm64 \
+        libxkbcommon-dev:arm64 \
+        ninja-build \
+        pkg-config \
+        qemu-user \
+        qt6-base-dev \
+        qt6-base-dev:arm64 \
+        qt6-base-dev-tools \
+        qt6-image-formats-plugins:arm64 \
+        qt6-multimedia-dev:arm64 \
+        qt6-websockets-dev:arm64 \
+    && rm -rf /var/lib/apt/lists/*

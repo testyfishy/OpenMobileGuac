@@ -65,6 +65,14 @@ cmake --build duoguac-cpp/build --parallel
 QT_QPA_PLATFORM=offscreen ctest --test-dir duoguac-cpp/build --output-on-failure
 ```
 
+### Cross-Build ARM64 on x86_64 Linux / WSL2
+Build and run the full ARM64 Debian 13 (Trixie) Qt 6 test suite locally via Docker (`qemu-aarch64`) without using CPU/RAM on the Duo, then deploy only the finished binary:
+
+```sh
+./duoguac-cpp/packaging/cross-build-arm64.sh
+./duoguac-cpp/packaging/deploy-to-duo.sh duo@duo --kwin-rules
+```
+
 ## License
 
 GPL-3.0-or-later (matching the parent OpenMobileGuac repository).
