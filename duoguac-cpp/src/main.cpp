@@ -1,13 +1,58 @@
-#include <QCoreApplication>
-#include <QTextStream>
+#include "ui/DualScreenManager.h"
+#include "ui/SessionManager.h"
+
+#include <QApplication>
+#include <QCommandLineOption>
+#include <QCommandLineParser>
 
 int main(int argc, char* argv[])
 {
-    QCoreApplication app(argc, argv);
-    QCoreApplication::setApplicationName(QStringLiteral("DuoGuac"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+    QApplication app(argc, argv);
+    QApplication::setApplicationName(QStringLiteral("DuoGuac"));
+    QApplication::setApplicationVersion(QStringLiteral("0.3.0"));
+    QApplication::setDesktopFileName(QStringLiteral("duoguac"));
 
-    QTextStream out(stdout);
-    out << "DuoGuac 0.1.0 (core library ready - dual-screen KDE Plasma UI coming in PR #3)\n";
-    return 0;
+    QCommandLineParser parser;
+    parser.setApplicationDescription(
+        QStringLiteral("Dual-screen Apache Guacamole client for DuoLinux (Retroid Duo Lite / KDE Plasma)"));
+    parser.addHelpOption();
+    parser.addVersionOption();
+
+    const QCommandLineOption singleOpt(
+        QStringLiteral("single-screen"),
+        QStringLiteral("Force single-window vertical split layout."));
+    const QCommandLineOption swapOpt(
+        QStringLiteral("swap-screens"),
+        QStringLiteral("Swap top and bottom display assignments."));
+    const QCommandLineOption windowedOpt(
+        QStringLiteral("windowed"),
+        QStringLiteral("Show dual windows with normal window borders instead of fullscreen."));
+    const QCommandLineOption topOpt(
+        QStringLiteral("top-screen"),
+        QStringLiteral("Override top display by Qt screen name (e.g. DSI-1)."),
+        QStringLiteral("name"));
+    const QCommandLineOption bottomOpt(
+        QStringLiteral("bottom-screen"),
+        QStringLiteral("Override bottom display by Qt screen name (e.g. DP-1)."),
+        QStringLiteral("name"));
+
+    parser.addOption(singleOpt);
+    parser.addOption(swapOpt);
+    parser.addOption(windowedOpt);
+    parser.addOption(topOpt);
+    parser.addOption(bottomOpt);
+    parser.process(app);
+
+    duoguac::DualScreenManager::Options opts;
+    opts.forceSingleScreen = parser.isSet(singleOpt);
+    opts.swapScreens = parser.isSet(swapOpt);
+    opts.windowed = parser.isSet(windowedOpt);
+    opts.topScreenName = parser.value(topOpt);
+    opts.bottomScreenName = parser.value(bottomOpt);
+
+    duoguac::SessionManager session;
+    duoguac::DualScreenManager manager(&session, opts);
+    manager.show();
+
+    return app.exec();
 }
