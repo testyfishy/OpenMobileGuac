@@ -161,6 +161,24 @@ QStringList probeCandidates(const QString& input, bool includeHttpFallback)
     return out;
 }
 
+QStringList autoProbeCandidates(const QString& input)
+{
+    QStringList out = probeCandidates(input, true);
+    if (out.isEmpty()) {
+        return out;
+    }
+
+    const QStringList initial = out;
+    for (const QString& candidate : initial) {
+        if (candidate.startsWith(QLatin1String("https://"))) {
+            appendUnique(out, QStringLiteral("http://") + candidate.mid(8));
+        } else if (candidate.startsWith(QLatin1String("http://"))) {
+            appendUnique(out, QStringLiteral("https://") + candidate.mid(7));
+        }
+    }
+    return out;
+}
+
 QUrl buildRestUrl(const QString& baseUrl, const QString& relativePath)
 {
     QString base = baseUrl.trimmed();

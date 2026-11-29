@@ -42,6 +42,12 @@ struct ConnectParams {
  */
 [[nodiscard]] QStringList probeCandidates(const QString& input, bool includeHttpFallback = false);
 
+/**
+ * Generates ordered probe candidates covering both HTTPS and HTTP regardless of
+ * whether the user entered a bare host:port, http://..., or https://... URL.
+ */
+[[nodiscard]] QStringList autoProbeCandidates(const QString& input);
+
 /** Joins baseUrl with a relative REST path such as "api/tokens". */
 [[nodiscard]] QUrl buildRestUrl(const QString& baseUrl, const QString& relativePath);
 

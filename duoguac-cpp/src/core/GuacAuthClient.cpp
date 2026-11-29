@@ -9,6 +9,8 @@
 #include <QSslConfiguration>
 #include <QSslError>
 
+#include <algorithm>
+
 namespace duoguac {
 
 namespace {
@@ -74,6 +76,9 @@ void GuacAuthClient::attachSslHandler(
                     leaf = chain.constFirst();
                 }
             }
+            if (leaf.isNull()) {
+                return;
+            }
 
             const QUrl activeUrl = reply->url().isValid() ? reply->url() : url;
             const QString key = GuacTlsPinStore::hostKey(activeUrl);
@@ -98,6 +103,7 @@ void GuacAuthClient::probeServer(
 {
     const QUrl url = buildRestUrl(baseUrl, QStringLiteral("api/languages"));
     QNetworkRequest req = makeRequest(url);
+    req.setTransferTimeout(std::min(timeoutMs_, 2500));
     req.setAttribute(
         QNetworkRequest::RedirectPolicyAttribute,
         QNetworkRequest::NoLessSafeRedirectPolicy);
@@ -117,7 +123,7 @@ void GuacAuthClient::probeServer(
             res.tlsFailed = *tlsFailed;
             res.redirectLocation = reply->header(QNetworkRequest::LocationHeader).toString();
 
-            const QByteArray payload = reply->readAll();
+            const QByteArray payload = reply->isOpen() ? reply->readAll() : QByteArray();
             if (res.httpStatus == 200) {
                 QJsonParseError jsonErr;
                 const QJsonDocument doc = QJsonDocument::fromJson(payload, &jsonErr);
