@@ -9,6 +9,7 @@
 #include <QAbstractButton>
 #include <QAbstractItemView>
 #include <QClipboard>
+#include <QComboBox>
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -23,9 +24,13 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSettings>
+#include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QSplitter>
+#include <QTabBar>
 #include <QTabWidget>
+#include <QTimer>
 #include <QTreeWidget>
 #include <QUuid>
 #include <QVBoxLayout>
@@ -42,16 +47,75 @@ QPushButton* makeBarButton(const QString& text, QWidget* parent, bool checkable 
     btn->setFocusPolicy(Qt::NoFocus);
     btn->setCheckable(checkable);
     btn->setMinimumWidth(0);
-    btn->setMinimumHeight(30);
+    btn->setMinimumHeight(34);
     return btn;
 }
 
-QPushButton* makeTopBarButton(const QString& text, QWidget* parent, bool checkable = false)
+QPushButton* makeTopBarButton(const QString& text, QWidget* parent, int minWidth, bool checkable = false)
 {
     QPushButton* btn = makeBarButton(text, parent, checkable);
     btn->setProperty("barBtn", true);
-    btn->setMinimumHeight(28);
+    btn->setMinimumWidth(minWidth);
+    btn->setMinimumHeight(42);
     return btn;
+}
+
+int paneKindToIndex(ControlDeckWidget::SplitPaneKind kind)
+{
+    switch (kind) {
+    case ControlDeckWidget::SplitPaneKind::Keyboard:
+        return 0;
+    case ControlDeckWidget::SplitPaneKind::Trackpad:
+        return 1;
+    case ControlDeckWidget::SplitPaneKind::Macros:
+        return 2;
+    case ControlDeckWidget::SplitPaneKind::Clipboard:
+        return 3;
+    }
+    return 0;
+}
+
+ControlDeckWidget::SplitPaneKind indexToPaneKind(int index)
+{
+    switch (index) {
+    case 0:
+        return ControlDeckWidget::SplitPaneKind::Keyboard;
+    case 1:
+        return ControlDeckWidget::SplitPaneKind::Trackpad;
+    case 2:
+        return ControlDeckWidget::SplitPaneKind::Macros;
+    case 3:
+        return ControlDeckWidget::SplitPaneKind::Clipboard;
+    default:
+        return ControlDeckWidget::SplitPaneKind::Keyboard;
+    }
+}
+
+QString paneKindToKey(ControlDeckWidget::SplitPaneKind kind)
+{
+    switch (kind) {
+    case ControlDeckWidget::SplitPaneKind::Keyboard:
+        return QStringLiteral("keyboard");
+    case ControlDeckWidget::SplitPaneKind::Trackpad:
+        return QStringLiteral("trackpad");
+    case ControlDeckWidget::SplitPaneKind::Macros:
+        return QStringLiteral("macros");
+    case ControlDeckWidget::SplitPaneKind::Clipboard:
+        return QStringLiteral("clipboard");
+    }
+    return QStringLiteral("keyboard");
+}
+
+void populateSplitCombo(QComboBox* combo)
+{
+    combo->addItem(QStringLiteral("Keyboard"));
+    combo->addItem(QStringLiteral("Trackpad"));
+    combo->addItem(QStringLiteral("Macros"));
+    combo->addItem(QStringLiteral("Clipboard"));
+    combo->setFocusPolicy(Qt::NoFocus);
+    combo->setMinimumHeight(40);
+    combo->setMinimumWidth(0);
+    combo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 }
 
 } // namespace
@@ -64,6 +128,7 @@ ControlDeckWidget::ControlDeckWidget(
     , session_(session)
     , display_(display)
 {
+    loadSplitPreferences();
     buildUi();
     refreshServerList();
 
@@ -112,6 +177,11 @@ ControlDeckWidget::ControlDeckWidget(
             disconnectButton_->setEnabled(active);
             if (state == SessionManager::ConnectionState::Disconnected) {
                 keyboard_->releaseLockedModifiers();
+                for (const QPointer<TouchKeyboardWidget>& kb : splitKeyboards_) {
+                    if (!kb.isNull()) {
+                        kb->releaseLockedModifiers();
+                    }
+                }
             } else if (state == SessionManager::ConnectionState::Connected && tabs_->currentIndex() == 4) {
                 tabs_->setCurrentIndex(0);
             }
@@ -121,6 +191,11 @@ ControlDeckWidget::ControlDeckWidget(
         if (clipboardEdit_ != nullptr) {
             clipboardEdit_->setPlainText(text);
         }
+        for (const QPointer<QPlainTextEdit>& edit : splitClipboardEdits_) {
+            if (!edit.isNull()) {
+                edit->setPlainText(text);
+            }
+        }
     });
 
     connect(session_, &SessionManager::pointerPositionChanged, this, [this](const QPointF& pt) {
@@ -129,6 +204,8 @@ ControlDeckWidget::ControlDeckWidget(
         }
     });
 }
+
+ControlDeckWidget::~ControlDeckWidget() = default;
 
 void ControlDeckWidget::setScreenInfoProvider(ScreenInfoProvider provider)
 {
@@ -154,25 +231,166 @@ void ControlDeckWidget::selectTabByName(const QString& tabName)
     }
 }
 
+std::optional<ControlDeckWidget::SplitPaneKind> ControlDeckWidget::parseSplitPaneKind(const QString& name)
+{
+    const QString key = name.trimmed().toLower();
+    if (key == QLatin1String("keyboard") || key == QLatin1String("kbd")) {
+        return SplitPaneKind::Keyboard;
+    }
+    if (key == QLatin1String("trackpad") || key == QLatin1String("pad") || key == QLatin1String("mouse")) {
+        return SplitPaneKind::Trackpad;
+    }
+    if (key == QLatin1String("macros") || key == QLatin1String("macro")) {
+        return SplitPaneKind::Macros;
+    }
+    if (key == QLatin1String("clipboard") || key == QLatin1String("clip")) {
+        return SplitPaneKind::Clipboard;
+    }
+    return std::nullopt;
+}
+
+void ControlDeckWidget::setSplitPanes(SplitPaneKind left, SplitPaneKind right)
+{
+    splitLeftKind_ = left;
+    splitRightKind_ = right;
+
+    if (splitLeftCombo_ != nullptr) {
+        const QSignalBlocker blocker(splitLeftCombo_);
+        splitLeftCombo_->setCurrentIndex(paneKindToIndex(splitLeftKind_));
+    }
+    if (splitRightCombo_ != nullptr) {
+        const QSignalBlocker blocker(splitRightCombo_);
+        splitRightCombo_->setCurrentIndex(paneKindToIndex(splitRightKind_));
+    }
+
+    rebuildSplitSide(true, splitLeftKind_);
+    rebuildSplitSide(false, splitRightKind_);
+    applyDefaultSplitSizes();
+    saveSplitPreferences();
+}
+
+void ControlDeckWidget::applyDefaultSplitSizes()
+{
+    if (splitSplitter_ == nullptr) {
+        return;
+    }
+    if (splitLeftKind_ == SplitPaneKind::Keyboard && splitRightKind_ != SplitPaneKind::Keyboard) {
+        splitSplitter_->setSizes({440, 340});
+    } else if (splitRightKind_ == SplitPaneKind::Keyboard && splitLeftKind_ != SplitPaneKind::Keyboard) {
+        splitSplitter_->setSizes({340, 440});
+    } else {
+        splitSplitter_->setSizes({390, 390});
+    }
+}
+
+void ControlDeckWidget::swapSplitSides()
+{
+    setSplitPanes(splitRightKind_, splitLeftKind_);
+}
+
+void ControlDeckWidget::cycleFitMode()
+{
+    fitModeIndex_ = (fitModeIndex_ + 1) % 3;
+    if (display_ != nullptr) {
+        if (fitModeIndex_ == 0) {
+            display_->setFitMode(ViewportModel::FitMode::FitScreen);
+            display_->resetZoom();
+        } else if (fitModeIndex_ == 1) {
+            display_->setFitMode(ViewportModel::FitMode::FitWidth);
+        } else {
+            display_->setFitMode(ViewportModel::FitMode::OneToOne);
+        }
+    }
+    if (fitModeButton_ != nullptr) {
+        const QString labels[] = {
+            QStringLiteral("Fit"),
+            QStringLiteral("Fit W"),
+            QStringLiteral("1:1"),
+        };
+        fitModeButton_->setText(labels[fitModeIndex_]);
+    }
+}
+
+void ControlDeckWidget::loadSplitPreferences()
+{
+    QSettings settings(QStringLiteral("DuoGuac"), QStringLiteral("DuoGuac"));
+    const QString leftKey = settings.value(QStringLiteral("ui/splitLeft"), QStringLiteral("keyboard")).toString();
+    const QString rightKey = settings.value(QStringLiteral("ui/splitRight"), QStringLiteral("trackpad")).toString();
+    splitLeftKind_ = parseSplitPaneKind(leftKey).value_or(SplitPaneKind::Keyboard);
+    splitRightKind_ = parseSplitPaneKind(rightKey).value_or(SplitPaneKind::Trackpad);
+}
+
+void ControlDeckWidget::saveSplitPreferences() const
+{
+    QSettings settings(QStringLiteral("DuoGuac"), QStringLiteral("DuoGuac"));
+    settings.setValue(QStringLiteral("ui/splitLeft"), paneKindToKey(splitLeftKind_));
+    settings.setValue(QStringLiteral("ui/splitRight"), paneKindToKey(splitRightKind_));
+}
+
+void ControlDeckWidget::wireKeyboard(TouchKeyboardWidget* kb)
+{
+    connect(kb, &TouchKeyboardWidget::keyEventsGenerated, session_, &SessionManager::sendKeyEvents);
+}
+
+void ControlDeckWidget::wireTrackpad(TrackpadWidget* pad)
+{
+    connect(pad, &TrackpadWidget::relativeMove, session_, &SessionManager::sendPointerDelta);
+    connect(pad, &TrackpadWidget::mouseButtonChanged, session_, &SessionManager::sendMouseButton);
+    connect(pad, &TrackpadWidget::mouseClick, session_, &SessionManager::sendMouseClick);
+    connect(pad, &TrackpadWidget::wheelScroll, session_, &SessionManager::sendWheel);
+}
+
+void ControlDeckWidget::bindClipboardControls(
+    QPlainTextEdit* edit,
+    QPushButton* pullBtn,
+    QPushButton* sendBtn,
+    QPushButton* sendPasteBtn,
+    QPushButton* typeBtn)
+{
+    connect(pullBtn, &QPushButton::clicked, this, [edit]() {
+        if (const QClipboard* cb = QGuiApplication::clipboard()) {
+            edit->setPlainText(cb->text());
+        }
+    });
+    connect(sendBtn, &QPushButton::clicked, this, [this, edit]() {
+        session_->sendClipboardText(edit->toPlainText(), false);
+    });
+    connect(sendPasteBtn, &QPushButton::clicked, this, [this, edit]() {
+        session_->sendClipboardText(edit->toPlainText(), true);
+    });
+    connect(typeBtn, &QPushButton::clicked, this, [this, edit]() {
+        session_->typeClipboardAsKeys(edit->toPlainText());
+    });
+}
+
 void ControlDeckWidget::buildUi()
 {
     setAttribute(Qt::WA_StyledBackground, true);
     setStyleSheet(QStringLiteral(
         "QWidget { background-color: #141820; color: #e5ebf5; }"
         "QTabWidget::pane { border: 1px solid #2a3140; background: #141820; }"
-        "QTabBar::tab { background: #1c222e; color: #b7c3d6; padding: 6px 12px; border: 1px solid #2a3140; border-bottom: none; border-top-left-radius: 6px; border-top-right-radius: 6px; margin-right: 2px; font-weight: 600; }"
-        "QTabBar::tab:selected { background: #263147; color: #ffffff; }"
-        "QPushButton { background-color: #232936; color: #e6ecf5; border: 1px solid #323a4b; border-radius: 5px; padding: 4px 10px; font-weight: 600; }"
+        "QTabBar { background: #141820; border: none; }"
+        "QTabBar::tab { background: #1c222e; color: #b7c3d6; min-height: 40px; padding: 6px 10px; border: 1px solid #2a3140; border-bottom: none; border-top-left-radius: 6px; border-top-right-radius: 6px; margin-right: 2px; font-size: 14px; font-weight: 700; }"
+        "QTabBar::tab:selected { background: #263147; color: #ffffff; border-color: #4b6188; }"
+        "QPushButton { background-color: #232936; color: #e6ecf5; border: 1px solid #323a4b; border-radius: 6px; padding: 4px 10px; font-weight: 600; font-size: 13px; }"
         "QPushButton:hover { background-color: #2c3445; }"
         "QPushButton:pressed { background-color: #3a465e; }"
         "QPushButton:checked { background-color: #1d6fe8; border-color: #93c5fd; color: #ffffff; }"
-        "QPushButton[barBtn=\"true\"] { padding: 3px 6px; font-size: 12px; }"
-        "QPushButton[splitBtn=\"true\"] { padding: 2px 3px; font-size: 12px; }"
+        "QPushButton[barBtn=\"true\"] { padding: 4px 10px; font-size: 13px; }"
+        "QPushButton[splitBtn=\"true\"] { padding: 2px 3px; font-size: 13px; }"
         "QPushButton[btnRole=\"accent\"] { background-color: #1f4f99; border-color: #4b86db; color: #ffffff; }"
         "QPushButton[btnRole=\"danger\"] { background-color: #5c2329; border-color: #8f3b43; }"
         "QPushButton[btnRole=\"danger\"]:disabled { background-color: #2a1c20; color: #7e686d; border-color: #452930; }"
         "QPushButton[btnRole=\"exit\"] { background-color: #3a2630; border-color: #6b4252; color: #f0d7de; }"
-        "QLineEdit, QPlainTextEdit, QListWidget, QTreeWidget { background-color: #1b202b; color: #eef3fb; border: 1px solid #323a4b; border-radius: 5px; }"));
+        "QComboBox { background-color: #232936; color: #e6ecf5; border: 1px solid #3c465c; border-radius: 6px; padding: 4px 36px 4px 12px; font-size: 14px; font-weight: 600; }"
+        "QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 32px; border-left: 1px solid #323a4b; }"
+        "QComboBox::down-arrow { width: 0px; height: 0px; border-left: 6px solid transparent; border-right: 6px solid transparent; border-top: 7px solid #9bb0cf; }"
+        "QComboBox QAbstractItemView { background-color: #1b202b; color: #eef3fb; selection-background-color: #1d6fe8; border: 1px solid #3c465c; }"
+        "QComboBox QAbstractItemView::item { min-height: 44px; padding: 8px 12px; font-size: 14px; }"
+        "QSplitter::handle { background-color: #262f40; width: 10px; border-radius: 3px; }"
+        "QLineEdit, QPlainTextEdit, QListWidget, QTreeWidget { background-color: #1b202b; color: #eef3fb; border: 1px solid #323a4b; border-radius: 5px; font-size: 13px; }"
+        "QListWidget::item, QTreeWidget::item { min-height: 38px; padding: 6px; font-size: 13px; }"
+        "QDialog QPushButton { min-height: 44px; min-width: 96px; font-size: 14px; }"));
 
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(6, 4, 6, 6);
@@ -182,20 +400,18 @@ void ControlDeckWidget::buildUi()
 
     tabs_ = new QTabWidget(this);
     tabs_->setFocusPolicy(Qt::NoFocus);
+    tabs_->tabBar()->setExpanding(true);
 
-    keyboard_ = new TouchKeyboardWidget(this);
-    connect(keyboard_, &TouchKeyboardWidget::keyEventsGenerated, session_, &SessionManager::sendKeyEvents);
+    keyboard_ = new TouchKeyboardWidget(this, false);
+    wireKeyboard(keyboard_);
 
-    trackpad_ = new TrackpadWidget(this);
-    connect(trackpad_, &TrackpadWidget::relativeMove, session_, &SessionManager::sendPointerDelta);
-    connect(trackpad_, &TrackpadWidget::mouseButtonChanged, session_, &SessionManager::sendMouseButton);
-    connect(trackpad_, &TrackpadWidget::mouseClick, session_, &SessionManager::sendMouseClick);
-    connect(trackpad_, &TrackpadWidget::wheelScroll, session_, &SessionManager::sendWheel);
+    trackpad_ = new TrackpadWidget(this, false);
+    wireTrackpad(trackpad_);
 
     tabs_->addTab(keyboard_, QStringLiteral("Keyboard"));
     tabs_->addTab(trackpad_, QStringLiteral("Trackpad"));
     tabs_->addTab(buildSplitTab(), QStringLiteral("Split"));
-    tabs_->addTab(buildClipboardTab(), QStringLiteral("Clipboard && Macros"));
+    tabs_->addTab(buildClipboardTab(), QStringLiteral("Clipboard"));
     tabs_->addTab(buildServersTab(), QStringLiteral("Servers"));
 
     if (session_->profiles().isEmpty() || !session_->isLoggedIn()) {
@@ -210,39 +426,19 @@ QWidget* ControlDeckWidget::buildTopBar()
     auto* bar = new QWidget(this);
     auto* layout = new QHBoxLayout(bar);
     layout->setContentsMargins(2, 2, 2, 2);
-    layout->setSpacing(3);
+    layout->setSpacing(4);
 
     statusLabel_ = new QLabel(QStringLiteral("Disconnected"), bar);
     statusLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     statusLabel_->setMinimumWidth(80);
-    statusLabel_->setStyleSheet(QStringLiteral("color: #9bb0cf; font-weight: 600; padding-left: 4px;"));
+    statusLabel_->setStyleSheet(QStringLiteral("color: #9bb0cf; font-weight: 600; font-size: 13px; padding-left: 4px;"));
     layout->addWidget(statusLabel_, 1);
 
-    auto* fitBtn = makeTopBarButton(QStringLiteral("Fit"), bar);
-    connect(fitBtn, &QPushButton::clicked, this, [this]() {
-        if (display_ != nullptr) {
-            display_->setFitMode(ViewportModel::FitMode::FitScreen);
-        }
-    });
-    layout->addWidget(fitBtn);
+    fitModeButton_ = makeTopBarButton(QStringLiteral("Fit"), bar, 62);
+    connect(fitModeButton_, &QPushButton::clicked, this, &ControlDeckWidget::cycleFitMode);
+    layout->addWidget(fitModeButton_);
 
-    auto* fitWBtn = makeTopBarButton(QStringLiteral("Fit W"), bar);
-    connect(fitWBtn, &QPushButton::clicked, this, [this]() {
-        if (display_ != nullptr) {
-            display_->setFitMode(ViewportModel::FitMode::FitWidth);
-        }
-    });
-    layout->addWidget(fitWBtn);
-
-    auto* oneToOneBtn = makeTopBarButton(QStringLiteral("1:1"), bar);
-    connect(oneToOneBtn, &QPushButton::clicked, this, [this]() {
-        if (display_ != nullptr) {
-            display_->setFitMode(ViewportModel::FitMode::OneToOne);
-        }
-    });
-    layout->addWidget(oneToOneBtn);
-
-    auto* zoomOutBtn = makeTopBarButton(QStringLiteral("-"), bar);
+    auto* zoomOutBtn = makeTopBarButton(QStringLiteral("−"), bar, 44);
     connect(zoomOutBtn, &QPushButton::clicked, this, [this]() {
         if (display_ != nullptr) {
             display_->zoomBy(0.8);
@@ -250,7 +446,7 @@ QWidget* ControlDeckWidget::buildTopBar()
     });
     layout->addWidget(zoomOutBtn);
 
-    auto* zoomInBtn = makeTopBarButton(QStringLiteral("+"), bar);
+    auto* zoomInBtn = makeTopBarButton(QStringLiteral("+"), bar, 44);
     connect(zoomInBtn, &QPushButton::clicked, this, [this]() {
         if (display_ != nullptr) {
             display_->zoomBy(1.25);
@@ -258,40 +454,21 @@ QWidget* ControlDeckWidget::buildTopBar()
     });
     layout->addWidget(zoomInBtn);
 
-    auto* resetZoomBtn = makeTopBarButton(QStringLiteral("Reset"), bar);
-    connect(resetZoomBtn, &QPushButton::clicked, this, [this]() {
-        if (display_ != nullptr) {
-            display_->resetZoom();
-        }
-    });
-    layout->addWidget(resetZoomBtn);
-
-    muteButton_ = makeTopBarButton(QStringLiteral("Mute"), bar, true);
+    muteButton_ = makeTopBarButton(QStringLiteral("Mute"), bar, 64, true);
     connect(muteButton_, &QAbstractButton::toggled, session_, &SessionManager::setAudioMuted);
     layout->addWidget(muteButton_);
 
-    auto* pasteBtn = makeTopBarButton(QStringLiteral("Paste"), bar);
-    connect(pasteBtn, &QPushButton::clicked, this, [this]() {
-        if (const QClipboard* cb = QGuiApplication::clipboard()) {
-            const QString text = cb->text();
-            if (!text.isEmpty()) {
-                session_->sendClipboardText(text, true);
-            }
-        }
-    });
-    layout->addWidget(pasteBtn);
-
-    auto* swapBtn = makeTopBarButton(QStringLiteral("Swap"), bar);
+    auto* swapBtn = makeTopBarButton(QStringLiteral("Swap"), bar, 64);
     connect(swapBtn, &QPushButton::clicked, this, &ControlDeckWidget::swapScreensRequested);
     layout->addWidget(swapBtn);
 
-    disconnectButton_ = makeTopBarButton(QStringLiteral("Disconnect"), bar);
+    disconnectButton_ = makeTopBarButton(QStringLiteral("Disconnect"), bar, 92);
     disconnectButton_->setEnabled(false);
     disconnectButton_->setProperty("btnRole", QStringLiteral("danger"));
     connect(disconnectButton_, &QPushButton::clicked, session_, &SessionManager::disconnectSession);
     layout->addWidget(disconnectButton_);
 
-    auto* exitBtn = makeTopBarButton(QStringLiteral("Exit"), bar);
+    auto* exitBtn = makeTopBarButton(QStringLiteral("Exit"), bar, 56);
     exitBtn->setProperty("btnRole", QStringLiteral("exit"));
     connect(exitBtn, &QPushButton::clicked, this, &ControlDeckWidget::quitRequested);
     layout->addWidget(exitBtn);
@@ -299,67 +476,204 @@ QWidget* ControlDeckWidget::buildTopBar()
     return bar;
 }
 
+QWidget* ControlDeckWidget::createSplitModule(SplitPaneKind kind, QWidget* parent)
+{
+    switch (kind) {
+    case SplitPaneKind::Keyboard: {
+        auto* kb = new TouchKeyboardWidget(parent, true);
+        wireKeyboard(kb);
+        splitKeyboards_.removeIf([](const QPointer<TouchKeyboardWidget>& p) { return p.isNull(); });
+        splitKeyboards_.append(kb);
+        return kb;
+    }
+    case SplitPaneKind::Trackpad: {
+        auto* pad = new TrackpadWidget(parent, true);
+        wireTrackpad(pad);
+        return pad;
+    }
+    case SplitPaneKind::Macros: {
+        auto* padPanel = new QWidget(parent);
+        auto* grid = new QGridLayout(padPanel);
+        grid->setContentsMargins(2, 2, 2, 2);
+        grid->setSpacing(4);
+
+        auto addKey = [&](int r, int c, const QString& label, uint32_t ks) {
+            auto* btn = makeBarButton(label, padPanel);
+            btn->setProperty("splitBtn", true);
+            btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+            btn->setMinimumHeight(46);
+            connect(btn, &QPushButton::clicked, this, [this, ks]() {
+                session_->sendKeyEvent(true, ks);
+                session_->sendKeyEvent(false, ks);
+            });
+            grid->addWidget(btn, r, c);
+        };
+        auto addCombo = [&](int r, int c, const QString& label, bool ctrl, bool alt, bool shift, bool super, uint32_t ks, char32_t ch = 0) {
+            auto* btn = makeBarButton(label, padPanel);
+            btn->setProperty("splitBtn", true);
+            btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+            btn->setMinimumHeight(46);
+            connect(btn, &QPushButton::clicked, this, [this, ctrl, alt, shift, super, ks, ch]() {
+                session_->sendKeyEvents(buildChordEvents(ctrl, alt, shift, super, ks, ch));
+            });
+            grid->addWidget(btn, r, c);
+        };
+
+        addKey(0, 0, QStringLiteral("Esc"), keysym::Escape);
+        addKey(0, 1, QStringLiteral("Tab"), keysym::Tab);
+        addKey(0, 2, QStringLiteral("Win"), keysym::SuperL);
+        addKey(0, 3, QStringLiteral("Del"), keysym::Delete);
+
+        addKey(1, 0, QStringLiteral("Bksp"), keysym::BackSpace);
+        addKey(1, 1, QStringLiteral("↑"), keysym::Up);
+        addKey(1, 2, QStringLiteral("Enter"), keysym::Return);
+        addKey(1, 3, QStringLiteral("PgUp"), keysym::PageUp);
+
+        addKey(2, 0, QStringLiteral("←"), keysym::Left);
+        addKey(2, 1, QStringLiteral("↓"), keysym::Down);
+        addKey(2, 2, QStringLiteral("→"), keysym::Right);
+        addKey(2, 3, QStringLiteral("PgDn"), keysym::PageDown);
+
+        addCombo(3, 0, QStringLiteral("Copy"), true, false, false, false, 0, U'c');
+        addCombo(3, 1, QStringLiteral("Paste"), true, false, false, false, 0, U'v');
+        addCombo(3, 2, QStringLiteral("Alt+Tab"), false, true, false, false, keysym::Tab);
+        addCombo(3, 3, QStringLiteral("C+A+Del"), true, true, false, false, keysym::Delete);
+        return padPanel;
+    }
+    case SplitPaneKind::Clipboard: {
+        auto* clipPanel = new QWidget(parent);
+        auto* vbox = new QVBoxLayout(clipPanel);
+        vbox->setContentsMargins(2, 2, 2, 2);
+        vbox->setSpacing(5);
+
+        auto* edit = new QPlainTextEdit(clipPanel);
+        edit->setPlaceholderText(QStringLiteral("Clipboard text (UTF-8 / emoji safe)..."));
+        if (clipboardEdit_ != nullptr && !clipboardEdit_->toPlainText().isEmpty()) {
+            edit->setPlainText(clipboardEdit_->toPlainText());
+        }
+        splitClipboardEdits_.removeIf([](const QPointer<QPlainTextEdit>& p) { return p.isNull(); });
+        splitClipboardEdits_.append(edit);
+        vbox->addWidget(edit, 1);
+
+        auto* btnGrid = new QGridLayout();
+        btnGrid->setSpacing(5);
+        auto* pullBtn = makeBarButton(QStringLiteral("Pull OS"), clipPanel);
+        pullBtn->setMinimumHeight(44);
+        auto* sendBtn = makeBarButton(QStringLiteral("Send"), clipPanel);
+        sendBtn->setMinimumHeight(44);
+        auto* sendPasteBtn = makeBarButton(QStringLiteral("Send && Paste"), clipPanel);
+        sendPasteBtn->setMinimumHeight(44);
+        auto* typeBtn = makeBarButton(QStringLiteral("Type Keys"), clipPanel);
+        typeBtn->setMinimumHeight(44);
+
+        bindClipboardControls(edit, pullBtn, sendBtn, sendPasteBtn, typeBtn);
+        btnGrid->addWidget(pullBtn, 0, 0);
+        btnGrid->addWidget(sendBtn, 0, 1);
+        btnGrid->addWidget(sendPasteBtn, 1, 0);
+        btnGrid->addWidget(typeBtn, 1, 1);
+        vbox->addLayout(btnGrid);
+        return clipPanel;
+    }
+    }
+    return new QWidget(parent);
+}
+
+void ControlDeckWidget::rebuildSplitSide(bool isLeft, SplitPaneKind kind)
+{
+    QWidget* host = isLeft ? splitLeftHost_ : splitRightHost_;
+    if (host == nullptr || host->layout() == nullptr) {
+        return;
+    }
+    QLayout* layout = host->layout();
+    while (QLayoutItem* item = layout->takeAt(0)) {
+        if (QWidget* w = item->widget()) {
+            w->hide();
+            w->deleteLater();
+        }
+        delete item;
+    }
+    layout->addWidget(createSplitModule(kind, host));
+}
+
 QWidget* ControlDeckWidget::buildSplitTab()
 {
     auto* container = new QWidget(this);
-    auto* layout = new QHBoxLayout(container);
-    layout->setContentsMargins(4, 4, 4, 4);
-    layout->setSpacing(6);
+    auto* root = new QVBoxLayout(container);
+    root->setContentsMargins(4, 4, 4, 4);
+    root->setSpacing(5);
 
-    auto* padPanel = new QWidget(container);
-    auto* grid = new QGridLayout(padPanel);
-    grid->setContentsMargins(0, 0, 0, 0);
-    grid->setSpacing(4);
+    auto* selectorRow = new QHBoxLayout();
+    selectorRow->setContentsMargins(2, 2, 2, 2);
+    selectorRow->setSpacing(6);
 
-    auto addKey = [&](int r, int c, const QString& label, uint32_t ks, int rSpan = 1, int cSpan = 1) {
-        auto* btn = makeBarButton(label, padPanel);
-        btn->setProperty("splitBtn", true);
-        btn->setMinimumHeight(38);
-        connect(btn, &QPushButton::clicked, this, [this, ks]() {
-            session_->sendKeyEvent(true, ks);
-            session_->sendKeyEvent(false, ks);
-        });
-        grid->addWidget(btn, r, c, rSpan, cSpan);
-    };
-    auto addCombo = [&](int r, int c, const QString& label, bool ctrl, bool alt, bool shift, bool super, uint32_t ks, char32_t ch = 0) {
-        auto* btn = makeBarButton(label, padPanel);
-        btn->setProperty("splitBtn", true);
-        btn->setMinimumHeight(38);
-        connect(btn, &QPushButton::clicked, this, [this, ctrl, alt, shift, super, ks, ch]() {
-            session_->sendKeyEvents(buildChordEvents(ctrl, alt, shift, super, ks, ch));
-        });
-        grid->addWidget(btn, r, c);
-    };
+    auto* leftLbl = new QLabel(QStringLiteral("Left:"), container);
+    leftLbl->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 13px; color: #9bb0cf;"));
+    selectorRow->addWidget(leftLbl);
 
-    addKey(0, 0, QStringLiteral("Esc"), keysym::Escape);
-    addKey(0, 1, QStringLiteral("Tab"), keysym::Tab);
-    addKey(0, 2, QStringLiteral("Win"), keysym::SuperL);
-    addKey(0, 3, QStringLiteral("Del"), keysym::Delete);
+    splitLeftCombo_ = new QComboBox(container);
+    populateSplitCombo(splitLeftCombo_);
+    splitLeftCombo_->setCurrentIndex(paneKindToIndex(splitLeftKind_));
+    selectorRow->addWidget(splitLeftCombo_, 1);
 
-    addKey(1, 0, QStringLiteral("Bksp"), keysym::BackSpace);
-    addKey(1, 1, QStringLiteral("↑"), keysym::Up);
-    addKey(1, 2, QStringLiteral("Enter"), keysym::Return);
-    addKey(1, 3, QStringLiteral("PgUp"), keysym::PageUp);
+    auto* swapSidesBtn = makeBarButton(QStringLiteral("⇄"), container);
+    swapSidesBtn->setMinimumWidth(52);
+    swapSidesBtn->setMinimumHeight(40);
+    swapSidesBtn->setStyleSheet(QStringLiteral("font-size: 16px; font-weight: 700;"));
+    connect(swapSidesBtn, &QPushButton::clicked, this, &ControlDeckWidget::swapSplitSides);
+    selectorRow->addWidget(swapSidesBtn);
 
-    addKey(2, 0, QStringLiteral("←"), keysym::Left);
-    addKey(2, 1, QStringLiteral("↓"), keysym::Down);
-    addKey(2, 2, QStringLiteral("→"), keysym::Right);
-    addKey(2, 3, QStringLiteral("PgDn"), keysym::PageDown);
+    auto* rightLbl = new QLabel(QStringLiteral("Right:"), container);
+    rightLbl->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 13px; color: #9bb0cf;"));
+    selectorRow->addWidget(rightLbl);
 
-    addCombo(3, 0, QStringLiteral("Copy"), true, false, false, false, 0, U'c');
-    addCombo(3, 1, QStringLiteral("Paste"), true, false, false, false, 0, U'v');
-    addCombo(3, 2, QStringLiteral("Alt+Tab"), false, true, false, false, keysym::Tab);
-    addCombo(3, 3, QStringLiteral("C+A+Del"), true, true, false, false, keysym::Delete);
+    splitRightCombo_ = new QComboBox(container);
+    populateSplitCombo(splitRightCombo_);
+    splitRightCombo_->setCurrentIndex(paneKindToIndex(splitRightKind_));
+    selectorRow->addWidget(splitRightCombo_, 1);
 
-    layout->addWidget(padPanel, 2);
+    root->addLayout(selectorRow);
 
-    splitTrackpad_ = new TrackpadWidget(container, true);
-    connect(splitTrackpad_, &TrackpadWidget::relativeMove, session_, &SessionManager::sendPointerDelta);
-    connect(splitTrackpad_, &TrackpadWidget::mouseButtonChanged, session_, &SessionManager::sendMouseButton);
-    connect(splitTrackpad_, &TrackpadWidget::mouseClick, session_, &SessionManager::sendMouseClick);
-    connect(splitTrackpad_, &TrackpadWidget::wheelScroll, session_, &SessionManager::sendWheel);
-    layout->addWidget(splitTrackpad_, 3);
+    splitSplitter_ = new QSplitter(Qt::Horizontal, container);
+    splitSplitter_->setHandleWidth(10);
+    splitSplitter_->setChildrenCollapsible(false);
 
+    splitLeftHost_ = new QWidget(splitSplitter_);
+    splitLeftHost_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
+    splitLeftHost_->setMinimumWidth(260);
+    auto* leftLayout = new QVBoxLayout(splitLeftHost_);
+    leftLayout->setContentsMargins(0, 0, 0, 0);
+    leftLayout->setSpacing(0);
+
+    splitRightHost_ = new QWidget(splitSplitter_);
+    splitRightHost_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
+    splitRightHost_->setMinimumWidth(260);
+    auto* rightLayout = new QVBoxLayout(splitRightHost_);
+    rightLayout->setContentsMargins(0, 0, 0, 0);
+    rightLayout->setSpacing(0);
+
+    splitSplitter_->addWidget(splitLeftHost_);
+    splitSplitter_->addWidget(splitRightHost_);
+    splitSplitter_->setStretchFactor(0, 1);
+    splitSplitter_->setStretchFactor(1, 1);
+    root->addWidget(splitSplitter_, 1);
+
+    connect(splitLeftCombo_, &QComboBox::currentIndexChanged, this, [this](int index) {
+        splitLeftKind_ = indexToPaneKind(index);
+        rebuildSplitSide(true, splitLeftKind_);
+        applyDefaultSplitSizes();
+        saveSplitPreferences();
+    });
+    connect(splitRightCombo_, &QComboBox::currentIndexChanged, this, [this](int index) {
+        splitRightKind_ = indexToPaneKind(index);
+        rebuildSplitSide(false, splitRightKind_);
+        applyDefaultSplitSizes();
+        saveSplitPreferences();
+    });
+
+    rebuildSplitSide(true, splitLeftKind_);
+    rebuildSplitSide(false, splitRightKind_);
+    applyDefaultSplitSizes();
+    QTimer::singleShot(0, this, &ControlDeckWidget::applyDefaultSplitSizes);
     return container;
 }
 
@@ -378,33 +692,18 @@ QWidget* ControlDeckWidget::buildClipboardTab()
     auto* clipBtns = new QHBoxLayout();
     clipBtns->setSpacing(5);
     auto* pullBtn = makeBarButton(QStringLiteral("Pull OS"), container);
-    pullBtn->setMinimumHeight(34);
-    connect(pullBtn, &QPushButton::clicked, this, [this]() {
-        if (const QClipboard* cb = QGuiApplication::clipboard()) {
-            clipboardEdit_->setPlainText(cb->text());
-        }
-    });
-    clipBtns->addWidget(pullBtn);
-
+    pullBtn->setMinimumHeight(46);
     auto* sendBtn = makeBarButton(QStringLiteral("Send"), container);
-    sendBtn->setMinimumHeight(34);
-    connect(sendBtn, &QPushButton::clicked, this, [this]() {
-        session_->sendClipboardText(clipboardEdit_->toPlainText(), false);
-    });
-    clipBtns->addWidget(sendBtn);
-
+    sendBtn->setMinimumHeight(46);
     auto* sendPasteBtn = makeBarButton(QStringLiteral("Send && Paste"), container);
-    sendPasteBtn->setMinimumHeight(34);
-    connect(sendPasteBtn, &QPushButton::clicked, this, [this]() {
-        session_->sendClipboardText(clipboardEdit_->toPlainText(), true);
-    });
-    clipBtns->addWidget(sendPasteBtn);
-
+    sendPasteBtn->setMinimumHeight(46);
     auto* typeBtn = makeBarButton(QStringLiteral("Type Keys"), container);
-    typeBtn->setMinimumHeight(34);
-    connect(typeBtn, &QPushButton::clicked, this, [this]() {
-        session_->typeClipboardAsKeys(clipboardEdit_->toPlainText());
-    });
+    typeBtn->setMinimumHeight(46);
+
+    bindClipboardControls(clipboardEdit_, pullBtn, sendBtn, sendPasteBtn, typeBtn);
+    clipBtns->addWidget(pullBtn);
+    clipBtns->addWidget(sendBtn);
+    clipBtns->addWidget(sendPasteBtn);
     clipBtns->addWidget(typeBtn);
     leftCol->addLayout(clipBtns);
     layout->addLayout(leftCol, 3);
@@ -416,7 +715,8 @@ QWidget* ControlDeckWidget::buildClipboardTab()
 
     auto addMacro = [&](int r, int c, const QString& label, bool ctrl, bool alt, bool shift, bool super, uint32_t ks, char32_t ch = 0) {
         auto* btn = makeBarButton(label, macroBox);
-        btn->setMinimumHeight(40);
+        btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        btn->setMinimumHeight(48);
         connect(btn, &QPushButton::clicked, this, [this, ctrl, alt, shift, super, ks, ch]() {
             session_->sendKeyEvents(buildChordEvents(ctrl, alt, shift, super, ks, ch));
         });
@@ -455,13 +755,13 @@ QWidget* ControlDeckWidget::buildServersTab()
 
     auto* srvBtns = new QHBoxLayout();
     auto* addBtn = makeBarButton(QStringLiteral("Add"), leftPane);
-    addBtn->setMinimumHeight(36);
+    addBtn->setMinimumHeight(46);
     addBtn->setProperty("btnRole", QStringLiteral("accent"));
     connect(addBtn, &QPushButton::clicked, this, [this]() { promptAddOrEditServer(nullptr); });
     srvBtns->addWidget(addBtn);
 
     auto* editBtn = makeBarButton(QStringLiteral("Edit"), leftPane);
-    editBtn->setMinimumHeight(36);
+    editBtn->setMinimumHeight(46);
     connect(editBtn, &QPushButton::clicked, this, [this]() {
         const int row = serverList_->currentRow();
         if (row >= 0 && row < session_->profiles().size()) {
@@ -472,7 +772,7 @@ QWidget* ControlDeckWidget::buildServersTab()
     srvBtns->addWidget(editBtn);
 
     auto* delBtn = makeBarButton(QStringLiteral("Delete"), leftPane);
-    delBtn->setMinimumHeight(36);
+    delBtn->setMinimumHeight(46);
     connect(delBtn, &QPushButton::clicked, this, [this]() {
         const int row = serverList_->currentRow();
         if (row >= 0 && row < session_->profiles().size()) {
@@ -482,7 +782,7 @@ QWidget* ControlDeckWidget::buildServersTab()
     srvBtns->addWidget(delBtn);
 
     auto* signInBtn = makeBarButton(QStringLiteral("Sign In"), leftPane);
-    signInBtn->setMinimumHeight(36);
+    signInBtn->setMinimumHeight(46);
     connect(signInBtn, &QPushButton::clicked, this, &ControlDeckWidget::promptLoginForSelectedServer);
     srvBtns->addWidget(signInBtn);
 
@@ -496,18 +796,18 @@ QWidget* ControlDeckWidget::buildServersTab()
 
     auto* searchRow = new QHBoxLayout();
     treeSearchEdit_ = new QLineEdit(rightPane);
-    treeSearchEdit_->setMinimumHeight(34);
+    treeSearchEdit_->setMinimumHeight(42);
     treeSearchEdit_->setPlaceholderText(QStringLiteral("Search connections..."));
     connect(treeSearchEdit_, &QLineEdit::textChanged, this, &ControlDeckWidget::filterConnectionTree);
     searchRow->addWidget(treeSearchEdit_, 1);
 
     auto* refreshBtn = makeBarButton(QStringLiteral("Refresh"), rightPane);
-    refreshBtn->setMinimumHeight(36);
+    refreshBtn->setMinimumHeight(46);
     connect(refreshBtn, &QPushButton::clicked, session_, &SessionManager::refreshConnectionTrees);
     searchRow->addWidget(refreshBtn);
 
     auto* connectBtn = makeBarButton(QStringLiteral("Connect"), rightPane);
-    connectBtn->setMinimumHeight(36);
+    connectBtn->setMinimumHeight(46);
     connectBtn->setProperty("btnRole", QStringLiteral("accent"));
     connect(connectBtn, &QPushButton::clicked, this, &ControlDeckWidget::connectSelectedItem);
     searchRow->addWidget(connectBtn);
@@ -645,16 +945,16 @@ void ControlDeckWidget::promptAddOrEditServer(const ServerProfile* existing)
 {
     QDialog dlg(this);
     dlg.setWindowTitle(existing != nullptr ? QStringLiteral("Edit Guacamole Server") : QStringLiteral("Add Guacamole Server"));
-    dlg.setMinimumWidth(420);
+    dlg.setMinimumWidth(460);
     auto* form = new QFormLayout(&dlg);
 
     auto* nameEdit = new QLineEdit(existing != nullptr ? existing->name : QString(), &dlg);
-    nameEdit->setMinimumHeight(34);
+    nameEdit->setMinimumHeight(42);
     auto* urlEdit = new QLineEdit(existing != nullptr ? existing->baseUrl : QString(), &dlg);
-    urlEdit->setMinimumHeight(34);
+    urlEdit->setMinimumHeight(42);
     urlEdit->setPlaceholderText(QStringLiteral("https://guac.example/guacamole"));
     auto* userEdit = new QLineEdit(existing != nullptr ? existing->username : QString(), &dlg);
-    userEdit->setMinimumHeight(34);
+    userEdit->setMinimumHeight(42);
 
     form->addRow(QStringLiteral("Name:"), nameEdit);
     form->addRow(QStringLiteral("Server URL:"), urlEdit);
@@ -699,13 +999,13 @@ void ControlDeckWidget::promptLoginForSelectedServer()
 
     QDialog dlg(this);
     dlg.setWindowTitle(QStringLiteral("Sign In — %1").arg(profile.name.isEmpty() ? profile.baseUrl : profile.name));
-    dlg.setMinimumWidth(420);
+    dlg.setMinimumWidth(460);
     auto* form = new QFormLayout(&dlg);
 
     auto* userEdit = new QLineEdit(profile.username, &dlg);
-    userEdit->setMinimumHeight(34);
+    userEdit->setMinimumHeight(42);
     auto* passEdit = new QLineEdit(&dlg);
-    passEdit->setMinimumHeight(34);
+    passEdit->setMinimumHeight(42);
     passEdit->setEchoMode(QLineEdit::Password);
 
     form->addRow(QStringLiteral("Username:"), userEdit);
@@ -739,7 +1039,7 @@ void ControlDeckWidget::promptAdditionalCredentials(
 {
     QDialog dlg(this);
     dlg.setWindowTitle(QStringLiteral("Additional Credentials Required"));
-    dlg.setMinimumWidth(420);
+    dlg.setMinimumWidth(460);
     auto* layout = new QVBoxLayout(&dlg);
 
     if (!message.isEmpty()) {
@@ -754,13 +1054,13 @@ void ControlDeckWidget::promptAdditionalCredentials(
         if (field.extra.contains(QStringLiteral("secret"))) {
             const QString secret = field.extra.value(QStringLiteral("secret")).toString();
             auto* secretLbl = new QLineEdit(secret, &dlg);
-            secretLbl->setMinimumHeight(34);
+            secretLbl->setMinimumHeight(42);
             secretLbl->setReadOnly(true);
             form->addRow(QStringLiteral("TOTP Enrolment Secret:"), secretLbl);
         }
 
         auto* edit = new QLineEdit(&dlg);
-        edit->setMinimumHeight(34);
+        edit->setMinimumHeight(42);
         if (field.type == QLatin1String("PASSWORD") || field.name.contains(QLatin1String("password"), Qt::CaseInsensitive)) {
             edit->setEchoMode(QLineEdit::Password);
         }
@@ -822,13 +1122,13 @@ void ControlDeckWidget::promptRequiredParameters(const QStringList& names)
 {
     QDialog dlg(this);
     dlg.setWindowTitle(QStringLiteral("Connection Credentials Required"));
-    dlg.setMinimumWidth(420);
+    dlg.setMinimumWidth(460);
     auto* form = new QFormLayout(&dlg);
     QMap<QString, QLineEdit*> edits;
 
     for (const QString& name : names) {
         auto* edit = new QLineEdit(&dlg);
-        edit->setMinimumHeight(34);
+        edit->setMinimumHeight(42);
         if (name.contains(QLatin1String("password"), Qt::CaseInsensitive)) {
             edit->setEchoMode(QLineEdit::Password);
         }

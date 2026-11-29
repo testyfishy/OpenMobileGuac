@@ -80,6 +80,13 @@ DualScreenManager::DualScreenManager(
     if (!options_.initialTab.isEmpty()) {
         controlDeck_->selectTabByName(options_.initialTab);
     }
+    if (!options_.splitLeft.isEmpty() || !options_.splitRight.isEmpty()) {
+        const auto left = ControlDeckWidget::parseSplitPaneKind(options_.splitLeft)
+                              .value_or(controlDeck_->leftSplitPane());
+        const auto right = ControlDeckWidget::parseSplitPaneKind(options_.splitRight)
+                               .value_or(controlDeck_->rightSplitPane());
+        controlDeck_->setSplitPanes(left, right);
+    }
 
     connect(
         session_,

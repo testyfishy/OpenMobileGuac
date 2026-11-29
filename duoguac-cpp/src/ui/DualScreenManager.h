@@ -47,6 +47,8 @@ public:
         QString topScreenName;
         QString bottomScreenName;
         QString initialTab;
+        QString splitLeft;
+        QString splitRight;
     };
 
     DualScreenManager(SessionManager* session, const Options& options, QObject* parent = nullptr);
