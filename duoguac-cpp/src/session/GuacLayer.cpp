@@ -13,6 +13,7 @@ namespace duoguac {
 namespace {
 
 constexpr int kBackingGranularity = 64;
+constexpr int kMaxLayerDimension = 16384;
 constexpr qreal kPi = 3.14159265358979323846;
 constexpr qreal kTwoPi = 2.0 * kPi;
 
@@ -178,8 +179,8 @@ QImage GuacLayer::toImage() const
 
 void GuacLayer::resize(int newWidth, int newHeight)
 {
-    const int targetW = std::max(0, newWidth);
-    const int targetH = std::max(0, newHeight);
+    const int targetW = std::clamp(newWidth, 0, kMaxLayerDimension);
+    const int targetH = std::clamp(newHeight, 0, kMaxLayerDimension);
     if (targetW == width_ && targetH == height_) {
         return;
     }
@@ -198,6 +199,14 @@ void GuacLayer::resize(int newWidth, int newHeight)
 
     if (image_.width() != backingW || image_.height() != backingH) {
         QImage next(backingW, backingH, QImage::Format_ARGB32_Premultiplied);
+        if (next.isNull()) {
+            image_ = QImage();
+            width_ = 0;
+            height_ = 0;
+            empty_ = true;
+            reset();
+            return;
+        }
         next.fill(Qt::transparent);
 
         if (!empty_ && !image_.isNull() && width_ > 0 && height_ > 0) {

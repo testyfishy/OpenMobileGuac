@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_AUTOMOC ON)
 
 option(DUOGUAC_BUILD_TESTS "Build DuoGuac unit tests" ON)
+option(DUOGUAC_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network WebSockets Multimedia)
 
@@ -52,7 +53,11 @@ target_compile_options(duoguac_core
     PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4>
         $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
+        $<$<AND:$<BOOL:${DUOGUAC_ENABLE_SANITIZERS}>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-fsanitize=address,undefined -fno-omit-frame-pointer>
 )
+if(DUOGUAC_ENABLE_SANITIZERS AND NOT MSVC)
+    target_link_options(duoguac_core PUBLIC -fsanitize=address,undefined)
+endif()
 
 add_library(duoguac_session STATIC
     src/session/GuacAudioPlayer.cpp
@@ -82,6 +87,7 @@ target_compile_options(duoguac_session
     PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4>
         $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
+        $<$<AND:$<BOOL:${DUOGUAC_ENABLE_SANITIZERS}>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-fsanitize=address,undefined -fno-omit-frame-pointer>
 )
 
 add_library(duoguac_ui STATIC
@@ -118,6 +124,7 @@ target_compile_options(duoguac_ui
     PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4>
         $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
+        $<$<AND:$<BOOL:${DUOGUAC_ENABLE_SANITIZERS}>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-fsanitize=address,undefined -fno-omit-frame-pointer>
 )
 
 add_executable(duoguac
@@ -133,7 +140,11 @@ target_compile_options(duoguac
     PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/W4>
         $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
+        $<$<AND:$<BOOL:${DUOGUAC_ENABLE_SANITIZERS}>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-fsanitize=address,undefined -fno-omit-frame-pointer>
 )
+if(DUOGUAC_ENABLE_SANITIZERS AND NOT MSVC)
+    target_link_options(duoguac PRIVATE -fsanitize=address,undefined)
+endif()
 
 if(DUOGUAC_BUILD_TESTS)
     enable_testing()

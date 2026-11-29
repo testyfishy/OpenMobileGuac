@@ -13,6 +13,7 @@ constexpr qsizetype kMaxElementReserve = 1024 * 1024;
 
 void GuacParser::reset()
 {
+    ++resetGeneration_;
     state_ = State::ReadingLength;
     lengthBuf_.clear();
     elementBuf_.clear();
@@ -25,8 +26,9 @@ void GuacParser::reset()
 void GuacParser::fail(const QString& message)
 {
     hasError_ = true;
-    if (onError) {
-        onError(message);
+    const auto cb = onError;
+    if (cb) {
+        cb(message);
     }
 }
 
@@ -36,10 +38,11 @@ void GuacParser::receive(QStringView chunk)
         return;
     }
 
+    const uint64_t gen = resetGeneration_;
     qsizetype pos = 0;
     const qsizetype size = chunk.size();
 
-    while (pos < size && !hasError_) {
+    while (pos < size && !hasError_ && resetGeneration_ == gen) {
         switch (state_) {
         case State::ReadingLength: {
             const char16_t u = chunk[pos++].unicode();
@@ -140,8 +143,12 @@ void GuacParser::receive(QStringView chunk)
                 instr.args = std::move(currentElements_);
                 currentElements_.clear();
 
-                if (onInstruction) {
-                    onInstruction(std::move(instr));
+                const auto cb = onInstruction;
+                if (cb) {
+                    cb(std::move(instr));
+                    if (resetGeneration_ != gen) {
+                        return;
+                    }
                 }
             }
             break;

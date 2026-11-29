@@ -170,6 +170,7 @@ private:
     QTreeWidget* connectionTree_ = nullptr;
     QVector<ConnectionNode> loadedConnections_;
     int lastTappedConnIdx_ = -1;
+    QString lastConnectDeviceKey_;
     QElapsedTimer lastTapTimer_;
     QElapsedTimer lastConnectLaunchTimer_;
 
@@ -186,7 +187,7 @@ private:
     QWidget* extraAuthPage_ = nullptr;
     QLabel* extraAuthMsgLabel_ = nullptr;
     QFormLayout* extraAuthForm_ = nullptr;
-    QMap<QString, QLineEdit*> extraAuthInputs_;
+    QMap<QString, QPointer<QLineEdit>> extraAuthInputs_;
     QString pendingExtraAuthBaseUrl_;
     QMap<QString, QString> pendingLoginFields_;
 

@@ -246,6 +246,8 @@ ControlDeckWidget::ControlDeckWidget(
             const bool active = (state != SessionManager::ConnectionState::Disconnected);
             disconnectButton_->setEnabled(active);
             if (state == SessionManager::ConnectionState::Disconnected) {
+                lastTappedConnIdx_ = -1;
+                lastConnectDeviceKey_.clear();
                 keyboard_->releaseLockedModifiers();
                 for (const QPointer<TouchKeyboardWidget>& kb : splitKeyboards_) {
                     if (!kb.isNull()) {
@@ -1323,6 +1325,8 @@ void ControlDeckWidget::forgetSelectedServer()
     const bool removingActive = (profileId == session_->activeProfileId());
     session_->removeProfile(profileId);
     if (removingActive && connectionTree_ != nullptr) {
+        lastTappedConnIdx_ = -1;
+        lastConnectDeviceKey_.clear();
         loadedConnections_.clear();
         connectionTree_->clear();
         if (devicesHintLabel_ != nullptr) {
@@ -1361,6 +1365,7 @@ void ControlDeckWidget::reloginActiveServer()
 void ControlDeckWidget::populateConnectionTree(const QVector<ConnectionGroupNode>& trees)
 {
     lastTappedConnIdx_ = -1;
+    lastConnectDeviceKey_.clear();
     loadedConnections_.clear();
     connectionTree_->clear();
 
@@ -1443,12 +1448,16 @@ void ControlDeckWidget::connectConnectionItem(QTreeWidgetItem* item)
     if (idx < 0 || idx >= loadedConnections_.size()) {
         return;
     }
-    if (lastConnectLaunchTimer_.isValid() && lastConnectLaunchTimer_.elapsed() < 400) {
+    const ConnectionNode node = loadedConnections_.at(idx);
+    const QString devKey = node.dataSource + QLatin1Char(':') + node.identifier;
+    if (devKey == lastConnectDeviceKey_
+        && lastConnectLaunchTimer_.isValid()
+        && lastConnectLaunchTimer_.elapsed() < 400) {
         return;
     }
+    lastConnectDeviceKey_ = devKey;
     lastConnectLaunchTimer_.restart();
 
-    const ConnectionNode& node = loadedConnections_.at(idx);
     setServerNotice(QStringLiteral("Connecting to %1...").arg(node.name), false);
 
     QSize pxSize(1280, 720);
@@ -1473,6 +1482,7 @@ void ControlDeckWidget::connectSelectedItem()
         setServerNotice(QStringLiteral("Select a device (not a folder) first."), true);
         return;
     }
+    lastConnectDeviceKey_.clear();
     connectConnectionItem(item);
 }
 
@@ -1615,7 +1625,9 @@ void ControlDeckWidget::showInlineAdditionalCredentials(
 void ControlDeckWidget::submitInlineAdditionalCredentials()
 {
     for (auto it = extraAuthInputs_.cbegin(); it != extraAuthInputs_.cend(); ++it) {
-        pendingLoginFields_.insert(it.key(), it.value()->text());
+        if (!it.value().isNull()) {
+            pendingLoginFields_.insert(it.key(), it.value()->text());
+        }
     }
     setServerNotice(QStringLiteral("Verifying credentials..."), false);
     serverBodyStack_->setCurrentWidget(devicesPage_);

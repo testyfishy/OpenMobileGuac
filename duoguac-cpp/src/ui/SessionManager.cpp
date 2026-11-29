@@ -8,6 +8,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QGuiApplication>
+#include <QPointer>
 #include <QStandardPaths>
 #include <QTimeZone>
 #include <QUrl>
@@ -70,6 +71,9 @@ SessionManager::SessionManager(QObject* parent)
     connect(&tunnel_, &GuacTunnel::closedCleanly, this, [this]() {
         reconnectTimer_.stop();
         buttonMask_ = 0;
+        if (destroying_) {
+            return;
+        }
         const QString msg = userInitiatedDisconnect_
             ? QStringLiteral("Disconnected")
             : QStringLiteral("Session ended by server");
@@ -79,6 +83,9 @@ SessionManager::SessionManager(QObject* parent)
 
     connect(&tunnel_, &GuacTunnel::errorOccurred, this, [this](GuacStatusCode code, const QString& msg) {
         buttonMask_ = 0;
+        if (destroying_) {
+            return;
+        }
         qWarning("Tunnel error code=%d msg=%s", static_cast<int>(code), qPrintable(msg));
         if (!userInitiatedDisconnect_ && isAutoReconnectable(code) && reconnectAttempts_ < kMaxReconnectAttempts) {
             scheduleReconnect(msg);
@@ -89,7 +96,7 @@ SessionManager::SessionManager(QObject* parent)
     });
 
     connect(&client_, &GuacClient::synced, this, [this](qint64) {
-        if (state_ != ConnectionState::Connected) {
+        if (!destroying_ && state_ != ConnectionState::Connected) {
             reconnectAttempts_ = 0;
             qInfo("Session connected: %s", qPrintable(activeConnection_.name));
             setState(ConnectionState::Connected, QStringLiteral("Connected: %1").arg(activeConnection_.name));
@@ -97,11 +104,17 @@ SessionManager::SessionManager(QObject* parent)
     });
 
     connect(&client_, &GuacClient::parametersRequired, this, [this](const QStringList& names) {
+        if (destroying_) {
+            return;
+        }
         qInfo("Device parameters required: %s", qPrintable(names.join(QStringLiteral(", "))));
         emit connectionParametersRequired(names);
     });
 
     connect(&client_, &GuacClient::clipboardTextReceived, this, [this](const QString& text) {
+        if (destroying_) {
+            return;
+        }
         lastRemoteClipboard_ = text;
         if (QClipboard* cb = QGuiApplication::clipboard()) {
             cb->setText(text);
@@ -110,6 +123,9 @@ SessionManager::SessionManager(QObject* parent)
     });
 
     connect(&client_, &GuacClient::protocolError, this, [this](GuacStatusCode code, const QString& msg) {
+        if (destroying_) {
+            return;
+        }
         if (!userInitiatedDisconnect_ && isAutoReconnectable(code) && reconnectAttempts_ < kMaxReconnectAttempts) {
             scheduleReconnect(msg);
         } else {
@@ -120,6 +136,9 @@ SessionManager::SessionManager(QObject* parent)
 
 SessionManager::~SessionManager()
 {
+    destroying_ = true;
+    ++authOpGen_;
+    authClient_.abortAllRequests();
     reconnectTimer_.stop();
     userInitiatedDisconnect_ = true;
     tunnel_.disconnectFromServer();
@@ -134,7 +153,9 @@ QString SessionManager::tlsPinsFilePath()
 void SessionManager::setState(ConnectionState state, const QString& statusText)
 {
     state_ = state;
-    emit connectionStateChanged(state_, statusText);
+    if (!destroying_) {
+        emit connectionStateChanged(state_, statusText);
+    }
 }
 
 void SessionManager::addOrUpdateProfile(const ServerProfile& profile)
@@ -156,6 +177,22 @@ void SessionManager::addOrUpdateProfile(const ServerProfile& profile)
 
 void SessionManager::removeProfile(const QString& profileId)
 {
+    if (profileId == activeProfileId_) {
+        ++authOpGen_;
+        authClient_.abortAllRequests();
+        if (state_ != ConnectionState::Disconnected || reconnectTimer_.isActive()) {
+            disconnectSession();
+        }
+        activeProfileId_.clear();
+        currentSession_ = {};
+        activeConnection_ = {};
+        pendingFlow_ = PendingFlow::None;
+        pendingProfile_ = {};
+        pendingPassword_.clear();
+        pendingSaveOnAuthSuccess_ = false;
+        pendingAuthUsername_.clear();
+        pendingAuthPassword_.clear();
+    }
     for (qsizetype i = 0; i < profiles_.size(); ++i) {
         if (profiles_.at(i).id == profileId) {
             profiles_.removeAt(i);
@@ -264,13 +301,24 @@ void SessionManager::clearCredentials(const QString& profileId)
 
 void SessionManager::connectToServer(const ServerProfile& profile, bool forcePromptCredentials)
 {
-    activeProfileId_ = profile.id;
+    ++authOpGen_;
+    authClient_.abortAllRequests();
+
     const QStringList candidates = autoProbeCandidates(profile.baseUrl);
     if (candidates.isEmpty()) {
         emit authFailed(QStringLiteral("Invalid server address: %1").arg(profile.baseUrl));
         return;
     }
 
+    if (!activeProfileId_.isEmpty() && profile.id != activeProfileId_) {
+        if (state_ != ConnectionState::Disconnected || reconnectTimer_.isActive()) {
+            disconnectSession();
+        }
+        currentSession_ = {};
+        activeConnection_ = {};
+    }
+
+    activeProfileId_ = profile.id;
     pendingFlow_ = PendingFlow::ConnectToServer;
     pendingProfile_ = profile;
     pendingPassword_.clear();
@@ -284,6 +332,7 @@ void SessionManager::connectToServer(const ServerProfile& profile, bool forcePro
     emit serverProbing(QStringLiteral("Connecting to %1...").arg(displayHost));
 
     probeNextCandidate(
+        authOpGen_,
         profile.id,
         candidates,
         0,
@@ -301,12 +350,16 @@ void SessionManager::loginWithCredentials(
     const QString& password,
     bool saveCreds)
 {
+    ++authOpGen_;
+    authClient_.abortAllRequests();
+
     activeProfileId_ = profile.id;
     pendingSaveOnAuthSuccess_ = saveCreds;
     pendingAuthUsername_ = username;
     pendingAuthPassword_ = password;
 
     performLogin(
+        authOpGen_,
         profile.id,
         resolvedBaseUrl,
         {
@@ -327,13 +380,24 @@ void SessionManager::retryAfterTlsTrust()
 
 void SessionManager::probeAndLogin(const ServerProfile& profile, const QString& password)
 {
-    activeProfileId_ = profile.id;
+    ++authOpGen_;
+    authClient_.abortAllRequests();
+
     const QStringList candidates = autoProbeCandidates(profile.baseUrl);
     if (candidates.isEmpty()) {
         emit authFailed(QStringLiteral("Invalid server URL: %1").arg(profile.baseUrl));
         return;
     }
 
+    if (!activeProfileId_.isEmpty() && profile.id != activeProfileId_) {
+        if (state_ != ConnectionState::Disconnected || reconnectTimer_.isActive()) {
+            disconnectSession();
+        }
+        currentSession_ = {};
+        activeConnection_ = {};
+    }
+
+    activeProfileId_ = profile.id;
     pendingFlow_ = PendingFlow::LegacyProbeAndLogin;
     pendingProfile_ = profile;
     pendingPassword_ = password;
@@ -343,6 +407,7 @@ void SessionManager::probeAndLogin(const ServerProfile& profile, const QString& 
     pendingAuthPassword_.clear();
 
     probeNextCandidate(
+        authOpGen_,
         profile.id,
         candidates,
         0,
@@ -354,6 +419,7 @@ void SessionManager::probeAndLogin(const ServerProfile& profile, const QString& 
 }
 
 void SessionManager::probeNextCandidate(
+    uint64_t opGen,
     const QString& profileId,
     const QStringList& candidates,
     int index,
@@ -363,39 +429,47 @@ void SessionManager::probeNextCandidate(
     const QString& password,
     const QString& bestFailure)
 {
+    if (destroying_ || opGen != authOpGen_) {
+        return;
+    }
     if (index >= candidates.size()) {
         emit authFailed(bestFailure.isEmpty() ? QStringLiteral("Server unreachable") : bestFailure);
         return;
     }
 
     const QString candidate = candidates.at(index);
+    QPointer<SessionManager> self(this);
     authClient_.probeServer(
         candidate,
-        [this, profileId, candidates, index, promptCredsFlow, forcePromptCreds, username, password, bestFailure](
+        [self, opGen, profileId, candidates, index, promptCredsFlow, forcePromptCreds, username, password, bestFailure](
             const GuacAuthClient::ProbeResult& res) {
+            if (!self || self->destroying_ || opGen != self->authOpGen_) {
+                return;
+            }
             if (res.ok) {
-                ServerProfile updatedProfile = findProfileById(profileId).value_or(pendingProfile_);
-                for (ServerProfile& p : profiles_) {
+                ServerProfile updatedProfile = self->findProfileById(profileId).value_or(self->pendingProfile_);
+                for (ServerProfile& p : self->profiles_) {
                     if (p.id == profileId && p.baseUrl != res.baseUrl) {
                         p.baseUrl = res.baseUrl;
-                        ProfileStore::save(ProfileStore::defaultFilePath(), profiles_);
-                        emit profilesChanged();
+                        ProfileStore::save(ProfileStore::defaultFilePath(), self->profiles_);
+                        emit self->profilesChanged();
                         updatedProfile = p;
                         break;
                     }
                 }
                 if (updatedProfile.id == profileId) {
                     updatedProfile.baseUrl = res.baseUrl;
-                    pendingProfile_ = updatedProfile;
+                    self->pendingProfile_ = updatedProfile;
                 }
 
                 if (promptCredsFlow) {
-                    const auto saved = credentialStore_.get(profileId);
+                    const auto saved = self->credentialStore_.get(profileId);
                     if (!forcePromptCreds && saved.has_value()) {
-                        pendingSaveOnAuthSuccess_ = false;
-                        pendingAuthUsername_ = saved->username;
-                        pendingAuthPassword_ = saved->password;
-                        performLogin(
+                        self->pendingSaveOnAuthSuccess_ = false;
+                        self->pendingAuthUsername_ = saved->username;
+                        self->pendingAuthPassword_ = saved->password;
+                        self->performLogin(
+                            opGen,
                             profileId,
                             res.baseUrl,
                             {
@@ -404,12 +478,13 @@ void SessionManager::probeNextCandidate(
                             },
                             true);
                     } else {
-                        emit serverCredentialsRequired(updatedProfile, res.baseUrl, {});
+                        emit self->serverCredentialsRequired(updatedProfile, res.baseUrl, {});
                     }
                     return;
                 }
 
-                performLogin(
+                self->performLogin(
+                    opGen,
                     profileId,
                     res.baseUrl,
                     {
@@ -421,7 +496,7 @@ void SessionManager::probeNextCandidate(
             }
 
             if (res.tlsFailed) {
-                setState(
+                self->setState(
                     ConnectionState::Disconnected,
                     QStringLiteral("TLS verification required for %1").arg(res.baseUrl));
                 return;
@@ -444,7 +519,8 @@ void SessionManager::probeNextCandidate(
             }
 
             const QString nextFailure = bestFailure.isEmpty() ? res.errorMessage : bestFailure;
-            probeNextCandidate(
+            self->probeNextCandidate(
+                opGen,
                 profileId,
                 candidates,
                 nextIndex,
@@ -457,31 +533,42 @@ void SessionManager::probeNextCandidate(
 }
 
 void SessionManager::performLogin(
+    uint64_t opGen,
     const QString& profileId,
     const QString& baseUrl,
     const QMap<QString, QString>& fields,
     bool usedSavedCreds)
 {
+    if (destroying_ || opGen != authOpGen_) {
+        return;
+    }
+    QPointer<SessionManager> self(this);
     authClient_.login(
         baseUrl,
         fields,
-        [this, profileId, baseUrl, usedSavedCreds](const GuacAuthClient::LoginResult& res) {
+        [self, opGen, profileId, baseUrl, usedSavedCreds](const GuacAuthClient::LoginResult& res) {
+            if (!self || self->destroying_ || opGen != self->authOpGen_) {
+                return;
+            }
             if (res.ok) {
                 qInfo("Resolved auth base URL: %s (authSucceeded follows login)", qPrintable(res.session.baseUrl));
-                activeProfileId_ = profileId;
-                currentSession_ = res.session;
-                if (pendingSaveOnAuthSuccess_) {
-                    saveCredentials(profileId, pendingAuthUsername_, pendingAuthPassword_);
+                self->activeProfileId_ = profileId;
+                self->currentSession_ = res.session;
+                if (self->pendingSaveOnAuthSuccess_) {
+                    self->saveCredentials(profileId, self->pendingAuthUsername_, self->pendingAuthPassword_);
                 }
-                pendingSaveOnAuthSuccess_ = false;
-                pendingAuthPassword_.clear();
-                emit authSucceeded(currentSession_);
-                refreshConnectionTrees();
+                self->pendingSaveOnAuthSuccess_ = false;
+                self->pendingAuthPassword_.clear();
+                emit self->authSucceeded(self->currentSession_);
+                if (!self || self->destroying_ || opGen != self->authOpGen_) {
+                    return;
+                }
+                self->refreshConnectionTrees();
                 return;
             }
 
             if (res.apiError && res.apiError->type == QLatin1String("INSUFFICIENT_CREDENTIALS")) {
-                emit additionalCredentialsRequired(
+                emit self->additionalCredentialsRequired(
                     baseUrl,
                     res.apiError->expected,
                     res.apiError->message);
@@ -493,27 +580,29 @@ void SessionManager::performLogin(
                     && (res.apiError->type == QLatin1String("INVALID_CREDENTIALS")
                         || res.apiError->type == QLatin1String("PERMISSION_DENIED")));
             if (usedSavedCreds && rejectedCreds) {
-                pendingSaveOnAuthSuccess_ = false;
-                pendingAuthPassword_.clear();
-                const ServerProfile profile = findProfileById(profileId).value_or(pendingProfile_);
-                emit serverCredentialsRequired(
+                self->pendingSaveOnAuthSuccess_ = false;
+                self->pendingAuthPassword_.clear();
+                const ServerProfile profile = self->findProfileById(profileId).value_or(self->pendingProfile_);
+                emit self->serverCredentialsRequired(
                     profile,
                     baseUrl,
                     QStringLiteral("Saved credentials were rejected. Please sign in again."));
                 return;
             }
 
-            pendingSaveOnAuthSuccess_ = false;
-            pendingAuthPassword_.clear();
+            self->pendingSaveOnAuthSuccess_ = false;
+            self->pendingAuthPassword_.clear();
             const QString failMsg = res.errorMessage.isEmpty() ? QStringLiteral("Sign-in failed") : res.errorMessage;
             qWarning("Auth failed on %s: %s", qPrintable(baseUrl), qPrintable(failMsg));
-            emit authFailed(failMsg);
+            emit self->authFailed(failMsg);
         });
 }
 
 void SessionManager::submitExtraAuthFields(const QString& baseUrl, const QMap<QString, QString>& fields)
 {
-    performLogin(activeProfileId_, baseUrl, fields, false);
+    ++authOpGen_;
+    authClient_.abortAllRequests();
+    performLogin(authOpGen_, activeProfileId_, baseUrl, fields, false);
 }
 
 void SessionManager::trustCertificate(const QString& hostKey, const QString& sha256Fingerprint)
@@ -524,21 +613,26 @@ void SessionManager::trustCertificate(const QString& hostKey, const QString& sha
 
 void SessionManager::refreshConnectionTrees()
 {
-    if (currentSession_.token.isEmpty()) {
+    if (destroying_ || currentSession_.token.isEmpty()) {
         return;
     }
+    QPointer<SessionManager> self(this);
+    const uint64_t opGen = authOpGen_;
     authClient_.fetchConnectionTrees(
         currentSession_,
-        [this](const GuacAuthClient::TreesResult& res) {
+        [self, opGen](const GuacAuthClient::TreesResult& res) {
+            if (!self || self->destroying_ || opGen != self->authOpGen_) {
+                return;
+            }
             if (res.sessionExpired) {
-                emit authFailed(QStringLiteral("Server sign-in expired. Please sign in again."));
+                emit self->authFailed(QStringLiteral("Server sign-in expired. Please sign in again."));
                 return;
             }
             if (!res.ok && res.trees.isEmpty()) {
-                emit authFailed(res.errorMessage);
+                emit self->authFailed(res.errorMessage);
                 return;
             }
-            emit connectionTreesReady(res.trees, res.unavailableDataSources);
+            emit self->connectionTreesReady(res.trees, res.unavailableDataSources);
         });
 }
 

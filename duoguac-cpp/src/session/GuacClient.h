@@ -17,6 +17,7 @@
 #include <QVector>
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <unordered_map>
@@ -115,8 +116,9 @@ private:
 
     QHash<int, IncomingStream> incomingStreams_;
     std::unordered_map<int, std::unique_ptr<GuacAudioPlayer>> audioPlayers_;
-    std::unordered_map<int, std::unique_ptr<GuacParser>> nestedParsers_;
+    std::unordered_map<int, std::shared_ptr<GuacParser>> nestedParsers_;
     QSet<int> activeOutputStreams_;
+    uint64_t resetGen_ = 0;
 };
 
 } // namespace duoguac
