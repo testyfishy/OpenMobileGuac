@@ -26,9 +26,11 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QScrollArea>
 #include <QScroller>
 #include <QScrollerProperties>
@@ -179,6 +181,29 @@ QWidget* makeSettingsCard(QWidget* parent)
         "QLabel { background: transparent; border: none; }"));
     return card;
 }
+
+class BackdropOverlay final : public QWidget {
+public:
+    BackdropOverlay(QWidget* parent, std::function<void()> onBackdropTap)
+        : QWidget(parent)
+        , onBackdropTap_(std::move(onBackdropTap))
+    {
+        setAttribute(Qt::WA_StyledBackground, true);
+        setStyleSheet(QStringLiteral("background-color: rgba(10, 13, 19, 205);"));
+    }
+
+protected:
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        if (childAt(event->position().toPoint()) == nullptr && onBackdropTap_) {
+            onBackdropTap_();
+        }
+        event->accept();
+    }
+
+private:
+    std::function<void()> onBackdropTap_;
+};
 
 } // namespace
 
@@ -391,6 +416,44 @@ void ControlDeckWidget::closeSettings()
 bool ControlDeckWidget::isSettingsOpen() const noexcept
 {
     return deckStack_ != nullptr && settingsPane_ != nullptr && deckStack_->currentWidget() == settingsPane_;
+}
+
+void ControlDeckWidget::showExitConfirmation()
+{
+    if (exitConfirmOverlay_ == nullptr) {
+        return;
+    }
+    if (exitConfirmMessageLabel_ != nullptr) {
+        const bool active = session_ != nullptr
+            && session_->connectionState() != SessionManager::ConnectionState::Disconnected;
+        exitConfirmMessageLabel_->setText(active
+                ? QStringLiteral("You have an active remote session. Exiting will disconnect it and close DuoGuac.")
+                : QStringLiteral("Are you sure you want to exit DuoGuac?"));
+    }
+    exitConfirmOverlay_->setGeometry(rect());
+    exitConfirmOverlay_->show();
+    exitConfirmOverlay_->raise();
+}
+
+void ControlDeckWidget::hideExitConfirmation()
+{
+    if (exitConfirmOverlay_ != nullptr) {
+        exitConfirmOverlay_->hide();
+    }
+}
+
+bool ControlDeckWidget::isExitConfirmationOpen() const noexcept
+{
+    return exitConfirmOverlay_ != nullptr && !exitConfirmOverlay_->isHidden();
+}
+
+void ControlDeckWidget::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    if (exitConfirmOverlay_ != nullptr && !exitConfirmOverlay_->isHidden()) {
+        exitConfirmOverlay_->setGeometry(rect());
+        exitConfirmOverlay_->raise();
+    }
 }
 
 void ControlDeckWidget::selectTabByName(const QString& tabName)
@@ -773,6 +836,81 @@ void ControlDeckWidget::buildUi()
     }
 
     root->addWidget(deckStack_, 1);
+    buildExitConfirmOverlay();
+}
+
+void ControlDeckWidget::buildExitConfirmOverlay()
+{
+    exitConfirmOverlay_ = new BackdropOverlay(this, [this]() {
+        HapticFeedback::instance().trigger(HapticStrength::Light);
+        hideExitConfirmation();
+    });
+    exitConfirmOverlay_->setObjectName(QStringLiteral("exitConfirmOverlay"));
+    exitConfirmOverlay_->hide();
+
+    auto* outer = new QVBoxLayout(exitConfirmOverlay_);
+    outer->setContentsMargins(24, 24, 24, 24);
+    outer->addStretch(1);
+
+    auto* row = new QHBoxLayout();
+    row->addStretch(1);
+
+    auto* card = new QFrame(exitConfirmOverlay_);
+    card->setMinimumWidth(340);
+    card->setMaximumWidth(460);
+    card->setStyleSheet(QStringLiteral(
+        "QFrame { background-color: #1b212d; border: 1.5px solid #404d66; border-radius: 14px; }"
+        "QLabel { background: transparent; border: none; }"));
+    auto* cardLayout = new QVBoxLayout(card);
+    cardLayout->setContentsMargins(22, 20, 22, 20);
+    cardLayout->setSpacing(14);
+
+    auto* titleLbl = new QLabel(QStringLiteral("Exit DuoGuac?"), card);
+    titleLbl->setAlignment(Qt::AlignCenter);
+    titleLbl->setStyleSheet(QStringLiteral("color: #ffffff; font-size: 18px; font-weight: 700;"));
+    cardLayout->addWidget(titleLbl);
+
+    exitConfirmMessageLabel_ = new QLabel(
+        QStringLiteral("Are you sure you want to exit DuoGuac?"),
+        card);
+    exitConfirmMessageLabel_->setAlignment(Qt::AlignCenter);
+    exitConfirmMessageLabel_->setWordWrap(true);
+    exitConfirmMessageLabel_->setStyleSheet(QStringLiteral("color: #b7c6de; font-size: 14px;"));
+    cardLayout->addWidget(exitConfirmMessageLabel_);
+
+    auto* btnRow = new QHBoxLayout();
+    btnRow->setSpacing(12);
+
+    auto* noBtn = makeBarButton(QStringLiteral("No"), card);
+    noBtn->setObjectName(QStringLiteral("exitConfirmNoButton"));
+    noBtn->setMinimumHeight(52);
+    noBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    noBtn->setStyleSheet(QStringLiteral("font-size: 15px; font-weight: 700;"));
+    connect(noBtn, &QPushButton::clicked, this, [this]() {
+        HapticFeedback::instance().trigger(HapticStrength::Light);
+        hideExitConfirmation();
+    });
+    btnRow->addWidget(noBtn, 1);
+
+    auto* yesBtn = makeBarButton(QStringLiteral("Yes, Exit"), card);
+    yesBtn->setObjectName(QStringLiteral("exitConfirmYesButton"));
+    yesBtn->setMinimumHeight(52);
+    yesBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    yesBtn->setProperty("btnRole", QStringLiteral("danger"));
+    yesBtn->setStyleSheet(QStringLiteral(
+        "background-color: #8f2630; border: 1.5px solid #d95b66; color: #ffffff; font-size: 15px; font-weight: 700; border-radius: 8px;"));
+    connect(yesBtn, &QPushButton::clicked, this, [this]() {
+        HapticFeedback::instance().trigger(HapticStrength::Medium);
+        hideExitConfirmation();
+        emit quitRequested();
+    });
+    btnRow->addWidget(yesBtn, 1);
+
+    cardLayout->addLayout(btnRow);
+    row->addWidget(card);
+    row->addStretch(1);
+    outer->addLayout(row);
+    outer->addStretch(1);
 }
 
 QWidget* ControlDeckWidget::buildTopBar()
@@ -835,8 +973,12 @@ QWidget* ControlDeckWidget::buildTopBar()
     layout->addWidget(disconnectButton_);
 
     auto* exitBtn = makeTopBarButton(QStringLiteral("Exit"), bar, 50);
+    exitBtn->setObjectName(QStringLiteral("exitButton"));
     exitBtn->setProperty("btnRole", QStringLiteral("exit"));
-    connect(exitBtn, &QPushButton::clicked, this, &ControlDeckWidget::quitRequested);
+    connect(exitBtn, &QPushButton::clicked, this, [this]() {
+        HapticFeedback::instance().trigger(HapticStrength::Light);
+        showExitConfirmation();
+    });
     layout->addWidget(exitBtn);
 
     return bar;

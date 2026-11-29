@@ -79,6 +79,9 @@ public:
     void openSettings(SettingsSection section = SettingsSection::Server);
     void closeSettings();
     [[nodiscard]] bool isSettingsOpen() const noexcept;
+    void showExitConfirmation();
+    void hideExitConfirmation();
+    [[nodiscard]] bool isExitConfirmationOpen() const noexcept;
     void setSplitPanes(SplitPaneKind left, SplitPaneKind right);
 
     [[nodiscard]] TrackpadSettings trackpadSettings() const noexcept { return trackpadSettings_; }
@@ -92,6 +95,9 @@ public:
 signals:
     void swapScreensRequested();
     void quitRequested();
+
+protected:
+    void resizeEvent(QResizeEvent* event) override;
 
 private:
     struct VoiceUiBinding {
@@ -116,6 +122,7 @@ private:
     QWidget* buildKeyboardSettingsPage(QWidget* parent);
     QWidget* buildVoiceSettingsPage(QWidget* parent);
     QWidget* buildVoiceDictationBar(QWidget* parent, bool compact);
+    void buildExitConfirmOverlay();
 
     QWidget* createSplitModule(SplitPaneKind kind, QWidget* parent);
     void rebuildSplitSide(bool isLeft, SplitPaneKind kind);
@@ -203,6 +210,8 @@ private:
     QWidget* settingsPane_ = nullptr;
     QStackedWidget* settingsStack_ = nullptr;
     QVector<QPushButton*> settingsNavButtons_;
+    QWidget* exitConfirmOverlay_ = nullptr;
+    QLabel* exitConfirmMessageLabel_ = nullptr;
 
     TouchKeyboardWidget* keyboard_ = nullptr;
     TrackpadWidget* trackpad_ = nullptr;
