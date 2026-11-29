@@ -140,7 +140,7 @@ private:
     int threadCount_ = 4;
     int maxRecordSeconds_ = kDefaultMaxRecordSeconds;
     bool liveDraftEnabled_ = true;
-    bool twoPassPolishEnabled_ = true;
+    bool twoPassPolishEnabled_ = false;
     int draftIntervalMs_ = kDefaultDraftIntervalMs;
     qsizetype draftMinAudioBytes_ = 38400; // 1.2s @ 16kHz mono s16
     qint64 lastTranscribeMs_ = 0;
