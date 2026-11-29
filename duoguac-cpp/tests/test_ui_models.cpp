@@ -582,14 +582,24 @@ private slots:
         QCOMPARE(wav.mid(8, 4), QByteArray("WAVE"));
         QCOMPARE(wav.mid(36, 4), QByteArray("data"));
 
-        // 2) Whisper transcript sanitizer strips timestamps and silence/noise tokens.
+        // 2) Whisper audio-ctx scaling keeps short clips fast while preventing <384 repetition loops.
+        QCOMPARE(VoiceDictator::computeAudioContext(0.0), 384);
+        QCOMPARE(VoiceDictator::computeAudioContext(2.0), 384);
+        QCOMPARE(VoiceDictator::computeAudioContext(3.0), 384);
+        QCOMPARE(VoiceDictator::computeAudioContext(5.0), 384);
+        QCOMPARE(VoiceDictator::computeAudioContext(11.0), 640);
+        QCOMPARE(VoiceDictator::computeAudioContext(15.0), 832);
+        QCOMPARE(VoiceDictator::computeAudioContext(30.0), 1500);
+        QCOMPARE(VoiceDictator::computeAudioContext(90.0), 1500);
+
+        // 3) Whisper transcript sanitizer strips timestamps and silence/noise tokens.
         QCOMPARE(
             VoiceDictator::sanitizeTranscript(QStringLiteral(
                 "[00:00:00.000 --> 00:00:02.100]  Hello   Duo\n[BLANK_AUDIO] (silence)  world! ")),
             QStringLiteral("Hello Duo world!"));
         QCOMPARE(VoiceDictator::sanitizeTranscript(QStringLiteral(" [BLANK_AUDIO] \n(music)")), QString());
 
-        // 3) End-to-end async mock recorder -> WAV -> mock whisper-cli -> transcriptionReady.
+        // 4) End-to-end async mock recorder -> WAV -> mock whisper-cli -> transcriptionReady + pacing telemetry.
         QTemporaryDir tmpDir;
         QVERIFY(tmpDir.isValid());
 
@@ -608,15 +618,28 @@ private slots:
             rf.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
         }
 
+        const QString capturedArgsPath = tmpDir.filePath(QStringLiteral("whisper_args.txt"));
         const QString mockWhisper = tmpDir.filePath(QStringLiteral("mock_whisper.sh"));
         {
             QFile wf(mockWhisper);
             QVERIFY(wf.open(QIODevice::WriteOnly));
-            wf.write("#!/bin/sh\necho \"[00:00:00.000 --> 00:00:01.000] open terminal now\"\n");
+            const QByteArray script =
+                "#!/bin/sh\n"
+                "printf '%s\\n' \"$*\" > \"" + capturedArgsPath.toUtf8() + "\"\n"
+                "echo \"[00:00:00.000 --> 00:00:01.000] open terminal now\"\n";
+            wf.write(script);
             wf.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
         }
 
         VoiceDictator dictator;
+        QCOMPARE(dictator.maxRecordingSeconds(), VoiceDictator::kDefaultMaxRecordSeconds);
+        QVERIFY(dictator.threadCount() >= 1 && dictator.threadCount() <= 4);
+        dictator.setMaxRecordingSeconds(1);
+        QCOMPARE(dictator.maxRecordingSeconds(), VoiceDictator::kMinMaxRecordSeconds);
+        dictator.setMaxRecordingSeconds(99);
+        QCOMPARE(dictator.maxRecordingSeconds(), VoiceDictator::kMaxMaxRecordSeconds);
+        dictator.setMaxRecordingSeconds(15);
+
         dictator.setRecorderOverride(mockRec, {});
         dictator.setWhisperBinaryOverride(mockWhisper);
         dictator.setModelPathOverride(fakeModel);
@@ -634,6 +657,17 @@ private slots:
         QCOMPARE(errorSpy.count(), 0);
         QCOMPARE(transcriptSpy.at(0).at(0).toString(), QStringLiteral("open terminal now"));
         QCOMPARE(dictator.state(), VoiceDictator::State::Idle);
+        QVERIFY(dictator.lastTranscriptionMs() >= 1);
+        QVERIFY(dictator.lastAudioDurationSec() >= 0.1);
+        QVERIFY(dictator.lastRealtimeFactor() > 0.0);
+
+        QFile argsFile(capturedArgsPath);
+        QVERIFY(argsFile.open(QIODevice::ReadOnly));
+        const QString passedArgs = QString::fromUtf8(argsFile.readAll());
+        QVERIFY(passedArgs.contains(QStringLiteral("-bo 1")));
+        QVERIFY(passedArgs.contains(QStringLiteral("-bs 1")));
+        QVERIFY(passedArgs.contains(QStringLiteral("-nf")));
+        QVERIFY(passedArgs.contains(QStringLiteral("-ac 384")));
     }
 };
 

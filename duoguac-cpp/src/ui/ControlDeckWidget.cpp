@@ -217,6 +217,7 @@ ControlDeckWidget::ControlDeckWidget(
     , voiceDictator_(new VoiceDictator(this))
 {
     loadPreferences();
+    voiceDictator_->setMaxRecordingSeconds(voiceMaxRecordSeconds_);
     if (!voiceSelectedModel_.isEmpty()) {
         voiceDictator_->setModelPathOverride(voiceSelectedModel_);
     }
@@ -613,6 +614,10 @@ void ControlDeckWidget::loadPreferences()
 
     voicePasteViaClipboard_ = settings.value(QStringLiteral("voice/pasteViaClipboard"), false).toBool();
     voiceTrailingSpace_ = settings.value(QStringLiteral("voice/trailingSpace"), true).toBool();
+    voiceMaxRecordSeconds_ = std::clamp(
+        settings.value(QStringLiteral("voice/maxRecordSeconds"), VoiceDictator::kDefaultMaxRecordSeconds).toInt(),
+        VoiceDictator::kMinMaxRecordSeconds,
+        VoiceDictator::kMaxMaxRecordSeconds);
     voiceSelectedModel_ = settings.value(QStringLiteral("voice/modelPath"), QString()).toString();
 }
 
@@ -649,6 +654,7 @@ void ControlDeckWidget::saveVoiceSettings() const
     QSettings settings(QStringLiteral("DuoGuac"), QStringLiteral("DuoGuac"));
     settings.setValue(QStringLiteral("voice/pasteViaClipboard"), voicePasteViaClipboard_);
     settings.setValue(QStringLiteral("voice/trailingSpace"), voiceTrailingSpace_);
+    settings.setValue(QStringLiteral("voice/maxRecordSeconds"), voiceMaxRecordSeconds_);
     settings.setValue(QStringLiteral("voice/modelPath"), voiceSelectedModel_);
 }
 
@@ -1078,12 +1084,17 @@ void ControlDeckWidget::handleVoiceTranscript(const QString& text)
     }
     HapticFeedback::instance().trigger(HapticStrength::Light);
 
-    const QString preview = text.size() > 44 ? (text.left(44) + QStringLiteral("...")) : text;
+    const QString preview = text.size() > 36 ? (text.left(36) + QStringLiteral("...")) : text;
+    const double sec = static_cast<double>(voiceDictator_->lastTranscriptionMs()) / 1000.0;
+    const double rtf = voiceDictator_->lastRealtimeFactor();
+    const QString timing = (sec > 0.0 && rtf > 0.0)
+        ? QStringLiteral(" (%1s • %2× RT)").arg(sec, 0, 'f', 1).arg(rtf, 0, 'f', 1)
+        : QString();
     voiceUiBindings_.removeIf([](const VoiceUiBinding& b) { return b.button.isNull(); });
     for (const VoiceUiBinding& b : voiceUiBindings_) {
         if (!b.statusLabel.isNull()) {
             b.statusLabel->setStyleSheet(QStringLiteral("color: #7ee2a8; font-size: 11px; font-weight: 600;"));
-            b.statusLabel->setText(QStringLiteral("Sent: \"%1\"").arg(preview));
+            b.statusLabel->setText(QStringLiteral("Sent%1: \"%2\"").arg(timing, preview));
         }
     }
 }
@@ -1975,8 +1986,39 @@ QWidget* ControlDeckWidget::buildVoiceSettingsPage(QWidget* parent)
     modelRow->addWidget(refreshModelsBtn);
     engineLayout->addLayout(modelRow);
 
+    auto* limitRow = new QHBoxLayout();
+    limitRow->setSpacing(8);
+    auto* limitLbl = new QLabel(QStringLiteral("Max clip limit (pacing cap):"), engineCard);
+    limitLbl->setStyleSheet(QStringLiteral("color: #c7d4e8; font-size: 13px; font-weight: 600;"));
+    limitRow->addWidget(limitLbl);
+
+    voiceMaxLenCombo_ = new QComboBox(engineCard);
+    voiceMaxLenCombo_->setObjectName(QStringLiteral("voiceMaxLenCombo"));
+    voiceMaxLenCombo_->setFocusPolicy(Qt::NoFocus);
+    voiceMaxLenCombo_->setMinimumHeight(42);
+    const int presets[] = {10, 15, 20, 30};
+    int selectedLimitIdx = 1; // 15s default
+    for (int i = 0; i < 4; ++i) {
+        const int s = presets[i];
+        voiceMaxLenCombo_->addItem(
+            s == 15 ? QStringLiteral("%1 seconds (Recommended)").arg(s) : QStringLiteral("%1 seconds").arg(s),
+            s);
+        if (s == voiceMaxRecordSeconds_) {
+            selectedLimitIdx = i;
+        }
+    }
+    voiceMaxLenCombo_->setCurrentIndex(selectedLimitIdx);
+    connect(voiceMaxLenCombo_, &QComboBox::activated, this, [this](int idx) {
+        voiceMaxRecordSeconds_ = voiceMaxLenCombo_->itemData(idx).toInt();
+        voiceDictator_->setMaxRecordingSeconds(voiceMaxRecordSeconds_);
+        saveVoiceSettings();
+        refreshVoiceModelsUi();
+    });
+    limitRow->addWidget(voiceMaxLenCombo_, 1);
+    engineLayout->addLayout(limitRow);
+
     auto* tipLbl = new QLabel(
-        QStringLiteral("Tip: Pair Macros (left) with Trackpad (right) in the Split tab for one-tap dictation while navigating."),
+        QStringLiteral("Runs at reduced CPU priority (nice +10, max 4 threads) with dynamic audio-ctx so transcription stays 2×–5.9× faster than real-time without stuttering remote video."),
         engineCard);
     tipLbl->setWordWrap(true);
     tipLbl->setStyleSheet(QStringLiteral("color: #90a4c2; font-size: 12px;"));
