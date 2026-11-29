@@ -122,10 +122,12 @@ private slots:
         client.processInstruction({QStringLiteral("end"), {QStringLiteral("3")}});
 
         QCOMPARE(receivedText, emojiText);
-        QCOMPARE(sent.size(), 1);
-        QCOMPARE(sent[0].opcode, QStringLiteral("ack"));
-        QCOMPARE(sent[0].args[0], QStringLiteral("3"));
-        QCOMPARE(sent[0].args[2], QStringLiteral("0"));
+        QCOMPARE(sent.size(), 3);
+        for (const SentInstruction& ack : sent) {
+            QCOMPARE(ack.opcode, QStringLiteral("ack"));
+            QCOMPARE(ack.args[0], QStringLiteral("3"));
+            QCOMPARE(ack.args[2], QStringLiteral("0"));
+        }
 
         sent.clear();
         const QString largeText = QString(7000, QLatin1Char('x')) + QString::fromUcs4(U"\U0001F600", 1);

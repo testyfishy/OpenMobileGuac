@@ -177,6 +177,17 @@ void GuacTunnel::disconnectFromServer()
     emit closedCleanly();
 }
 
+void GuacTunnel::closeSilently()
+{
+    stopAllTimers();
+    if (state_ == State::Closed) {
+        return;
+    }
+
+    setState(State::Closed);
+    socket_.close(QWebSocketProtocol::CloseCodeNormal);
+}
+
 void GuacTunnel::sendInstruction(const QString& opcode, const QStringList& args)
 {
     if (!isConnected()) {

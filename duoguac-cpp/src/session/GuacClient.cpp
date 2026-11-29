@@ -304,8 +304,13 @@ void GuacClient::processInstruction(const GuacInstruction& instruction)
             if (playerIt != audioPlayers_.end() && playerIt->second) {
                 playerIt->second->writePcm(decoded);
             }
+            sendAck(streamIdx, QStringLiteral("OK"), GuacStatusCode::Success);
         } else {
             it->buffer.append(decoded);
+            if (it->kind == IncomingStream::Kind::Clipboard
+                || it->kind == IncomingStream::Kind::Argv) {
+                sendAck(streamIdx, QStringLiteral("OK"), GuacStatusCode::Success);
+            }
         }
         return;
     }
@@ -649,6 +654,7 @@ void GuacClient::processInstruction(const GuacInstruction& instruction)
         stream.mimetype = mime;
         stream.name = name;
         incomingStreams_.insert(streamIdx, std::move(stream));
+        sendAck(streamIdx, QStringLiteral("OK"), GuacStatusCode::Success);
         return;
     }
 
@@ -672,10 +678,10 @@ void GuacClient::processInstruction(const GuacInstruction& instruction)
     if (op == QLatin1String("error")) {
         const QString reason = argAt(args, 0);
         const auto code = static_cast<GuacStatusCode>(argInt(args, 1));
-        emit protocolError(code, reason);
         if (tunnel_ != nullptr) {
-            tunnel_->disconnectFromServer();
+            tunnel_->closeSilently();
         }
+        emit protocolError(code, reason);
         return;
     }
 
