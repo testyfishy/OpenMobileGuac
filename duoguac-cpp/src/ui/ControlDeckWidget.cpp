@@ -132,11 +132,11 @@ void enableTouchScroll(QAbstractScrollArea* area)
     if (area == nullptr || area->viewport() == nullptr) {
         return;
     }
-    area->viewport()->setAttribute(Qt::WA_AcceptTouchEvents, true);
     QScroller::grabGesture(area->viewport(), QScroller::LeftMouseButtonGesture);
     QScroller* scroller = QScroller::scroller(area->viewport());
     QScrollerProperties props = scroller->scrollerProperties();
-    props.setScrollMetric(QScrollerProperties::DragStartDistance, 0.004);
+    props.setScrollMetric(QScrollerProperties::MousePressEventDelay, 0.05);
+    props.setScrollMetric(QScrollerProperties::DragStartDistance, 0.005);
     props.setScrollMetric(
         QScrollerProperties::VerticalOvershootPolicy,
         QScrollerProperties::OvershootWhenScrollable);
@@ -932,7 +932,16 @@ QWidget* ControlDeckWidget::buildDevicesPage(QWidget* parent)
     auto* refreshBtn = makeBarButton(QStringLiteral("Refresh"), page);
     refreshBtn->setMinimumHeight(44);
     refreshBtn->setMinimumWidth(88);
-    connect(refreshBtn, &QPushButton::clicked, session_, &SessionManager::refreshConnectionTrees);
+    connect(refreshBtn, &QPushButton::clicked, this, [this]() {
+        if (session_->isLoggedIn()) {
+            setServerNotice(QStringLiteral("Refreshing device list..."), false);
+            session_->refreshConnectionTrees();
+        } else if (serverAddressEdit_ != nullptr && !serverAddressEdit_->text().trimmed().isEmpty()) {
+            connectFromAddressBar();
+        } else {
+            setServerNotice(QStringLiteral("Enter a server address and tap Connect first."), true);
+        }
+    });
     actionRow->addWidget(refreshBtn);
 
     auto* reloginBtn = makeBarButton(QStringLiteral("Sign In"), page);

@@ -110,6 +110,7 @@ private:
         const QString& bottomScreenName,
         bool topFullscreen);
     static void activateTopWindowViaKWin();
+    static void activateBottomWindowViaKWin();
 
     void showDevicePasscodePrompt(const QStringList& names);
     void submitDevicePasscodePrompt();
@@ -147,6 +148,7 @@ private:
     QVector<QPointer<QLineEdit>> promptEdits_;
     QMap<QString, QPointer<QLineEdit>> promptNamedEdits_;
     QPointer<QLineEdit> activePromptEdit_;
+    QPointer<QWidget> lastDeckTextFocus_;
 };
 
 } // namespace duoguac

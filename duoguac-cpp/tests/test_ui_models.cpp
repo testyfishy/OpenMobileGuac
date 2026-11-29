@@ -1,6 +1,8 @@
+#include "session/GuacDisplay.h"
 #include "ui/ControlDeckWidget.h"
 #include "ui/DualScreenManager.h"
 #include "ui/HapticFeedback.h"
+#include "ui/RemoteDisplayWidget.h"
 #include "ui/SessionManager.h"
 #include "ui/TouchKeyboardWidget.h"
 #include "ui/TrackpadWidget.h"
@@ -8,8 +10,10 @@
 
 #include <QApplication>
 #include <QLineEdit>
+#include <QPointingDevice>
 #include <QPushButton>
 #include <QScroller>
+#include <QScrollerProperties>
 #include <QSignalSpy>
 #include <QStackedWidget>
 #include <QStandardPaths>
@@ -307,13 +311,56 @@ private slots:
         QVERIFY(!kb.isSymbolsActive());
         QVERIFY(!kb.isExtendedSymbolsActive());
 
-        // Device list has kinetic touch QScroller attached and double-tap triggers connect.
+        // Literal character keys (e.g. ?123 digits / long-press alternates) bypass Shift on unshifted chars.
+        kb.tapModifier(TouchKeyboardWidget::Modifier::Shift);
+        const QVector<KeyEvent> litOne = kb.pressCharKey(U'1', false);
+        QCOMPARE(litOne, (QVector<KeyEvent>{{true, U'1'}, {false, U'1'}}));
+
+        kb.tapModifier(TouchKeyboardWidget::Modifier::Shift);
+        kb.tapModifier(TouchKeyboardWidget::Modifier::Shift);
+        QCOMPARE(kb.modifierState(TouchKeyboardWidget::Modifier::Shift), TouchKeyboardWidget::ModState::Locked);
+        const QVector<KeyEvent> lockedOne = kb.pressCharKey(U'1', false);
+        QCOMPARE(lockedOne, (QVector<KeyEvent>{{true, U'1'}, {false, U'1'}}));
+        kb.tapModifier(TouchKeyboardWidget::Modifier::Shift);
+
+        const QVector<KeyEvent> literalAt = kb.pressCharKey(U'@', false);
+        QCOMPARE(
+            literalAt,
+            (QVector<KeyEvent>{
+                {true, keysym::ShiftL},
+                {true, U'@'},
+                {false, U'@'},
+                {false, keysym::ShiftL},
+            }));
+
+        // Starting a 2-finger pinch on RemoteDisplayWidget releases any held mouse button.
+        GuacDisplay disp;
+        disp.resizeLayer(0, 800, 600);
+        disp.flush(1);
+        RemoteDisplayWidget canvas;
+        canvas.setDisplay(&disp);
+        canvas.resize(800, 600);
+        canvas.show();
+        QSignalSpy mouseSpy(&canvas, &RemoteDisplayWidget::mouseInput);
+        QTest::mousePress(&canvas, Qt::LeftButton, Qt::NoModifier, QPoint(100, 100));
+        QCOMPARE(mouseSpy.count(), 1);
+        QCOMPARE(mouseSpy.last().at(2).toInt(), 1);
+        QPointingDevice* touchDev = QTest::createTouchDevice();
+        QTest::touchEvent(&canvas, touchDev).press(0, QPoint(90, 90)).press(1, QPoint(130, 130)).commit();
+        QVERIFY(mouseSpy.count() >= 2);
+        QCOMPARE(mouseSpy.last().at(2).toInt(), 0);
+
+        // Device list has kinetic touch QScroller attached with crisp delay and double-tap connect.
         {
             SessionManager session;
             ControlDeckWidget deck(&session, nullptr);
             auto* tree = deck.findChild<QTreeWidget*>(QStringLiteral("connectionTree"));
             QVERIFY(tree != nullptr);
             QVERIFY(QScroller::hasScroller(tree->viewport()));
+            const QScroller* scroller = QScroller::scroller(tree->viewport());
+            QVERIFY(scroller != nullptr);
+            QVERIFY(
+                scroller->scrollerProperties().scrollMetric(QScrollerProperties::MousePressEventDelay).toReal() <= 0.1);
 
             ConnectionGroupNode root;
             root.dataSource = QStringLiteral("postgresql");

@@ -85,6 +85,7 @@ public:
         int displayDpi);
     void disconnectSession();
     void reconnectSession();
+    void resizeRemoteDisplay(const QSize& displayPixelSize);
 
     void sendPointerDelta(qreal dx, qreal dy);
     void sendPointerAbsolute(int remoteX, int remoteY, int buttonMask);
