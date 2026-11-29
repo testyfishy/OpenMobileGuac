@@ -6,6 +6,7 @@
 #include <QMap>
 #include <QNetworkAccessManager>
 #include <QObject>
+#include <QPointer>
 #include <QSslCertificate>
 #include <QString>
 #include <QStringList>
@@ -69,7 +70,9 @@ public:
     };
 
     explicit GuacAuthClient(GuacTlsPinStore* pinStore = nullptr, QObject* parent = nullptr);
+    ~GuacAuthClient() override;
 
+    void abortAllRequests();
     void setTimeoutMs(int timeoutMs) { timeoutMs_ = timeoutMs; }
     [[nodiscard]] int timeoutMs() const noexcept { return timeoutMs_; }
 
@@ -102,6 +105,7 @@ signals:
         bool isMismatch);
 
 private:
+    void trackReply(QNetworkReply* reply);
     QNetworkRequest makeRequest(const QUrl& url, const QString& authToken = {}) const;
     void attachSslHandler(
         QNetworkReply* reply,
@@ -110,6 +114,7 @@ private:
 
     GuacTlsPinStore* pinStore_ = nullptr;
     QNetworkAccessManager nam_;
+    QVector<QPointer<QNetworkReply>> activeReplies_;
     int timeoutMs_ = 15000;
 };
 

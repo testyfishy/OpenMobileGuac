@@ -5,7 +5,11 @@ function(duoguac_add_test TARGET_NAME SOURCE_FILE LIB_NAME)
         PRIVATE
             $<$<CXX_COMPILER_ID:MSVC>:/W4>
             $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
+            $<$<AND:$<BOOL:${DUOGUAC_ENABLE_SANITIZERS}>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-fsanitize=address,undefined -fno-omit-frame-pointer>
     )
+    if(DUOGUAC_ENABLE_SANITIZERS AND NOT MSVC)
+        target_link_options(${TARGET_NAME} PRIVATE -fsanitize=address,undefined)
+    endif()
     add_test(NAME ${TARGET_NAME} COMMAND ${TARGET_NAME})
 endfunction()
 
@@ -18,3 +22,4 @@ duoguac_add_test(test_display test_display.cpp duoguac_session)
 duoguac_add_test(test_audio_and_client test_audio_and_client.cpp duoguac_session)
 duoguac_add_test(test_ui_models test_ui_models.cpp duoguac_ui)
 duoguac_add_test(test_e2e_session test_e2e_session.cpp duoguac_ui)
+duoguac_add_test(test_multi_server_stress test_multi_server_stress.cpp duoguac_ui)

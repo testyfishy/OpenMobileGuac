@@ -19,6 +19,7 @@
 #include <QTimer>
 #include <QVector>
 
+#include <cstdint>
 #include <optional>
 
 namespace duoguac {
@@ -136,6 +137,7 @@ private:
 
     void setState(ConnectionState state, const QString& statusText = {});
     void probeNextCandidate(
+        uint64_t opGen,
         const QString& profileId,
         const QStringList& candidates,
         int index,
@@ -145,6 +147,7 @@ private:
         const QString& password,
         const QString& bestFailure);
     void performLogin(
+        uint64_t opGen,
         const QString& profileId,
         const QString& baseUrl,
         const QMap<QString, QString>& fields,
@@ -181,6 +184,8 @@ private:
     QPointF remoteCursor_{0.0, 0.0};
     int buttonMask_ = 0;
     QString lastRemoteClipboard_;
+    uint64_t authOpGen_ = 0;
+    bool destroying_ = false;
 };
 
 } // namespace duoguac

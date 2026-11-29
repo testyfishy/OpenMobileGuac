@@ -2,6 +2,7 @@
 
 #include "ui/HapticFeedback.h"
 
+#include <QHideEvent>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMouseEvent>
@@ -64,31 +65,34 @@ public:
             }
             longPressed_ = true;
             HapticFeedback::instance().trigger(HapticStrength::Medium);
-            if (showPreview) {
-                showPreview(this, hintLabel_, true);
+            const auto prevCb = showPreview;
+            if (prevCb) {
+                prevCb(this, hintLabel_, true);
             }
         });
 
         repeatDelayTimer_.setSingleShot(true);
         QObject::connect(&repeatDelayTimer_, &QTimer::timeout, this, [this]() {
-            if (!pressed_ || !onRepeat) {
+            const auto repCb = onRepeat;
+            if (!pressed_ || !repCb) {
                 return;
             }
             repeated_ = true;
             HapticFeedback::instance().trigger(HapticStrength::Light);
-            onRepeat();
+            repCb();
             repeatTimer_.start(kRepeatIntervalMs);
         });
 
         repeatTimer_.setSingleShot(false);
         QObject::connect(&repeatTimer_, &QTimer::timeout, this, [this]() {
-            if (!pressed_ || !onRepeat) {
+            const auto repCb = onRepeat;
+            if (!pressed_ || !repCb) {
                 repeatTimer_.stop();
                 return;
             }
             repeated_ = true;
             HapticFeedback::instance().trigger(HapticStrength::Light);
-            onRepeat();
+            repCb();
         });
     }
 
@@ -187,7 +191,10 @@ protected:
                 }
                 if (steps != 0) {
                     HapticFeedback::instance().trigger(HapticStrength::Light);
-                    onSpaceSlide(steps);
+                    const auto slideCb = onSpaceSlide;
+                    if (slideCb) {
+                        slideCb(steps);
+                    }
                 }
             }
             ev->accept();
@@ -196,6 +203,22 @@ protected:
 
         lastMovePos_ = ev->position();
         ev->accept();
+    }
+
+    void hideEvent(QHideEvent* ev) override
+    {
+        longPressTimer_.stop();
+        repeatDelayTimer_.stop();
+        repeatTimer_.stop();
+        if (pressed_ && hidePreview) {
+            const auto hideCb = hidePreview;
+            hideCb(this);
+        }
+        pressed_ = false;
+        longPressed_ = false;
+        repeated_ = false;
+        sliding_ = false;
+        QPushButton::hideEvent(ev);
     }
 
     void mouseReleaseEvent(QMouseEvent* ev) override
@@ -210,7 +233,8 @@ protected:
         repeatTimer_.stop();
 
         if (hidePreview) {
-            hidePreview(this);
+            const auto hideCb = hidePreview;
+            hideCb(this);
         }
 
         const QRect hitRect = rect().adjusted(-10, -10, 10, 10);
@@ -230,8 +254,9 @@ protected:
             return;
         }
         if (wasLong) {
-            if (onLongPress) {
-                onLongPress();
+            const auto lpCb = onLongPress;
+            if (lpCb) {
+                lpCb();
             }
             return;
         }
@@ -239,7 +264,8 @@ protected:
             return;
         }
         if (inside && onTap) {
-            onTap();
+            const auto tapCb = onTap;
+            tapCb();
         }
     }
 

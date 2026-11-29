@@ -6,6 +6,7 @@
 #include <QStringList>
 #include <QStringView>
 
+#include <cstdint>
 #include <functional>
 
 namespace duoguac {
@@ -42,6 +43,7 @@ private:
     qsizetype remainingCodepoints_ = 0;
     char16_t pendingHighSurrogate_ = 0;
     bool hasError_ = false;
+    uint64_t resetGeneration_ = 0;
 };
 
 } // namespace duoguac

@@ -44,6 +44,39 @@ GuacAuthClient::GuacAuthClient(GuacTlsPinStore* pinStore, QObject* parent)
 {
 }
 
+GuacAuthClient::~GuacAuthClient()
+{
+    abortAllRequests();
+}
+
+void GuacAuthClient::trackReply(QNetworkReply* reply)
+{
+    if (reply == nullptr) {
+        return;
+    }
+    activeReplies_.erase(
+        std::remove_if(
+            activeReplies_.begin(),
+            activeReplies_.end(),
+            [](const QPointer<QNetworkReply>& p) { return p.isNull(); }),
+        activeReplies_.end());
+    activeReplies_.append(reply);
+}
+
+void GuacAuthClient::abortAllRequests()
+{
+    const QVector<QPointer<QNetworkReply>> pending = std::move(activeReplies_);
+    activeReplies_.clear();
+    for (const QPointer<QNetworkReply>& reply : pending) {
+        if (reply.isNull()) {
+            continue;
+        }
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+}
+
 QNetworkRequest GuacAuthClient::makeRequest(const QUrl& url, const QString& authToken) const
 {
     QNetworkRequest req(url);
@@ -63,12 +96,16 @@ void GuacAuthClient::attachSslHandler(
     const QUrl& url,
     const std::shared_ptr<bool>& tlsFailedFlag)
 {
+    QPointer<GuacAuthClient> self(this);
     connect(
         reply,
         &QNetworkReply::sslErrors,
         this,
-        [this, reply, url, tlsFailedFlag](const QList<QSslError>& errors) {
+        [self, reply, url, tlsFailedFlag](const QList<QSslError>& errors) {
             Q_UNUSED(errors);
+            if (!self) {
+                return;
+            }
             QSslCertificate leaf = reply->sslConfiguration().peerCertificate();
             if (leaf.isNull()) {
                 const QList<QSslCertificate> chain = reply->sslConfiguration().peerCertificateChain();
@@ -83,17 +120,17 @@ void GuacAuthClient::attachSslHandler(
             const QUrl activeUrl = reply->url().isValid() ? reply->url() : url;
             const QString key = GuacTlsPinStore::hostKey(activeUrl);
             const QString fp = GuacTlsPinStore::sha256Fingerprint(leaf);
-            if (pinStore_ && !leaf.isNull()
-                && pinStore_->evaluate(key, fp) == GuacTlsPinStore::PinDecision::TrustedMatch) {
+            if (self->pinStore_ && !leaf.isNull()
+                && self->pinStore_->evaluate(key, fp) == GuacTlsPinStore::PinDecision::TrustedMatch) {
                 reply->ignoreSslErrors();
                 return;
             }
 
             *tlsFailedFlag = true;
-            const bool isMismatch = pinStore_
+            const bool isMismatch = self->pinStore_
                 && !fp.isEmpty()
-                && pinStore_->evaluate(key, fp) == GuacTlsPinStore::PinDecision::Mismatch;
-            emit tlsUntrusted(key, fp, leaf, isMismatch);
+                && self->pinStore_->evaluate(key, fp) == GuacTlsPinStore::PinDecision::Mismatch;
+            emit self->tlsUntrusted(key, fp, leaf, isMismatch);
         });
 }
 
@@ -109,14 +146,19 @@ void GuacAuthClient::probeServer(
         QNetworkRequest::NoLessSafeRedirectPolicy);
     auto tlsFailed = std::make_shared<bool>(false);
     QNetworkReply* reply = nam_.get(req);
+    trackReply(reply);
     attachSslHandler(reply, url, tlsFailed);
 
+    QPointer<GuacAuthClient> self(this);
     connect(
         reply,
         &QNetworkReply::finished,
         this,
-        [reply, baseUrl, tlsFailed, cb = std::move(callback)]() {
+        [self, reply, baseUrl, tlsFailed, cb = std::move(callback)]() {
             reply->deleteLater();
+            if (!self) {
+                return;
+            }
             ProbeResult res;
             res.baseUrl = baseUrl;
             res.httpStatus = replyHttpStatus(reply);
@@ -169,14 +211,19 @@ void GuacAuthClient::login(
 
     auto tlsFailed = std::make_shared<bool>(false);
     QNetworkReply* reply = nam_.post(req, encodeFormFields(formFields));
+    trackReply(reply);
     attachSslHandler(reply, url, tlsFailed);
 
+    QPointer<GuacAuthClient> self(this);
     connect(
         reply,
         &QNetworkReply::finished,
         this,
-        [reply, baseUrl, tlsFailed, cb = std::move(callback)]() {
+        [self, reply, baseUrl, tlsFailed, cb = std::move(callback)]() {
             reply->deleteLater();
+            if (!self) {
+                return;
+            }
             LoginResult res;
             res.httpStatus = replyHttpStatus(reply);
             res.tlsFailed = *tlsFailed;
@@ -214,6 +261,7 @@ void GuacAuthClient::checkSessionValidity(
     QNetworkRequest req = makeRequest(url, session.token);
     auto tlsFailed = std::make_shared<bool>(false);
     QNetworkReply* reply = nam_.head(req);
+    trackReply(reply);
     attachSslHandler(reply, url, tlsFailed);
 
     QPointer<GuacAuthClient> self(this);
@@ -223,6 +271,9 @@ void GuacAuthClient::checkSessionValidity(
         this,
         [self, reply, session, tlsFailed, cb = std::move(callback)]() mutable {
             reply->deleteLater();
+            if (!self) {
+                return;
+            }
             const int status = replyHttpStatus(reply);
             if (status >= 200 && status < 300) {
                 if (cb) {
@@ -300,14 +351,19 @@ void GuacAuthClient::logout(
     QNetworkRequest req = makeRequest(url, session.token);
     auto tlsFailed = std::make_shared<bool>(false);
     QNetworkReply* reply = nam_.deleteResource(req);
+    trackReply(reply);
     attachSslHandler(reply, url, tlsFailed);
 
+    QPointer<GuacAuthClient> self(this);
     connect(
         reply,
         &QNetworkReply::finished,
         this,
-        [reply, cb = std::move(callback)]() {
+        [self, reply, cb = std::move(callback)]() {
             reply->deleteLater();
+            if (!self) {
+                return;
+            }
             LogoutResult res;
             res.httpStatus = replyHttpStatus(reply);
             if ((res.httpStatus >= 200 && res.httpStatus < 300)
@@ -349,6 +405,7 @@ void GuacAuthClient::fetchConnectionTrees(
     state->slotsByIndex.resize(count);
     state->remaining = static_cast<int>(count);
 
+    QPointer<GuacAuthClient> self(this);
     for (qsizetype i = 0; i < count; ++i) {
         const QString ds = session.dataSources.at(i);
         const QString encodedDs = QString::fromUtf8(QUrl::toPercentEncoding(ds));
@@ -359,14 +416,18 @@ void GuacAuthClient::fetchConnectionTrees(
         QNetworkRequest req = makeRequest(url, session.token);
         auto tlsFailed = std::make_shared<bool>(false);
         QNetworkReply* reply = nam_.get(req);
+        trackReply(reply);
         attachSslHandler(reply, url, tlsFailed);
 
         connect(
             reply,
             &QNetworkReply::finished,
             this,
-            [reply, state, i, ds, callback]() {
+            [self, reply, state, i, ds, callback]() {
                 reply->deleteLater();
+                if (!self) {
+                    return;
+                }
                 const int status = replyHttpStatus(reply);
                 const QByteArray payload = reply->readAll();
 

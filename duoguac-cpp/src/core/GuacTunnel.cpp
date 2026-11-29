@@ -34,15 +34,15 @@ GuacTunnel::GuacTunnel(GuacTlsPinStore* pinStore, QObject* parent)
         handleInstruction(std::move(instr));
     };
     parser_.onError = [this](const QString& errMsg) {
-        finalizeClose(GuacStatusCode::ServerError, errMsg);
         disposeSocket(false);
+        finalizeClose(GuacStatusCode::ServerError, errMsg);
     };
 
     connect(&receiveTimeoutTimer_, &QTimer::timeout, this, [this]() {
+        disposeSocket(false);
         finalizeClose(
             GuacStatusCode::UpstreamTimeout,
             guacStatusMessage(GuacStatusCode::UpstreamTimeout));
-        disposeSocket(false);
     });
 
     connect(&unstableTimer_, &QTimer::timeout, this, [this]() {
@@ -317,12 +317,15 @@ void GuacTunnel::finalizeClose(GuacStatusCode code, const QString& message)
 
 void GuacTunnel::onSocketConnected()
 {
+    if (!socket_ || (sender() != nullptr && sender() != socket_.get())) {
+        return;
+    }
     resetReceiveTimers();
 }
 
 void GuacTunnel::onSocketDisconnected()
 {
-    if (!socket_ || state_ == State::Closed) {
+    if (!socket_ || (sender() != nullptr && sender() != socket_.get()) || state_ == State::Closed) {
         return;
     }
 
@@ -340,25 +343,31 @@ void GuacTunnel::onSocketDisconnected()
         code = guacStatusFromWebSocketCode(static_cast<int>(socket_->closeCode()));
     }
 
-    finalizeClose(code, reason);
     disposeSocket(false);
+    finalizeClose(code, reason);
 }
 
 void GuacTunnel::onTextMessageReceived(const QString& message)
 {
+    if (!socket_ || (sender() != nullptr && sender() != socket_.get())) {
+        return;
+    }
     resetReceiveTimers();
     parser_.receive(message);
 }
 
 void GuacTunnel::onBinaryMessageReceived(const QByteArray& message)
 {
+    if (!socket_ || (sender() != nullptr && sender() != socket_.get())) {
+        return;
+    }
     resetReceiveTimers();
     parser_.receive(QString::fromUtf8(message));
 }
 
 void GuacTunnel::onSocketError(QAbstractSocket::SocketError socketError)
 {
-    if (!socket_ || state_ == State::Closed) {
+    if (!socket_ || (sender() != nullptr && sender() != socket_.get()) || state_ == State::Closed) {
         return;
     }
 
@@ -378,8 +387,8 @@ void GuacTunnel::onSocketError(QAbstractSocket::SocketError socketError)
     }
 
     const QString errStr = socket_->errorString();
-    finalizeClose(code, errStr);
     disposeSocket(false);
+    finalizeClose(code, errStr);
 }
 
 } // namespace duoguac

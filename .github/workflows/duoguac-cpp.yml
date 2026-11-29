@@ -54,3 +54,41 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: ctest --test-dir duoguac-cpp/build --output-on-failure
+
+  build-and-test-sanitizers:
+    name: Build & Test ASan+UBSan (Ubuntu Qt 6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Qt 6 and C++ build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            g++ \
+            qt6-base-dev \
+            qt6-websockets-dev \
+            qt6-multimedia-dev \
+            qt6-image-formats-plugins
+
+      - name: Configure ASan+UBSan
+        run: |
+          cmake -S duoguac-cpp -B duoguac-cpp/build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DDUOGUAC_BUILD_TESTS=ON \
+            -DDUOGUAC_ENABLE_SANITIZERS=ON
+
+      - name: Build ASan+UBSan
+        run: cmake --build duoguac-cpp/build-asan --parallel
+
+      - name: Run unit tests under ASan+UBSan
+        env:
+          QT_QPA_PLATFORM: offscreen
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir duoguac-cpp/build-asan --output-on-failure

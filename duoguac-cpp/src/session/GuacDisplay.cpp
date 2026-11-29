@@ -80,7 +80,17 @@ void GuacDisplay::flush(qint64 timestamp, int logicalFrames, std::function<void(
 
 void GuacDisplay::syncFlush()
 {
-    while (!pendingFrames_.isEmpty()) {
+    if (flushing_) {
+        return;
+    }
+    struct FlushGuard {
+        bool& flag;
+        ~FlushGuard() { flag = false; }
+    } guard{flushing_};
+    flushing_ = true;
+
+    const uint64_t gen = resetGen_;
+    while (!pendingFrames_.isEmpty() && resetGen_ == gen) {
         if (!pendingFrames_.constFirst().isReady()) {
             break;
         }
@@ -89,13 +99,23 @@ void GuacDisplay::syncFlush()
         pendingFrames_.removeFirst();
 
         for (const Task& task : frame.tasks) {
+            if (resetGen_ != gen) {
+                break;
+            }
             if (task.run) {
                 task.run();
             }
         }
 
+        if (resetGen_ != gen) {
+            break;
+        }
+
         if (frame.callback) {
             frame.callback();
+        }
+        if (resetGen_ != gen) {
+            break;
         }
         emit frameReady(frame.timestamp);
     }
@@ -103,6 +123,7 @@ void GuacDisplay::syncFlush()
 
 void GuacDisplay::cancelPending()
 {
+    ++resetGen_;
     pendingTasks_.clear();
     pendingFrames_.clear();
 }
@@ -370,7 +391,7 @@ void GuacDisplay::transform(int layerIndex, qreal a, qreal b, qreal c, qreal d, 
 
 void GuacDisplay::moveLayer(int layerIndex, int parentIndex, int x, int y, int z)
 {
-    if (layerIndex <= 0 || parentIndex < 0) {
+    if (layerIndex <= 0 || parentIndex < 0 || layerIndex == parentIndex) {
         return;
     }
     scheduleTask([this, layerIndex, parentIndex, x, y, z]() {
@@ -465,10 +486,14 @@ QImage GuacDisplay::renderComposite() const
     }
 
     QImage output(root->width(), root->height(), QImage::Format_ARGB32_Premultiplied);
+    if (output.isNull()) {
+        return {};
+    }
     output.fill(Qt::transparent);
 
     QPainter painter(&output);
-    compositeLayerRecursive(painter, *root, 0, 1.0);
+    QSet<int> visited;
+    compositeLayerRecursive(painter, *root, 0, 1.0, visited, 0);
     return output;
 }
 
@@ -476,13 +501,20 @@ void GuacDisplay::compositeLayerRecursive(
     QPainter& painter,
     const GuacLayer& current,
     int currentIndex,
-    qreal inheritedAlpha) const
+    qreal inheritedAlpha,
+    QSet<int>& visited,
+    int depth) const
 {
+    if (depth > 64 || visited.contains(currentIndex)) {
+        return;
+    }
+
     const qreal effectiveAlpha = inheritedAlpha * (static_cast<qreal>(current.alpha) / 255.0);
     if (effectiveAlpha <= 0.0) {
         return;
     }
 
+    visited.insert(currentIndex);
     painter.save();
     if (currentIndex > 0) {
         painter.translate(current.x, current.y);
@@ -518,10 +550,11 @@ void GuacDisplay::compositeLayerRecursive(
     });
 
     for (const ChildEntry& child : children) {
-        compositeLayerRecursive(painter, *child.ptr, child.index, effectiveAlpha);
+        compositeLayerRecursive(painter, *child.ptr, child.index, effectiveAlpha, visited, depth + 1);
     }
 
     painter.restore();
+    visited.remove(currentIndex);
 }
 
 } // namespace duoguac

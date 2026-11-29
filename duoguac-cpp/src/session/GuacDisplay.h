@@ -5,10 +5,12 @@
 #include <QImage>
 #include <QObject>
 #include <QPoint>
+#include <QSet>
 #include <QSize>
 #include <QVector>
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <unordered_map>
@@ -173,7 +175,9 @@ private:
         QPainter& painter,
         const GuacLayer& layer,
         int layerIndex,
-        qreal inheritedAlpha) const;
+        qreal inheritedAlpha,
+        QSet<int>& visited,
+        int depth) const;
 
     std::unordered_map<int, std::unique_ptr<GuacLayer>> layers_;
     QSize displaySize_;
@@ -186,6 +190,8 @@ private:
 
     QVector<Task> pendingTasks_;
     QVector<Frame> pendingFrames_;
+    uint64_t resetGen_ = 0;
+    bool flushing_ = false;
 };
 
 } // namespace duoguac

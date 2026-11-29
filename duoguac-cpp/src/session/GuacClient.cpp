@@ -3,6 +3,7 @@
 #include "core/GuacTunnel.h"
 
 #include <QImageReader>
+#include <QPointer>
 
 #include <algorithm>
 
@@ -112,6 +113,7 @@ void GuacClient::setAudioMuted(bool muted)
 
 void GuacClient::reset()
 {
+    ++resetGen_;
     for (auto it = incomingStreams_.begin(); it != incomingStreams_.end(); ++it) {
         if (it->blockedFlag) {
             it->blockedFlag->store(false);
@@ -119,6 +121,12 @@ void GuacClient::reset()
     }
     incomingStreams_.clear();
     audioPlayers_.clear();
+    for (auto& [id, parser] : nestedParsers_) {
+        Q_UNUSED(id);
+        if (parser) {
+            parser->reset();
+        }
+    }
     nestedParsers_.clear();
     activeOutputStreams_.clear();
     connectionName_.clear();
@@ -128,8 +136,9 @@ void GuacClient::reset()
 
 void GuacClient::sendInstruction(const QString& opcode, const QStringList& args)
 {
-    if (sendCallback_) {
-        sendCallback_(opcode, args);
+    const SendCallback cb = sendCallback_;
+    if (cb) {
+        cb(opcode, args);
     }
     if (tunnel_ != nullptr) {
         tunnel_->sendInstruction(opcode, args);
@@ -354,18 +363,23 @@ void GuacClient::processInstruction(const GuacInstruction& instruction)
     if (op == QLatin1String("sync")) {
         const qint64 timestamp = argAt(args, 0).toLongLong();
         const int frames = argInt(args, 1, 0);
-        display_.flush(timestamp, frames, [this, timestamp]() {
-            for (auto& [streamId, player] : audioPlayers_) {
+        QPointer<GuacClient> self(this);
+        const uint64_t gen = resetGen_;
+        display_.flush(timestamp, frames, [self, gen, timestamp]() {
+            if (!self || self->resetGen_ != gen) {
+                return;
+            }
+            for (auto& [streamId, player] : self->audioPlayers_) {
                 Q_UNUSED(streamId);
                 if (player) {
                     player->sync();
                 }
             }
-            if (timestamp != lastSyncedTimestamp_) {
-                sendInstruction(QStringLiteral("sync"), {QString::number(timestamp)});
-                lastSyncedTimestamp_ = timestamp;
+            if (timestamp != self->lastSyncedTimestamp_) {
+                self->sendInstruction(QStringLiteral("sync"), {QString::number(timestamp)});
+                self->lastSyncedTimestamp_ = timestamp;
             }
-            emit synced(timestamp);
+            emit self->synced(timestamp);
         });
         return;
     }
@@ -602,12 +616,18 @@ void GuacClient::processInstruction(const GuacInstruction& instruction)
         const QString packet = argAt(args, 1);
         auto& parser = nestedParsers_[parserIdx];
         if (!parser) {
-            parser = std::make_unique<GuacParser>();
-            parser->onInstruction = [this](GuacInstruction nested) {
-                processInstruction(nested);
+            parser = std::make_shared<GuacParser>();
+            QPointer<GuacClient> self(this);
+            const uint64_t gen = resetGen_;
+            parser->onInstruction = [self, gen](GuacInstruction nested) {
+                if (!self || self->resetGen_ != gen) {
+                    return;
+                }
+                self->processInstruction(nested);
             };
         }
-        parser->receive(packet);
+        std::shared_ptr<GuacParser> keepAlive = parser;
+        keepAlive->receive(packet);
         return;
     }
 

@@ -192,6 +192,9 @@ DualScreenManager::DualScreenManager(
         &SessionManager::connectionStateChanged,
         this,
         [this](SessionManager::ConnectionState state, const QString& text) {
+            if (shuttingDown_ || displayWidget_ == nullptr) {
+                return;
+            }
             const bool showOverlay = (state != SessionManager::ConnectionState::Connected);
             const QString msg = text.isEmpty()
                 ? QStringLiteral("Ready — connect to a server on the bottom screen")
@@ -199,7 +202,8 @@ DualScreenManager::DualScreenManager(
             displayWidget_->setStatusOverlay(msg, showOverlay);
 
             if (hasActiveTopPrompt_
-                && (state == SessionManager::ConnectionState::Connected
+                && (state == SessionManager::ConnectionState::Connecting
+                    || state == SessionManager::ConnectionState::Connected
                     || state == SessionManager::ConnectionState::Disconnected
                     || state == SessionManager::ConnectionState::Error)) {
                 hideDevicePasscodePrompt();
