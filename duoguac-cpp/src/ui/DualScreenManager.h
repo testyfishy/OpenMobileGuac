@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QMap>
 #include <QObject>
 #include <QPointer>
 #include <QRect>
@@ -111,6 +112,8 @@ private:
     static void activateTopWindowViaKWin();
 
     void showDevicePasscodePrompt(const QStringList& names);
+    void submitDevicePasscodePrompt();
+    void cancelDevicePasscodePrompt();
     void hideDevicePasscodePrompt();
 
     SessionManager* session_ = nullptr;
@@ -142,9 +145,8 @@ private:
 
     bool hasActiveTopPrompt_ = false;
     QVector<QPointer<QLineEdit>> promptEdits_;
+    QMap<QString, QPointer<QLineEdit>> promptNamedEdits_;
     QPointer<QLineEdit> activePromptEdit_;
-    std::function<void()> promptSubmitFn_;
-    std::function<void()> promptCancelFn_;
 };
 
 } // namespace duoguac

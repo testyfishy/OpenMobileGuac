@@ -1,16 +1,20 @@
 #include "ui/ControlDeckWidget.h"
 #include "ui/DualScreenManager.h"
+#include "ui/HapticFeedback.h"
 #include "ui/SessionManager.h"
 #include "ui/TouchKeyboardWidget.h"
 #include "ui/TrackpadWidget.h"
 #include "ui/ViewportModel.h"
 
+#include <QApplication>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QScroller>
 #include <QSignalSpy>
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QTabWidget>
+#include <QTreeWidget>
 #include <QtTest/QTest>
 
 using namespace duoguac;
@@ -278,6 +282,116 @@ private slots:
         const QVector<KeyEvent> k = kb->pressCharKey(U'a');
         emit kb->keyEventsGenerated(k);
         QCOMPARE(captured, k);
+    }
+
+    void gboardLayersHapticsTouchScrollDoubleTapAndPromptSafety()
+    {
+        QStandardPaths::setTestModeEnabled(true);
+
+        // HapticFeedback safely degrades to offscreen no-op.
+        HapticFeedback::instance().trigger(HapticStrength::Medium);
+        QVERIFY(!HapticFeedback::instance().isAvailable());
+
+        // Gboard layers: Letters -> Symbols (?123) -> Extended Symbols (=\<) -> Letters -> Fn
+        TouchKeyboardWidget kb(nullptr, false);
+        QVERIFY(!kb.isSymbolsActive());
+        QVERIFY(!kb.isExtendedSymbolsActive());
+        QVERIFY(!kb.isFnActive());
+        kb.setSymbolsActive(true);
+        QVERIFY(kb.isSymbolsActive());
+        QVERIFY(!kb.isExtendedSymbolsActive());
+        kb.setExtendedSymbolsActive(true);
+        QVERIFY(kb.isSymbolsActive());
+        QVERIFY(kb.isExtendedSymbolsActive());
+        kb.setSymbolsActive(false);
+        QVERIFY(!kb.isSymbolsActive());
+        QVERIFY(!kb.isExtendedSymbolsActive());
+
+        // Device list has kinetic touch QScroller attached and double-tap triggers connect.
+        SessionManager session;
+        ControlDeckWidget deck(&session, nullptr);
+        auto* tree = deck.findChild<QTreeWidget*>(QStringLiteral("connectionTree"));
+        QVERIFY(tree != nullptr);
+        QVERIFY(QScroller::hasScroller(tree->viewport()));
+
+        ConnectionGroupNode root;
+        root.dataSource = QStringLiteral("postgresql");
+        root.identifier = QStringLiteral("ROOT");
+        root.name = QStringLiteral("ROOT");
+        ConnectionNode dev;
+        dev.dataSource = QStringLiteral("postgresql");
+        dev.identifier = QStringLiteral("99");
+        dev.name = QStringLiteral("TouchTap Box");
+        dev.protocol = QStringLiteral("rdp");
+        root.childConnections.append(dev);
+        emit session.connectionTreesReady({root}, {});
+
+        QCOMPARE(tree->topLevelItemCount(), 1);
+        QTreeWidgetItem* item = tree->topLevelItem(0);
+        QVERIFY(item != nullptr);
+
+        QSignalSpy stateSpy(&session, &SessionManager::connectionStateChanged);
+        emit tree->itemClicked(item, 0);
+        QCOMPARE(stateSpy.count(), 0);
+        emit tree->itemClicked(item, 0);
+        QCOMPARE(stateSpy.count(), 1);
+
+        // Regression test: submitting/cancelling top passcode prompt must NEVER segfault.
+        SessionManager promptSession;
+        DualScreenManager::Options opts;
+        opts.forceSingleScreen = true;
+        DualScreenManager manager(&promptSession, opts);
+        manager.show();
+
+        emit promptSession.connectionParametersRequired({QStringLiteral("password")});
+        QCoreApplication::processEvents();
+        auto* kbChild = manager.findChild<ControlDeckWidget*>();
+        Q_UNUSED(kbChild);
+
+        const QWidgetList topLevels = QApplication::topLevelWidgets();
+        QPushButton* cancelBtn = nullptr;
+        TouchKeyboardWidget* mgrKb = nullptr;
+        QLineEdit* promptInput = nullptr;
+        for (QWidget* w : topLevels) {
+            if (auto* btn = w->findChild<QPushButton*>(QStringLiteral("topPromptCancelButton"))) {
+                cancelBtn = btn;
+            }
+            if (auto* k = w->findChild<TouchKeyboardWidget*>()) {
+                mgrKb = k;
+            }
+            if (!w->findChildren<QLineEdit*>().isEmpty()
+                && w->findChild<QPushButton*>(QStringLiteral("topPromptConnectButton")) != nullptr) {
+                for (QLineEdit* le : w->findChildren<QLineEdit*>()) {
+                    if (le->minimumHeight() == 50) {
+                        promptInput = le;
+                        break;
+                    }
+                }
+            }
+        }
+        QVERIFY(cancelBtn != nullptr);
+        QVERIFY(mgrKb != nullptr);
+        QVERIFY(promptInput != nullptr);
+
+        // Typing via TouchKeyboardWidget + Return exercises submitDevicePasscodePrompt() -> hide -> sendRequiredParameters.
+        mgrKb->pressCharKey(U'p');
+        QCOMPARE(promptInput->text(), QStringLiteral("p"));
+        mgrKb->pressNamedKey(keysym::Return);
+        QCoreApplication::processEvents();
+
+        // Trigger prompt again and click Cancel (exercises cancelDevicePasscodePrompt()).
+        emit promptSession.connectionParametersRequired({QStringLiteral("password")});
+        QCoreApplication::processEvents();
+        QPushButton* cancelBtn2 = nullptr;
+        for (QWidget* w : QApplication::topLevelWidgets()) {
+            if (auto* btn = w->findChild<QPushButton*>(QStringLiteral("topPromptCancelButton"))) {
+                cancelBtn2 = btn;
+                break;
+            }
+        }
+        QVERIFY(cancelBtn2 != nullptr);
+        cancelBtn2->click();
+        QCoreApplication::processEvents();
     }
 };
 

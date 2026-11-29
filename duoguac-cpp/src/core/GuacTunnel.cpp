@@ -35,65 +35,14 @@ GuacTunnel::GuacTunnel(GuacTlsPinStore* pinStore, QObject* parent)
     };
     parser_.onError = [this](const QString& errMsg) {
         finalizeClose(GuacStatusCode::ServerError, errMsg);
-        socket_.abort();
+        disposeSocket(false);
     };
-
-    connect(&socket_, &QWebSocket::connected, this, &GuacTunnel::onSocketConnected);
-    connect(&socket_, &QWebSocket::disconnected, this, &GuacTunnel::onSocketDisconnected);
-    connect(
-        &socket_,
-        &QWebSocket::textMessageReceived,
-        this,
-        &GuacTunnel::onTextMessageReceived);
-    connect(
-        &socket_,
-        &QWebSocket::binaryMessageReceived,
-        this,
-        &GuacTunnel::onBinaryMessageReceived);
-
-#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
-    connect(&socket_, &QWebSocket::errorOccurred, this, &GuacTunnel::onSocketError);
-#else
-    connect(
-        &socket_,
-        QOverload<QAbstractSocket::SocketError>::of(&QWebSocket::error),
-        this,
-        &GuacTunnel::onSocketError);
-#endif
-
-    connect(
-        &socket_,
-        &QWebSocket::sslErrors,
-        this,
-        [this](const QList<QSslError>& errors) {
-            Q_UNUSED(errors);
-            QSslCertificate leaf = socket_.sslConfiguration().peerCertificate();
-            if (leaf.isNull()) {
-                const QList<QSslCertificate> chain = socket_.sslConfiguration().peerCertificateChain();
-                if (!chain.isEmpty()) {
-                    leaf = chain.constFirst();
-                }
-            }
-
-            const QString key = GuacTlsPinStore::hostKey(currentUrl_);
-            const QString fp = GuacTlsPinStore::sha256Fingerprint(leaf);
-            if (pinStore_ && !leaf.isNull()
-                && pinStore_->evaluate(key, fp) == GuacTlsPinStore::PinDecision::TrustedMatch) {
-                socket_.ignoreSslErrors();
-                return;
-            }
-
-            const bool isMismatch = pinStore_
-                && !fp.isEmpty()
-                && pinStore_->evaluate(key, fp) == GuacTlsPinStore::PinDecision::Mismatch;
-            emit tlsUntrusted(key, fp, leaf, isMismatch);
-        });
 
     connect(&receiveTimeoutTimer_, &QTimer::timeout, this, [this]() {
         finalizeClose(
             GuacStatusCode::UpstreamTimeout,
             guacStatusMessage(GuacStatusCode::UpstreamTimeout));
-        socket_.abort();
+        disposeSocket(false);
     });
 
     connect(&unstableTimer_, &QTimer::timeout, this, [this]() {
@@ -109,8 +58,79 @@ GuacTunnel::GuacTunnel(GuacTlsPinStore* pinStore, QObject* parent)
 GuacTunnel::~GuacTunnel()
 {
     stopAllTimers();
-    socket_.disconnect(this);
-    socket_.abort();
+    if (socket_) {
+        socket_->disconnect(this);
+        socket_->abort();
+        socket_.reset();
+    }
+}
+
+void GuacTunnel::createFreshSocket()
+{
+    disposeSocket(false);
+    socket_ = std::make_unique<QWebSocket>();
+    QWebSocket* raw = socket_.get();
+
+    connect(raw, &QWebSocket::connected, this, &GuacTunnel::onSocketConnected);
+    connect(raw, &QWebSocket::disconnected, this, &GuacTunnel::onSocketDisconnected);
+    connect(raw, &QWebSocket::textMessageReceived, this, &GuacTunnel::onTextMessageReceived);
+    connect(raw, &QWebSocket::binaryMessageReceived, this, &GuacTunnel::onBinaryMessageReceived);
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    connect(raw, &QWebSocket::errorOccurred, this, &GuacTunnel::onSocketError);
+#else
+    connect(
+        raw,
+        QOverload<QAbstractSocket::SocketError>::of(&QWebSocket::error),
+        this,
+        &GuacTunnel::onSocketError);
+#endif
+
+    connect(
+        raw,
+        &QWebSocket::sslErrors,
+        this,
+        [this, raw](const QList<QSslError>& errors) {
+            Q_UNUSED(errors);
+            if (socket_.get() != raw) {
+                return;
+            }
+            QSslCertificate leaf = raw->sslConfiguration().peerCertificate();
+            if (leaf.isNull()) {
+                const QList<QSslCertificate> chain = raw->sslConfiguration().peerCertificateChain();
+                if (!chain.isEmpty()) {
+                    leaf = chain.constFirst();
+                }
+            }
+
+            const QString key = GuacTlsPinStore::hostKey(currentUrl_);
+            const QString fp = GuacTlsPinStore::sha256Fingerprint(leaf);
+            if (pinStore_ && !leaf.isNull()
+                && pinStore_->evaluate(key, fp) == GuacTlsPinStore::PinDecision::TrustedMatch) {
+                raw->ignoreSslErrors();
+                return;
+            }
+
+            const bool isMismatch = pinStore_
+                && !fp.isEmpty()
+                && pinStore_->evaluate(key, fp) == GuacTlsPinStore::PinDecision::Mismatch;
+            emit tlsUntrusted(key, fp, leaf, isMismatch);
+        });
+}
+
+void GuacTunnel::disposeSocket(bool gracefulClose)
+{
+    if (!socket_) {
+        return;
+    }
+    QWebSocket* raw = socket_.release();
+    raw->disconnect(this);
+    if (gracefulClose) {
+        raw->close(QWebSocketProtocol::CloseCodeNormal);
+    } else {
+        raw->abort();
+    }
+    raw->deleteLater();
 }
 
 void GuacTunnel::setReceiveTimeoutMs(int ms)
@@ -125,11 +145,9 @@ void GuacTunnel::setUnstableThresholdMs(int ms)
 
 void GuacTunnel::connectToServer(const QString& baseUrl, const ConnectParams& params)
 {
-    if (state_ != State::Closed) {
-        stopAllTimers();
-        socket_.abort();
-        setState(State::Closed);
-    }
+    stopAllTimers();
+    disposeSocket(false);
+    setState(State::Closed);
 
     QUrl wsUrl = buildWebSocketTunnelUrl(baseUrl);
     if (!wsUrl.isValid()) {
@@ -145,19 +163,20 @@ void GuacTunnel::connectToServer(const QString& baseUrl, const ConnectParams& pa
     lastSentPingMs_ = 0;
     parser_.reset();
 
+    createFreshSocket();
     setState(State::Connecting);
     resetReceiveTimers();
 
     QNetworkRequest request(wsUrl);
-    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("DuoGuac/0.1"));
+    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("DuoGuac/0.3"));
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 4, 0)
     QWebSocketHandshakeOptions options;
     options.setSubprotocols({QStringLiteral("guacamole")});
-    socket_.open(request, options);
+    socket_->open(request, options);
 #else
     request.setRawHeader("Sec-WebSocket-Protocol", "guacamole");
-    socket_.open(request);
+    socket_->open(request);
 #endif
 }
 
@@ -165,15 +184,16 @@ void GuacTunnel::disconnectFromServer()
 {
     stopAllTimers();
     if (state_ == State::Closed) {
+        disposeSocket(false);
         return;
     }
 
-    if (isConnected()) {
-        socket_.sendTextMessage(serializeInstruction(QStringLiteral("disconnect")));
+    if (socket_ && isConnected()) {
+        socket_->sendTextMessage(serializeInstruction(QStringLiteral("disconnect")));
     }
 
     setState(State::Closed);
-    socket_.close(QWebSocketProtocol::CloseCodeNormal);
+    disposeSocket(true);
     emit closedCleanly();
 }
 
@@ -181,19 +201,20 @@ void GuacTunnel::closeSilently()
 {
     stopAllTimers();
     if (state_ == State::Closed) {
+        disposeSocket(false);
         return;
     }
 
     setState(State::Closed);
-    socket_.close(QWebSocketProtocol::CloseCodeNormal);
+    disposeSocket(true);
 }
 
 void GuacTunnel::sendInstruction(const QString& opcode, const QStringList& args)
 {
-    if (!isConnected()) {
+    if (!socket_ || !isConnected()) {
         return;
     }
-    socket_.sendTextMessage(serializeInstruction(opcode, args));
+    socket_->sendTextMessage(serializeInstruction(opcode, args));
 }
 
 void GuacTunnel::setState(State next)
@@ -235,18 +256,18 @@ void GuacTunnel::resetReceiveTimers()
 
 void GuacTunnel::resetKeepAliveTimer()
 {
-    if (isConnected()) {
+    if (socket_ && isConnected()) {
         keepAliveTimer_.start(kKeepAliveIntervalMs);
     }
 }
 
 void GuacTunnel::sendInternalPing()
 {
-    if (!isConnected()) {
+    if (!socket_ || !isConnected()) {
         return;
     }
     lastSentPingMs_ = QDateTime::currentMSecsSinceEpoch();
-    socket_.sendTextMessage(serializeInstruction(
+    socket_->sendTextMessage(serializeInstruction(
         QString(),
         {QStringLiteral("ping"), QString::number(lastSentPingMs_)}));
     pingTimer_.start(kPingIntervalMs);
@@ -254,10 +275,10 @@ void GuacTunnel::sendInternalPing()
 
 void GuacTunnel::sendKeepAliveNop()
 {
-    if (!isConnected()) {
+    if (!socket_ || !isConnected()) {
         return;
     }
-    socket_.sendTextMessage(serializeInstruction(QStringLiteral("nop")));
+    socket_->sendTextMessage(serializeInstruction(QStringLiteral("nop")));
     keepAliveTimer_.start(kKeepAliveIntervalMs);
 }
 
@@ -301,11 +322,11 @@ void GuacTunnel::onSocketConnected()
 
 void GuacTunnel::onSocketDisconnected()
 {
-    if (state_ == State::Closed) {
+    if (!socket_ || state_ == State::Closed) {
         return;
     }
 
-    const QString reason = socket_.closeReason();
+    const QString reason = socket_->closeReason();
     GuacStatusCode code = GuacStatusCode::UpstreamNotFound;
     bool parsedReasonCode = false;
 
@@ -315,11 +336,12 @@ void GuacTunnel::onSocketDisconnected()
             code = static_cast<GuacStatusCode>(parsed);
         }
     }
-    if (!parsedReasonCode && static_cast<int>(socket_.closeCode()) != 0) {
-        code = guacStatusFromWebSocketCode(static_cast<int>(socket_.closeCode()));
+    if (!parsedReasonCode && static_cast<int>(socket_->closeCode()) != 0) {
+        code = guacStatusFromWebSocketCode(static_cast<int>(socket_->closeCode()));
     }
 
     finalizeClose(code, reason);
+    disposeSocket(false);
 }
 
 void GuacTunnel::onTextMessageReceived(const QString& message)
@@ -336,7 +358,7 @@ void GuacTunnel::onBinaryMessageReceived(const QByteArray& message)
 
 void GuacTunnel::onSocketError(QAbstractSocket::SocketError socketError)
 {
-    if (state_ == State::Closed) {
+    if (!socket_ || state_ == State::Closed) {
         return;
     }
 
@@ -355,8 +377,9 @@ void GuacTunnel::onSocketError(QAbstractSocket::SocketError socketError)
         break;
     }
 
-    finalizeClose(code, socket_.errorString());
-    socket_.abort();
+    const QString errStr = socket_->errorString();
+    finalizeClose(code, errStr);
+    disposeSocket(false);
 }
 
 } // namespace duoguac
