@@ -13,6 +13,14 @@ PREFIX_BIN="${HOME}/.local/bin"
 PREFIX_APPS="${HOME}/.local/share/applications"
 mkdir -p "${PREFIX_BIN}" "${PREFIX_APPS}"
 install -m 0755 "${BUILD_DIR}/duoguac" "${PREFIX_BIN}/duoguac"
-install -m 0644 "${SCRIPT_DIR}/duoguac.desktop" "${PREFIX_APPS}/duoguac.desktop"
+sed "s|^Exec=.*|Exec=${PREFIX_BIN}/duoguac|" "${SCRIPT_DIR}/duoguac.desktop" > "${PREFIX_APPS}/duoguac.desktop"
+chmod 0644 "${PREFIX_APPS}/duoguac.desktop"
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "${PREFIX_APPS}" >/dev/null 2>&1 || true
+fi
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+  kbuildsycoca6 >/dev/null 2>&1 || true
+fi
 
 echo "Installed ${PREFIX_BIN}/duoguac and ${PREFIX_APPS}/duoguac.desktop"
