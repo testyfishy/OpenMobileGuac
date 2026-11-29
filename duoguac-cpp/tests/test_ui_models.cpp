@@ -566,16 +566,25 @@ private slots:
 
     void localVoiceDictatorWavRmsSanitizerAndMockFlow()
     {
-        // 1) Pure C++ WAV generator & RMS level calculation.
+        // 1) Pure C++ WAV generator & logarithmic dBFS RMS level calculation.
         QByteArray pcm(3200, '\0'); // 0.1s @ 16kHz mono s16
         QCOMPARE(VoiceDictator::computeRmsLevel(pcm), 0.0f);
+
+        // Moderate Duo MEMS speech (~RMS 612, ~-34.6 dBFS) should visibly bounce (35%-75%).
+        for (int i = 0; i < 1600; ++i) {
+            const int16_t sample = static_cast<int16_t>((i % 2 == 0) ? 612 : -612);
+            const int16_t le = qToLittleEndian(sample);
+            std::memcpy(pcm.data() + i * 2, &le, sizeof(le));
+        }
+        const float speechLevel = VoiceDictator::computeRmsLevel(pcm);
+        QVERIFY(speechLevel >= 0.35f && speechLevel <= 0.75f);
 
         for (int i = 0; i < 1600; ++i) {
             const int16_t sample = static_cast<int16_t>((i % 2 == 0) ? 12000 : -12000);
             const int16_t le = qToLittleEndian(sample);
             std::memcpy(pcm.data() + i * 2, &le, sizeof(le));
         }
-        QVERIFY(VoiceDictator::computeRmsLevel(pcm) > 0.5f);
+        QVERIFY(VoiceDictator::computeRmsLevel(pcm) > 0.9f);
 
         const QByteArray wav = VoiceDictator::buildWavFromPcm16(pcm, 16000, 1);
         QCOMPARE(wav.size(), 44 + pcm.size());

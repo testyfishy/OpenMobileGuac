@@ -223,7 +223,17 @@ float VoiceDictator::computeRmsLevel(const QByteArray& pcm16Chunk)
         sumSq += norm * norm;
     }
     const double rms = std::sqrt(sumSq / static_cast<double>(sampleCount));
-    return static_cast<float>(std::clamp(rms * 4.5, 0.0, 1.0));
+    if (rms <= 1e-6) {
+        return 0.0f;
+    }
+    // Logarithmic dBFS VU meter tuned for the Duo's built-in MEMS microphone:
+    // -52 dBFS (ambient floor) -> 0.0, -34 dBFS (normal speech) -> ~0.45,
+    // -12 dBFS (loud speech) -> 1.0.
+    constexpr double kFloorDb = -52.0;
+    constexpr double kCeilDb = -12.0;
+    const double dbfs = 20.0 * std::log10(rms);
+    const double scaled = (dbfs - kFloorDb) / (kCeilDb - kFloorDb);
+    return static_cast<float>(std::clamp(scaled, 0.0, 1.0));
 }
 
 int VoiceDictator::computeAudioContext(double durationSec) noexcept
