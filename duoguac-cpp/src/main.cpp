@@ -1,3 +1,4 @@
+#include "core/AppLogger.h"
 #include "ui/DualScreenManager.h"
 #include "ui/SessionManager.h"
 
@@ -11,6 +12,7 @@ int main(int argc, char* argv[])
     QApplication::setApplicationName(QStringLiteral("DuoGuac"));
     QApplication::setApplicationVersion(QStringLiteral("0.3.0"));
     QApplication::setDesktopFileName(QStringLiteral("duoguac"));
+    duoguac::AppLogger::install();
 
     QCommandLineParser parser;
     parser.setApplicationDescription(

@@ -15,6 +15,8 @@
 #include <QUrl>
 #include <QWebSocket>
 
+#include <memory>
+
 namespace duoguac {
 
 /**
@@ -68,6 +70,8 @@ signals:
         bool isMismatch);
 
 private:
+    void createFreshSocket();
+    void disposeSocket(bool gracefulClose);
     void setState(State next);
     void resetReceiveTimers();
     void resetKeepAliveTimer();
@@ -84,7 +88,7 @@ private:
     void onSocketError(QAbstractSocket::SocketError socketError);
 
     GuacTlsPinStore* pinStore_ = nullptr;
-    QWebSocket socket_;
+    std::unique_ptr<QWebSocket> socket_;
     GuacParser parser_;
     QUrl currentUrl_;
     QString uuid_;

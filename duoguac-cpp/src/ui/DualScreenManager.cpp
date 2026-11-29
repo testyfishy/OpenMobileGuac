@@ -479,6 +479,7 @@ void DualScreenManager::updateOskRelocationState()
         controlsRelocatedToTop_);
 
     if (shouldRelocate != controlsRelocatedToTop_) {
+        qInfo("Overlay keyboard relocation state -> %s", shouldRelocate ? "top" : "bottom");
         setControlsRelocatedToTop(shouldRelocate);
     }
 }
@@ -596,6 +597,11 @@ void DualScreenManager::applyLayout()
 
     activeTopScreenIdx_ = std::max(0, assignment.topIndex);
     activeBottomScreenIdx_ = assignment.bottomIndex;
+    qInfo("DualScreenManager layout: screens=%lld top=%d bottom=%d forceSingle=%d",
+        static_cast<long long>(screens.size()),
+        assignment.topIndex,
+        assignment.bottomIndex,
+        options_.forceSingleScreen ? 1 : 0);
 
     if (!options_.forceSingleScreen && assignment.isDualScreen()) {
         QScreen* topScreen = screenAtIndex(assignment.topIndex);
@@ -823,9 +829,9 @@ void DualScreenManager::showDevicePasscodePrompt(const QStringList& names)
     form->setSpacing(10);
 
     promptEdits_.clear();
+    promptNamedEdits_.clear();
     activePromptEdit_.clear();
 
-    QMap<QString, QPointer<QLineEdit>> namedEdits;
     for (const QString& name : names) {
         auto* lbl = new QLabel(name + QLatin1Char(':'), card);
         lbl->setStyleSheet(QStringLiteral("font-size: 15px; font-weight: 600; color: #d5e0f0;"));
@@ -860,28 +866,12 @@ void DualScreenManager::showDevicePasscodePrompt(const QStringList& names)
 
         form->addRow(lbl, rowWidget);
         promptEdits_.append(edit);
-        namedEdits.insert(name, edit);
+        promptNamedEdits_.insert(name, edit);
         if (activePromptEdit_.isNull()) {
             activePromptEdit_ = edit;
         }
     }
     cardLayout->addLayout(form);
-
-    promptSubmitFn_ = [this, namedEdits]() {
-        QMap<QString, QString> values;
-        for (auto it = namedEdits.cbegin(); it != namedEdits.cend(); ++it) {
-            if (!it.value().isNull()) {
-                values.insert(it.key(), it.value()->text());
-            }
-        }
-        hideDevicePasscodePrompt();
-        session_->sendRequiredParameters(values);
-    };
-
-    promptCancelFn_ = [this]() {
-        hideDevicePasscodePrompt();
-        session_->disconnectSession();
-    };
 
     for (qsizetype i = 0; i < promptEdits_.size(); ++i) {
         QLineEdit* edit = promptEdits_.at(i).data();
@@ -893,8 +883,8 @@ void DualScreenManager::showDevicePasscodePrompt(const QStringList& names)
                 QLineEdit* nextEdit = promptEdits_.at(i + 1).data();
                 activePromptEdit_ = nextEdit;
                 nextEdit->setFocus();
-            } else if (promptSubmitFn_) {
-                promptSubmitFn_();
+            } else {
+                submitDevicePasscodePrompt();
             }
         });
     }
@@ -903,28 +893,22 @@ void DualScreenManager::showDevicePasscodePrompt(const QStringList& names)
     btnRow->setSpacing(10);
 
     auto* cancelBtn = new QPushButton(QStringLiteral("Cancel"), card);
+    cancelBtn->setObjectName(QStringLiteral("topPromptCancelButton"));
     cancelBtn->setFocusPolicy(Qt::NoFocus);
     cancelBtn->setMinimumHeight(52);
     cancelBtn->setMinimumWidth(120);
-    connect(cancelBtn, &QPushButton::clicked, this, [this]() {
-        if (promptCancelFn_) {
-            promptCancelFn_();
-        }
-    });
+    connect(cancelBtn, &QPushButton::clicked, this, &DualScreenManager::cancelDevicePasscodePrompt);
     btnRow->addWidget(cancelBtn);
 
     btnRow->addStretch(1);
 
     auto* connectBtn = new QPushButton(QStringLiteral("Connect"), card);
+    connectBtn->setObjectName(QStringLiteral("topPromptConnectButton"));
     connectBtn->setFocusPolicy(Qt::NoFocus);
     connectBtn->setProperty("btnRole", QStringLiteral("accent"));
     connectBtn->setMinimumHeight(52);
     connectBtn->setMinimumWidth(150);
-    connect(connectBtn, &QPushButton::clicked, this, [this]() {
-        if (promptSubmitFn_) {
-            promptSubmitFn_();
-        }
-    });
+    connect(connectBtn, &QPushButton::clicked, this, &DualScreenManager::submitDevicePasscodePrompt);
     btnRow->addWidget(connectBtn);
     cardLayout->addLayout(btnRow);
 
@@ -979,14 +963,10 @@ void DualScreenManager::showDevicePasscodePrompt(const QStringList& names)
                 } else if (ev.keysym == keysym::End) {
                     edit->end(false);
                 } else if (ev.keysym == keysym::Return || ev.keysym == 0xFF8D) {
-                    if (promptSubmitFn_) {
-                        promptSubmitFn_();
-                    }
+                    submitDevicePasscodePrompt();
                     return true;
                 } else if (ev.keysym == keysym::Escape) {
-                    if (promptCancelFn_) {
-                        promptCancelFn_();
-                    }
+                    cancelDevicePasscodePrompt();
                     return true;
                 } else if (ev.keysym == keysym::Tab) {
                     if (promptEdits_.size() > 1) {
@@ -1011,12 +991,38 @@ void DualScreenManager::showDevicePasscodePrompt(const QStringList& names)
     }
 }
 
+void DualScreenManager::submitDevicePasscodePrompt()
+{
+    if (!hasActiveTopPrompt_) {
+        return;
+    }
+    QMap<QString, QString> values;
+    for (auto it = promptNamedEdits_.cbegin(); it != promptNamedEdits_.cend(); ++it) {
+        if (!it.value().isNull()) {
+            values.insert(it.key(), it.value()->text());
+        }
+    }
+    qInfo("Submitting top-screen device parameters (%lld fields)", static_cast<long long>(values.size()));
+    hideDevicePasscodePrompt();
+    if (session_ != nullptr) {
+        session_->sendRequiredParameters(values);
+    }
+}
+
+void DualScreenManager::cancelDevicePasscodePrompt()
+{
+    qInfo("Cancelling top-screen device passcode prompt");
+    hideDevicePasscodePrompt();
+    if (session_ != nullptr) {
+        session_->disconnectSession();
+    }
+}
+
 void DualScreenManager::hideDevicePasscodePrompt()
 {
     hasActiveTopPrompt_ = false;
-    promptSubmitFn_ = nullptr;
-    promptCancelFn_ = nullptr;
     promptEdits_.clear();
+    promptNamedEdits_.clear();
     activePromptEdit_.clear();
 
     if (controlDeck_ != nullptr) {

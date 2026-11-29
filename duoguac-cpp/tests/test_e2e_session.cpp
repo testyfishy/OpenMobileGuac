@@ -269,7 +269,9 @@ private:
                     "OK",
                     QByteArray("{\"identifier\":\"ROOT\",\"name\":\"ROOT\",\"type\":\"ORGANIZATIONAL\","
                                "\"childConnections\":[{\"identifier\":\"42\",\"parentIdentifier\":\"ROOT\","
-                               "\"name\":\"Lab Desktop\",\"protocol\":\"rdp\",\"activeConnections\":1}]}"));
+                               "\"name\":\"Lab Desktop\",\"protocol\":\"rdp\",\"activeConnections\":1},"
+                               "{\"identifier\":\"43\",\"parentIdentifier\":\"ROOT\","
+                               "\"name\":\"Workstation 2\",\"protocol\":\"vnc\",\"activeConnections\":0}]}"));
                 return;
             }
             sendHttpJson(sock, 403, "Forbidden", QByteArray("{\"message\":\"Unauthorized\"}"));
@@ -287,10 +289,11 @@ private:
     {
         const QUrl url(target);
         const QUrlQuery q(url);
+        const QString guacId = q.queryItemValue(QStringLiteral("GUAC_ID"));
         wsParamsOk = (url.path() == QLatin1String("/guacamole/websocket-tunnel")
             && q.queryItemValue(QStringLiteral("token")) == QLatin1String("tok-abc-123")
             && q.queryItemValue(QStringLiteral("GUAC_DATA_SOURCE")) == QLatin1String("postgresql")
-            && q.queryItemValue(QStringLiteral("GUAC_ID")) == QLatin1String("42")
+            && (guacId == QLatin1String("42") || guacId == QLatin1String("43"))
             && q.queryItemValue(QStringLiteral("GUAC_TYPE")) == QLatin1String("c"));
         wsSubprotocolOk = headers.value(QStringLiteral("sec-websocket-protocol"))
                               .contains(QLatin1String("guacamole"), Qt::CaseInsensitive);
@@ -466,7 +469,7 @@ private slots:
 
         const auto trees = qvariant_cast<QVector<ConnectionGroupNode>>(treesSpy.at(0).at(0));
         QCOMPARE(trees.size(), 1);
-        QCOMPARE(trees[0].childConnections.size(), 1);
+        QCOMPARE(trees[0].childConnections.size(), 2);
         const ConnectionNode targetConn = trees[0].childConnections.at(0);
         QCOMPARE(targetConn.identifier, QStringLiteral("42"));
         QCOMPARE(targetConn.protocol, QStringLiteral("rdp"));
@@ -646,6 +649,27 @@ private slots:
                 {QStringLiteral("0"), QString::fromLatin1(QByteArray("device-pass-99").toBase64())}),
             5000);
 
+        mockServer.sendInitialDisplayFrame();
+        QTRY_VERIFY_WITH_TIMEOUT(
+            session2.connectionState() == SessionManager::ConnectionState::Connected,
+            5000);
+
+        // 2b) Disconnect, then connect a second device on the same SessionManager cleanly.
+        session2.disconnectSession();
+        QCOMPARE(session2.connectionState(), SessionManager::ConnectionState::Disconnected);
+
+        mockServer.receivedInstructions.clear();
+        const ConnectionNode secondConn = trees.at(0).childConnections.at(1);
+        QCOMPARE(secondConn.identifier, QStringLiteral("43"));
+        session2.connectToConnection(secondConn, QSize(1280, 720), 96);
+
+        QTRY_COMPARE_WITH_TIMEOUT(paramReqSpy2.count(), 2, 5000);
+        session2.sendRequiredParameters({{QStringLiteral("password"), QStringLiteral("second-pass-43")}});
+        QTRY_VERIFY_WITH_TIMEOUT(
+            mockServer.hasInstruction(
+                QStringLiteral("blob"),
+                {QStringLiteral("0"), QString::fromLatin1(QByteArray("second-pass-43").toBase64())}),
+            5000);
         mockServer.sendInitialDisplayFrame();
         QTRY_VERIFY_WITH_TIMEOUT(
             session2.connectionState() == SessionManager::ConnectionState::Connected,

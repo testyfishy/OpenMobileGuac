@@ -8,6 +8,7 @@
 
 #include <QAbstractButton>
 #include <QAbstractItemView>
+#include <QAbstractScrollArea>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
@@ -23,6 +24,8 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScroller>
+#include <QScrollerProperties>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSizePolicy>
@@ -122,6 +125,33 @@ QLabel* makeFormFieldLabel(const QString& text, QWidget* parent)
     auto* lbl = new QLabel(text, parent);
     lbl->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 14px; color: #c7d4e8;"));
     return lbl;
+}
+
+void enableTouchScroll(QAbstractScrollArea* area)
+{
+    if (area == nullptr || area->viewport() == nullptr) {
+        return;
+    }
+    area->viewport()->setAttribute(Qt::WA_AcceptTouchEvents, true);
+    QScroller::grabGesture(area->viewport(), QScroller::LeftMouseButtonGesture);
+    QScroller* scroller = QScroller::scroller(area->viewport());
+    QScrollerProperties props = scroller->scrollerProperties();
+    props.setScrollMetric(QScrollerProperties::DragStartDistance, 0.004);
+    props.setScrollMetric(
+        QScrollerProperties::VerticalOvershootPolicy,
+        QScrollerProperties::OvershootWhenScrollable);
+    props.setScrollMetric(
+        QScrollerProperties::HorizontalOvershootPolicy,
+        QScrollerProperties::OvershootAlwaysOff);
+    props.setScrollMetric(QScrollerProperties::OvershootDragResistanceFactor, 0.35);
+    props.setScrollMetric(QScrollerProperties::OvershootDragDistanceFactor, 0.15);
+    props.setScrollMetric(QScrollerProperties::DecelerationFactor, 0.25);
+    scroller->setScrollerProperties(props);
+
+    if (auto* view = qobject_cast<QAbstractItemView*>(area)) {
+        view->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+        view->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    }
 }
 
 } // namespace
@@ -380,7 +410,8 @@ void ControlDeckWidget::saveSplitPreferences() const
 void ControlDeckWidget::wireKeyboard(TouchKeyboardWidget* kb)
 {
     connect(kb, &TouchKeyboardWidget::keyEventsGenerated, this, [this](const QVector<KeyEvent>& events) {
-        if (localKeySink_ && localKeySink_(events)) {
+        const LocalKeySink sink = localKeySink_;
+        if (sink && sink(events)) {
             return;
         }
         session_->sendKeyEvents(events);
@@ -446,7 +477,10 @@ void ControlDeckWidget::buildUi()
         "QLineEdit, QPlainTextEdit, QListWidget, QTreeWidget { background-color: #1b202b; color: #eef3fb; border: 1px solid #323a4b; border-radius: 5px; padding: 4px 8px; font-size: 14px; }"
         "QCheckBox { font-size: 14px; color: #d7e2f2; spacing: 8px; }"
         "QCheckBox::indicator { width: 22px; height: 22px; }"
-        "QListWidget::item, QTreeWidget::item { min-height: 44px; padding: 6px 8px; font-size: 14px; }"
+        "QListWidget::item, QTreeWidget::item { min-height: 46px; padding: 6px 8px; font-size: 14px; }"
+        "QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 1px; }"
+        "QScrollBar::handle:vertical { background: #3e4c66; min-height: 28px; border-radius: 3px; }"
+        "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { height: 0px; background: transparent; }"
         "QDialog QPushButton { min-height: 44px; min-width: 96px; font-size: 14px; }"));
 
     auto* root = new QVBoxLayout(this);
@@ -605,6 +639,7 @@ QWidget* ControlDeckWidget::createSplitModule(SplitPaneKind kind, QWidget* paren
 
         auto* edit = new QPlainTextEdit(clipPanel);
         edit->setPlaceholderText(QStringLiteral("Clipboard text (UTF-8 / emoji safe)..."));
+        enableTouchScroll(edit);
         if (clipboardEdit_ != nullptr && !clipboardEdit_->toPlainText().isEmpty()) {
             edit->setPlainText(clipboardEdit_->toPlainText());
         }
@@ -744,6 +779,7 @@ QWidget* ControlDeckWidget::buildClipboardTab()
     auto* leftCol = new QVBoxLayout();
     clipboardEdit_ = new QPlainTextEdit(container);
     clipboardEdit_->setPlaceholderText(QStringLiteral("Clipboard text (UTF-8 / emoji safe)..."));
+    enableTouchScroll(clipboardEdit_);
     leftCol->addWidget(clipboardEdit_, 1);
 
     auto* clipBtns = new QHBoxLayout();
@@ -920,14 +956,39 @@ QWidget* ControlDeckWidget::buildDevicesPage(QWidget* parent)
     layout->addWidget(devicesHintLabel_);
 
     connectionTree_ = new QTreeWidget(page);
+    connectionTree_->setObjectName(QStringLiteral("connectionTree"));
     connectionTree_->setHeaderLabels({QStringLiteral("Device"), QStringLiteral("Protocol"), QStringLiteral("Active")});
     connectionTree_->header()->setStretchLastSection(false);
     connectionTree_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     connectionTree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     connectionTree_->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
     connectionTree_->setSelectionMode(QAbstractItemView::SingleSelection);
-    connect(connectionTree_, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem*, int) {
-        connectSelectedItem();
+    connectionTree_->setExpandsOnDoubleClick(false);
+    enableTouchScroll(connectionTree_);
+    connect(connectionTree_, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item, int) {
+        if (item == nullptr) {
+            return;
+        }
+        const int idx = item->data(0, Qt::UserRole).toInt();
+        if (idx < 0) {
+            item->setExpanded(!item->isExpanded());
+            lastTappedConnIdx_ = -1;
+            return;
+        }
+        if (idx == lastTappedConnIdx_ && lastTapTimer_.isValid() && lastTapTimer_.elapsed() <= 650) {
+            lastTappedConnIdx_ = -1;
+            connectConnectionItem(item);
+            return;
+        }
+        lastTappedConnIdx_ = idx;
+        lastTapTimer_.restart();
+        setServerNotice(
+            QStringLiteral("Selected %1 — tap again or press Open Device to connect.").arg(item->text(0)),
+            false);
+    });
+    connect(connectionTree_, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* item, int) {
+        lastTappedConnIdx_ = -1;
+        connectConnectionItem(item);
     });
     layout->addWidget(connectionTree_, 1);
 
@@ -939,6 +1000,7 @@ QWidget* ControlDeckWidget::buildLoginPage(QWidget* parent)
     auto* scroll = new QScrollArea(parent);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
+    enableTouchScroll(scroll);
 
     auto* page = new QWidget(scroll);
     auto* outer = new QVBoxLayout(page);
@@ -1033,6 +1095,7 @@ QWidget* ControlDeckWidget::buildExtraAuthPage(QWidget* parent)
     auto* scroll = new QScrollArea(parent);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
+    enableTouchScroll(scroll);
 
     auto* page = new QWidget(scroll);
     auto* outer = new QVBoxLayout(page);
@@ -1084,6 +1147,7 @@ QWidget* ControlDeckWidget::buildTlsPage(QWidget* parent)
     auto* scroll = new QScrollArea(parent);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
+    enableTouchScroll(scroll);
 
     auto* page = new QWidget(scroll);
     auto* outer = new QVBoxLayout(page);
@@ -1172,7 +1236,7 @@ void ControlDeckWidget::refreshServerList()
 
     const QVector<ServerProfile>& profiles = session_->profiles();
     if (profiles.isEmpty()) {
-        savedServersCombo_->addItem(QStringLiteral("No saved servers"), QString());
+        savedServersCombo_->addItem(QStringLiteral("Saved (0)"), QString());
         if (forgetServerBtn_ != nullptr) {
             forgetServerBtn_->setEnabled(false);
         }
@@ -1296,6 +1360,7 @@ void ControlDeckWidget::reloginActiveServer()
 
 void ControlDeckWidget::populateConnectionTree(const QVector<ConnectionGroupNode>& trees)
 {
+    lastTappedConnIdx_ = -1;
     loadedConnections_.clear();
     connectionTree_->clear();
 
@@ -1369,6 +1434,33 @@ void ControlDeckWidget::filterConnectionTree(const QString& query)
     }
 }
 
+void ControlDeckWidget::connectConnectionItem(QTreeWidgetItem* item)
+{
+    if (item == nullptr) {
+        return;
+    }
+    const int idx = item->data(0, Qt::UserRole).toInt();
+    if (idx < 0 || idx >= loadedConnections_.size()) {
+        return;
+    }
+    if (lastConnectLaunchTimer_.isValid() && lastConnectLaunchTimer_.elapsed() < 400) {
+        return;
+    }
+    lastConnectLaunchTimer_.restart();
+
+    const ConnectionNode& node = loadedConnections_.at(idx);
+    setServerNotice(QStringLiteral("Connecting to %1...").arg(node.name), false);
+
+    QSize pxSize(1280, 720);
+    int dpi = 96;
+    if (screenInfoProvider_) {
+        const auto info = screenInfoProvider_();
+        pxSize = info.first;
+        dpi = info.second;
+    }
+    session_->connectToConnection(node, pxSize, dpi);
+}
+
 void ControlDeckWidget::connectSelectedItem()
 {
     QTreeWidgetItem* item = connectionTree_->currentItem();
@@ -1378,17 +1470,10 @@ void ControlDeckWidget::connectSelectedItem()
     }
     const int idx = item->data(0, Qt::UserRole).toInt();
     if (idx < 0 || idx >= loadedConnections_.size()) {
+        setServerNotice(QStringLiteral("Select a device (not a folder) first."), true);
         return;
     }
-
-    QSize pxSize(1280, 720);
-    int dpi = 96;
-    if (screenInfoProvider_) {
-        const auto info = screenInfoProvider_();
-        pxSize = info.first;
-        dpi = info.second;
-    }
-    session_->connectToConnection(loadedConnections_.at(idx), pxSize, dpi);
+    connectConnectionItem(item);
 }
 
 void ControlDeckWidget::showInlineLogin(

@@ -9,14 +9,18 @@
 
 #include <cstdint>
 
+class QLabel;
+class QStackedWidget;
+
 namespace duoguac {
 
 /**
- * Persistent touchscreen QWERTY keyboard for DuoLinux's lower display.
+ * Mobile-centric Gboard-style touchscreen keyboard for DuoLinux's lower display.
  *
- * Supports sticky/lockable modifiers (Off -> Once -> Locked -> Off),
- * Fn toggle (number row <-> F1..F12), live shifted keycaps, navigation keys,
- * and 1-tap desktop macros.
+ * Features hardware LRA haptic feedback on press/long-press/repeat, floating key
+ * preview bubble, long-press alternate characters (digits/symbols on letters),
+ * ?123 and =/< symbol layers, Fn/desktop-shortcut layer, auto-repeating Backspace
+ * and arrows, Spacebar horizontal cursor sliding, and sticky/locked modifiers.
  */
 class TouchKeyboardWidget : public QWidget {
     Q_OBJECT
@@ -41,10 +45,12 @@ public:
     [[nodiscard]] ModState modifierState(Modifier mod) const noexcept;
     [[nodiscard]] bool isFnActive() const noexcept { return fnActive_; }
     [[nodiscard]] bool isSymbolsActive() const noexcept { return symbolsActive_; }
+    [[nodiscard]] bool isExtendedSymbolsActive() const noexcept { return extendedSymbolsActive_; }
 
     void tapModifier(Modifier mod);
     void setFnActive(bool active);
     void setSymbolsActive(bool active);
+    void setExtendedSymbolsActive(bool active);
     void releaseLockedModifiers();
 
     QVector<KeyEvent> pressCharKey(char32_t unshiftedChar);
@@ -66,49 +72,40 @@ private:
         char32_t unshifted = 0;
         QString normalLabel;
         QString shiftedLabel;
-        int row = 0;
-    };
-
-    struct NumFnBinding {
-        QPushButton* button = nullptr;
-        char32_t unshifted = 0;
-        QString normalLabel;
-        QString shiftedLabel;
-        uint32_t fnKeysym = 0;
-        QString fnLabel;
-    };
-
-    struct CompactKeyBinding {
-        QPushButton* button = nullptr;
-        char32_t normalChar = 0;
-        QString normalLabel;
-        QString shiftedLabel;
-        char32_t symChar = 0;
-        QString symLabel;
-        uint32_t fnKeysym = 0;
-        QString fnLabel;
     };
 
     void buildUi();
-    void buildCompactUi();
-    void applyKeyboardStyle();
+    void buildLayerPages();
+    QWidget* buildLettersPage();
+    QWidget* buildSymbolsPage();
+    QWidget* buildExtSymbolsPage();
+    QWidget* buildFnPage();
+
     void updateModifierStyles();
     void updateKeycapLabels();
+    void syncActiveLayerPage();
     void clearOneShotModifiers();
-    QPushButton* makeKeyButton(const QString& text, const QString& role = {});
+
+    void showKeyPreview(QWidget* keyWidget, const QString& text, bool isAlternate);
+    void hideKeyPreview(QWidget* keyWidget);
 
     static uint32_t keysymForModifier(Modifier mod) noexcept;
 
     QMap<Modifier, ModState> modStates_;
     QMap<Modifier, QVector<QPushButton*>> modButtons_;
-    QVector<CharKeyBinding> charKeys_;
-    QVector<NumFnBinding> numFnKeys_;
-    QVector<CompactKeyBinding> compactKeys_;
+    QVector<CharKeyBinding> letterKeys_;
+
+    QStackedWidget* layerStack_ = nullptr;
     QPushButton* fnButton_ = nullptr;
     QPushButton* symbolsButton_ = nullptr;
+    QPushButton* hapticsButton_ = nullptr;
+    QLabel* previewBubble_ = nullptr;
+    QWidget* previewOwner_ = nullptr;
+
     bool compact_ = false;
     bool fnActive_ = false;
     bool symbolsActive_ = false;
+    bool extendedSymbolsActive_ = false;
 };
 
 } // namespace duoguac

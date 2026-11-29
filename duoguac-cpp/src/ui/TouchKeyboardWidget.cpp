@@ -1,14 +1,29 @@
 #include "ui/TouchKeyboardWidget.h"
 
-#include <QGridLayout>
+#include "ui/HapticFeedback.h"
+
 #include <QHBoxLayout>
+#include <QLabel>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
 #include <QSizePolicy>
-#include <QStyle>
+#include <QStackedWidget>
+#include <QTimer>
 #include <QVBoxLayout>
+
+#include <algorithm>
+#include <cmath>
+#include <functional>
 
 namespace duoguac {
 
 namespace {
+
+constexpr int kLongPressDelayMs = 320;
+constexpr int kRepeatDelayMs = 350;
+constexpr int kRepeatIntervalMs = 68;
+constexpr int kSpaceSlideStepPx = 18;
 
 QString escapeButtonText(const QString& label)
 {
@@ -17,14 +32,351 @@ QString escapeButtonText(const QString& label)
     return escaped;
 }
 
-void applyToggleState(QPushButton* btn, bool active)
-{
-    if (btn == nullptr) {
-        return;
+class GboardKeyButton final : public QPushButton {
+public:
+    enum class Role {
+        Normal,
+        Utility,
+        Modifier,
+        Accent,
+        Space,
+    };
+
+    explicit GboardKeyButton(
+        const QString& mainLabel,
+        Role role,
+        TouchKeyboardWidget* owner,
+        bool compact)
+        : QPushButton(escapeButtonText(mainLabel), owner)
+        , owner_(owner)
+        , role_(role)
+        , mainLabel_(mainLabel)
+        , compact_(compact)
+    {
+        setFocusPolicy(Qt::NoFocus);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        setMinimumWidth(0);
+
+        longPressTimer_.setSingleShot(true);
+        QObject::connect(&longPressTimer_, &QTimer::timeout, this, [this]() {
+            if (!pressed_ || !onLongPress || hintLabel_.isEmpty()) {
+                return;
+            }
+            longPressed_ = true;
+            HapticFeedback::instance().trigger(HapticStrength::Medium);
+            if (showPreview) {
+                showPreview(this, hintLabel_, true);
+            }
+        });
+
+        repeatDelayTimer_.setSingleShot(true);
+        QObject::connect(&repeatDelayTimer_, &QTimer::timeout, this, [this]() {
+            if (!pressed_ || !onRepeat) {
+                return;
+            }
+            repeated_ = true;
+            HapticFeedback::instance().trigger(HapticStrength::Light);
+            onRepeat();
+            repeatTimer_.start(kRepeatIntervalMs);
+        });
+
+        repeatTimer_.setSingleShot(false);
+        QObject::connect(&repeatTimer_, &QTimer::timeout, this, [this]() {
+            if (!pressed_ || !onRepeat) {
+                repeatTimer_.stop();
+                return;
+            }
+            repeated_ = true;
+            HapticFeedback::instance().trigger(HapticStrength::Light);
+            onRepeat();
+        });
     }
-    btn->setProperty("modState", active ? QStringLiteral("locked") : QStringLiteral("off"));
-    btn->style()->unpolish(btn);
-    btn->style()->polish(btn);
+
+    void setHintLabel(const QString& hint)
+    {
+        hintLabel_ = hint;
+        update();
+    }
+
+    void setKeyLabels(const QString& mainLbl, const QString& previewLbl = {})
+    {
+        mainLabel_ = mainLbl;
+        previewLabel_ = previewLbl;
+        setText(escapeButtonText(mainLbl));
+        update();
+    }
+
+    void setModVisual(TouchKeyboardWidget::ModState st)
+    {
+        modState_ = st;
+        update();
+    }
+
+    void setToggleActive(bool active)
+    {
+        toggleActive_ = active;
+        update();
+    }
+
+    std::function<void()> onTap;
+    std::function<void()> onLongPress;
+    std::function<void()> onRepeat;
+    std::function<void(int steps)> onSpaceSlide;
+    std::function<void(QWidget*, const QString&, bool)> showPreview;
+    std::function<void(QWidget*)> hidePreview;
+
+protected:
+    void mousePressEvent(QMouseEvent* ev) override
+    {
+        if (ev->button() != Qt::LeftButton) {
+            QPushButton::mousePressEvent(ev);
+            return;
+        }
+        ev->accept();
+        pressed_ = true;
+        longPressed_ = false;
+        repeated_ = false;
+        sliding_ = false;
+        pressPos_ = ev->position();
+        slideAccumX_ = 0.0;
+
+        HapticFeedback::instance().trigger(
+            role_ == Role::Normal ? HapticStrength::Light : HapticStrength::Medium);
+
+        const bool wantPreview = (role_ == Role::Normal)
+            || (mainLabel_ == QLatin1String(",") || mainLabel_ == QLatin1String("."));
+        if (showPreview && wantPreview) {
+            const QString& bubbleText = previewLabel_.isEmpty() ? mainLabel_ : previewLabel_;
+            showPreview(this, bubbleText, false);
+        }
+
+        if (onLongPress && !hintLabel_.isEmpty()) {
+            longPressTimer_.start(kLongPressDelayMs);
+        } else if (onRepeat) {
+            repeatDelayTimer_.start(kRepeatDelayMs);
+        }
+        update();
+    }
+
+    void mouseMoveEvent(QMouseEvent* ev) override
+    {
+        if (!pressed_) {
+            QPushButton::mouseMoveEvent(ev);
+            return;
+        }
+
+        if (role_ == Role::Space && onSpaceSlide) {
+            const qreal dx = ev->position().x() - pressPos_.x();
+            if (!sliding_ && std::abs(dx) >= kSpaceSlideStepPx) {
+                sliding_ = true;
+                slideAccumX_ = dx;
+            } else if (sliding_) {
+                slideAccumX_ += (ev->position().x() - lastMovePos_.x());
+            }
+            lastMovePos_ = ev->position();
+
+            if (sliding_) {
+                int steps = 0;
+                while (slideAccumX_ >= kSpaceSlideStepPx) {
+                    ++steps;
+                    slideAccumX_ -= kSpaceSlideStepPx;
+                }
+                while (slideAccumX_ <= -kSpaceSlideStepPx) {
+                    --steps;
+                    slideAccumX_ += kSpaceSlideStepPx;
+                }
+                if (steps != 0) {
+                    HapticFeedback::instance().trigger(HapticStrength::Light);
+                    onSpaceSlide(steps);
+                }
+            }
+            ev->accept();
+            return;
+        }
+
+        lastMovePos_ = ev->position();
+        ev->accept();
+    }
+
+    void mouseReleaseEvent(QMouseEvent* ev) override
+    {
+        if (ev->button() != Qt::LeftButton || !pressed_) {
+            QPushButton::mouseReleaseEvent(ev);
+            return;
+        }
+        ev->accept();
+        longPressTimer_.stop();
+        repeatDelayTimer_.stop();
+        repeatTimer_.stop();
+
+        if (hidePreview) {
+            hidePreview(this);
+        }
+
+        const QRect hitRect = rect().adjusted(-10, -10, 10, 10);
+        const bool inside = hitRect.contains(ev->position().toPoint());
+
+        const bool wasLong = longPressed_;
+        const bool wasRepeated = repeated_;
+        const bool wasSliding = sliding_;
+
+        pressed_ = false;
+        longPressed_ = false;
+        repeated_ = false;
+        sliding_ = false;
+        update();
+
+        if (wasSliding) {
+            return;
+        }
+        if (wasLong) {
+            if (onLongPress) {
+                onLongPress();
+            }
+            return;
+        }
+        if (wasRepeated) {
+            return;
+        }
+        if (inside && onTap) {
+            onTap();
+        }
+    }
+
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        const QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -1.5);
+        const qreal radius = compact_ ? 6.0 : 8.0;
+
+        QColor fill(0x33, 0x35, 0x39);
+        QColor textColor(0xf1, 0xf3, 0xf4);
+        QColor hintColor(0x9a, 0xa0, 0xa6);
+
+        if (role_ == Role::Accent) {
+            fill = pressed_ ? QColor(0x2b, 0x7d, 0xe9) : QColor(0x1a, 0x73, 0xe8);
+            textColor = QColor(0xff, 0xff, 0xff);
+        } else if (role_ == Role::Modifier) {
+            if (modState_ == TouchKeyboardWidget::ModState::Locked) {
+                fill = QColor(0x1a, 0x73, 0xe8);
+                textColor = QColor(0xff, 0xff, 0xff);
+            } else if (modState_ == TouchKeyboardWidget::ModState::Once) {
+                fill = QColor(0x28, 0x4b, 0x7e);
+                textColor = QColor(0xff, 0xff, 0xff);
+            } else {
+                fill = pressed_ ? QColor(0x3a, 0x3d, 0x42) : QColor(0x24, 0x26, 0x2a);
+                textColor = QColor(0xd2, 0xd7, 0xdf);
+            }
+        } else if (role_ == Role::Utility) {
+            if (toggleActive_) {
+                fill = QColor(0x1a, 0x73, 0xe8);
+                textColor = QColor(0xff, 0xff, 0xff);
+            } else {
+                fill = pressed_ ? QColor(0x3a, 0x3d, 0x42) : QColor(0x24, 0x26, 0x2a);
+                textColor = QColor(0xd2, 0xd7, 0xdf);
+            }
+        } else {
+            if (pressed_) {
+                fill = QColor(0x4b, 0x4f, 0x57);
+            }
+        }
+
+        // Subtle Gboard bottom elevation rim.
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0x0c, 0x0e, 0x11));
+        p.drawRoundedRect(r.translated(0.0, 1.2), radius, radius);
+
+        p.setBrush(fill);
+        if (role_ == Role::Modifier && modState_ == TouchKeyboardWidget::ModState::Once) {
+            p.setPen(QPen(QColor(0x66, 0xa3, 0xff), 1.2));
+        } else if (role_ == Role::Modifier && modState_ == TouchKeyboardWidget::ModState::Locked) {
+            p.setPen(QPen(QColor(0x93, 0xc5, 0xfd), 1.2));
+        } else {
+            p.setPen(Qt::NoPen);
+        }
+        p.drawRoundedRect(r, radius, radius);
+
+        if (!hintLabel_.isEmpty()) {
+            QFont hf = font();
+            hf.setPixelSize(compact_ ? 9 : 10);
+            hf.setWeight(QFont::DemiBold);
+            p.setFont(hf);
+            p.setPen(hintColor);
+            p.drawText(r.adjusted(2.0, 2.0, -5.0, 0.0), Qt::AlignTop | Qt::AlignRight, hintLabel_);
+        }
+
+        QFont mf = font();
+        if ((role_ == Role::Normal || mainLabel_ == QLatin1String(",") || mainLabel_ == QLatin1String("."))
+            && mainLabel_.size() == 1) {
+            mf.setPixelSize(compact_ ? 16 : 19);
+            mf.setWeight(QFont::Medium);
+        } else if (role_ == Role::Space) {
+            mf.setPixelSize(compact_ ? 11 : 12);
+            mf.setWeight(QFont::Medium);
+            textColor = QColor(0x9a, 0xa0, 0xa6);
+        } else if (mainLabel_.size() >= 4) {
+            mf.setPixelSize(compact_ ? 10 : 11);
+            mf.setWeight(QFont::DemiBold);
+        } else {
+            mf.setPixelSize(compact_ ? 12 : 14);
+            mf.setWeight(QFont::DemiBold);
+        }
+        p.setFont(mf);
+        p.setPen(textColor);
+        p.drawText(r.adjusted(2.0, 0.0, -2.0, 0.0), Qt::AlignCenter, mainLabel_);
+    }
+
+private:
+    TouchKeyboardWidget* owner_ = nullptr;
+    Role role_ = Role::Normal;
+    QString mainLabel_;
+    QString previewLabel_;
+    QString hintLabel_;
+    bool compact_ = false;
+
+    bool pressed_ = false;
+    bool longPressed_ = false;
+    bool repeated_ = false;
+    bool sliding_ = false;
+    QPointF pressPos_;
+    QPointF lastMovePos_;
+    qreal slideAccumX_ = 0.0;
+    QTimer longPressTimer_;
+    QTimer repeatDelayTimer_;
+    QTimer repeatTimer_;
+    TouchKeyboardWidget::ModState modState_ = TouchKeyboardWidget::ModState::Off;
+    bool toggleActive_ = false;
+};
+
+struct LetterSpec {
+    char32_t ch;
+    const char* lower;
+    const char* upper;
+    char32_t altChar;
+    const char* altLabel;
+};
+
+struct CharKeySpec {
+    char32_t ch;
+    const char* label;
+    char32_t altChar;
+    const char* altLabel;
+};
+
+GboardKeyButton* createGboardKey(
+    const QString& label,
+    GboardKeyButton::Role role,
+    TouchKeyboardWidget* owner,
+    bool compact,
+    const QString& hint = {})
+{
+    auto* btn = new GboardKeyButton(label, role, owner, compact);
+    if (!hint.isEmpty()) {
+        btn->setHintLabel(hint);
+    }
+    return btn;
 }
 
 } // namespace
@@ -39,14 +391,18 @@ TouchKeyboardWidget::TouchKeyboardWidget(QWidget* parent, bool compact)
     modStates_.insert(Modifier::Super, ModState::Off);
     modStates_.insert(Modifier::AltGr, ModState::Off);
 
-    applyKeyboardStyle();
-    if (compact_) {
-        buildCompactUi();
-    } else {
-        buildUi();
-    }
+    setAttribute(Qt::WA_StyledBackground, true);
+    setStyleSheet(QStringLiteral("background-color: #1b1c1f;"));
+
+    previewBubble_ = new QLabel(this);
+    previewBubble_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    previewBubble_->setAlignment(Qt::AlignCenter);
+    previewBubble_->hide();
+
+    buildUi();
     updateModifierStyles();
     updateKeycapLabels();
+    syncActiveLayerPage();
 }
 
 uint32_t TouchKeyboardWidget::keysymForModifier(Modifier mod) noexcept
@@ -100,25 +456,41 @@ void TouchKeyboardWidget::setFnActive(bool active)
         return;
     }
     fnActive_ = active;
-    if (fnActive_ && symbolsActive_) {
+    if (fnActive_) {
         symbolsActive_ = false;
-        applyToggleState(symbolsButton_, false);
+        extendedSymbolsActive_ = false;
     }
-    applyToggleState(fnButton_, fnActive_);
+    syncActiveLayerPage();
+    updateModifierStyles();
     updateKeycapLabels();
 }
 
 void TouchKeyboardWidget::setSymbolsActive(bool active)
 {
-    if (symbolsActive_ == active) {
+    if (symbolsActive_ == active && (!active || !extendedSymbolsActive_)) {
         return;
     }
     symbolsActive_ = active;
-    if (symbolsActive_ && fnActive_) {
+    extendedSymbolsActive_ = false;
+    if (symbolsActive_) {
         fnActive_ = false;
-        applyToggleState(fnButton_, false);
     }
-    applyToggleState(symbolsButton_, symbolsActive_);
+    syncActiveLayerPage();
+    updateModifierStyles();
+    updateKeycapLabels();
+}
+
+void TouchKeyboardWidget::setExtendedSymbolsActive(bool active)
+{
+    if (active) {
+        symbolsActive_ = true;
+        extendedSymbolsActive_ = true;
+        fnActive_ = false;
+    } else {
+        extendedSymbolsActive_ = false;
+    }
+    syncActiveLayerPage();
+    updateModifierStyles();
     updateKeycapLabels();
 }
 
@@ -173,8 +545,6 @@ QVector<KeyEvent> TouchKeyboardWidget::pressCharKey(char32_t unshiftedChar)
     const bool shiftOnce = modifierState(Modifier::Shift) == ModState::Once;
     const bool altGrOnce = modifierState(Modifier::AltGr) == ModState::Once;
 
-    // Resolve final keysym respecting locked/one-shot Shift state without
-    // re-pressing or releasing modifiers that are already Locked on the remote.
     char32_t resolvedChar = unshiftedChar;
     if (unshiftedChar >= U'a' && unshiftedChar <= U'z') {
         resolvedChar = shiftHeld
@@ -279,369 +649,741 @@ QVector<KeyEvent> TouchKeyboardWidget::triggerCombo(
     return events;
 }
 
-QPushButton* TouchKeyboardWidget::makeKeyButton(const QString& text, const QString& role)
+void TouchKeyboardWidget::showKeyPreview(QWidget* keyWidget, const QString& text, bool isAlternate)
 {
-    auto* btn = new QPushButton(escapeButtonText(text), this);
-    btn->setFocusPolicy(Qt::NoFocus);
-    btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    btn->setMinimumWidth(0);
-    btn->setMinimumHeight(compact_ ? 38 : 34);
-    if (!role.isEmpty()) {
-        btn->setProperty("keyRole", role);
+    if (previewBubble_ == nullptr || keyWidget == nullptr || text.isEmpty()) {
+        return;
     }
-    return btn;
+    previewOwner_ = keyWidget;
+    previewBubble_->setText(text);
+
+    const int bw = std::max(compact_ ? 40 : 52, keyWidget->width() + 10);
+    const int bh = compact_ ? 44 : 56;
+    const QPoint topCenter = keyWidget->mapTo(this, QPoint(keyWidget->width() / 2, 0));
+    const int x = std::clamp(topCenter.x() - bw / 2, 4, std::max(4, width() - bw - 4));
+    const int y = std::max(2, topCenter.y() - bh - 4);
+
+    if (isAlternate) {
+        previewBubble_->setStyleSheet(QStringLiteral(
+            "background-color: #1a73e8; color: #ffffff; border: 1px solid #93c5fd;"
+            "border-radius: 10px; font-size: 22px; font-weight: 700;"));
+    } else {
+        previewBubble_->setStyleSheet(QStringLiteral(
+            "background-color: #4b4f57; color: #ffffff; border: 1px solid #6b7280;"
+            "border-radius: 10px; font-size: 22px; font-weight: 700;"));
+    }
+
+    previewBubble_->setGeometry(x, y, bw, bh);
+    previewBubble_->show();
+    previewBubble_->raise();
 }
 
-void TouchKeyboardWidget::applyKeyboardStyle()
+void TouchKeyboardWidget::hideKeyPreview(QWidget* keyWidget)
 {
-    const QString keyFontSize = compact_ ? QStringLiteral("13px") : QStringLiteral("14px");
-    const QString padRule = compact_ ? QStringLiteral("2px 1px") : QStringLiteral("2px 4px");
-    setStyleSheet(QStringLiteral(
-        "QWidget { background-color: #141820; }"
-        "QPushButton {"
-        "  background-color: #232936;"
-        "  color: #e6ecf5;"
-        "  border: 1px solid #323a4b;"
-        "  border-radius: 6px;"
-        "  font-size: %1;"
-        "  font-weight: 600;"
-        "  padding: %2;"
-        "}"
-        "QPushButton:pressed { background-color: #3a465e; }"
-        "QPushButton[keyRole=\"util\"] { background-color: #1c222e; color: #b7c3d6; font-size: 12px; padding: 2px 2px; }"
-        "QPushButton[keyRole=\"macro\"] { background-color: #243044; color: #9fc5ff; font-size: 11px; padding: 2px 2px; }"
-        "QPushButton[modState=\"once\"] { background-color: #2b4c7e; border-color: #5b9bff; color: #ffffff; }"
-        "QPushButton[modState=\"locked\"] { background-color: #1d6fe8; border-color: #93c5fd; color: #ffffff; }")
-                      .arg(keyFontSize, padRule));
+    if (previewBubble_ != nullptr && previewOwner_ == keyWidget) {
+        previewOwner_ = nullptr;
+        previewBubble_->hide();
+    }
 }
 
 void TouchKeyboardWidget::buildUi()
 {
-    auto* rootLayout = new QVBoxLayout(this);
-    rootLayout->setContentsMargins(6, 4, 6, 6);
-    rootLayout->setSpacing(4);
+    auto* root = new QVBoxLayout(this);
+    root->setContentsMargins(compact_ ? 3 : 6, compact_ ? 3 : 5, compact_ ? 3 : 6, compact_ ? 4 : 6);
+    root->setSpacing(compact_ ? 4 : 6);
 
-    // Row 0: Utility & quick combo bar
-    auto* utilRow = new QHBoxLayout();
-    utilRow->setSpacing(4);
+    // Row 0: Mobile toolbar / desktop modifiers
+    auto* bar = new QHBoxLayout();
+    bar->setSpacing(compact_ ? 3 : 5);
 
-    auto addNamedBtn = [&](QHBoxLayout* layout, const QString& label, uint32_t ks, const QString& role = QStringLiteral("util"), int stretch = 1) {
-        QPushButton* btn = makeKeyButton(label, role);
-        connect(btn, &QPushButton::clicked, this, [this, ks]() { pressNamedKey(ks); });
-        layout->addWidget(btn, stretch);
+    auto makeBtn = [this](const QString& label, GboardKeyButton::Role role, const QString& hint = {}) {
+        auto* btn = createGboardKey(label, role, this, compact_, hint);
+        btn->setMinimumHeight(compact_ ? 34 : 38);
+        btn->showPreview = [this](QWidget* w, const QString& text, bool isAlt) {
+            showKeyPreview(w, text, isAlt);
+        };
+        btn->hidePreview = [this](QWidget* w) {
+            hideKeyPreview(w);
+        };
         return btn;
     };
 
-    addNamedBtn(utilRow, QStringLiteral("Esc"), keysym::Escape);
-
-    fnButton_ = makeKeyButton(QStringLiteral("Fn"), QStringLiteral("util"));
-    connect(fnButton_, &QPushButton::clicked, this, [this]() { setFnActive(!fnActive_); });
-    utilRow->addWidget(fnButton_, 1);
-
-    addNamedBtn(utilRow, QStringLiteral("Ins"), keysym::Insert);
-    addNamedBtn(utilRow, QStringLiteral("Del"), keysym::Delete);
-    addNamedBtn(utilRow, QStringLiteral("Home"), keysym::Home);
-    addNamedBtn(utilRow, QStringLiteral("End"), keysym::End);
-    addNamedBtn(utilRow, QStringLiteral("PgUp"), keysym::PageUp);
-    addNamedBtn(utilRow, QStringLiteral("PgDn"), keysym::PageDown);
-    addNamedBtn(utilRow, QStringLiteral("PrtSc"), keysym::Print);
-
-    auto addMacroBtn = [&](const QString& label, bool ctrl, bool alt, bool shift, bool super, uint32_t ks) {
-        QPushButton* btn = makeKeyButton(label, QStringLiteral("macro"));
-        connect(btn, &QPushButton::clicked, this, [this, ctrl, alt, shift, super, ks]() {
-            triggerCombo(ctrl, alt, shift, super, ks);
-        });
-        utilRow->addWidget(btn, 2);
+    auto addNamedBarBtn = [&](const QString& label, uint32_t ks, bool repeat = false) {
+        auto* btn = makeBtn(label, GboardKeyButton::Role::Utility);
+        btn->onTap = [this, ks]() { pressNamedKey(ks); };
+        if (repeat) {
+            btn->onRepeat = [this, ks]() { pressNamedKey(ks); };
+        }
+        bar->addWidget(btn, 1);
+        return btn;
     };
 
-    addMacroBtn(QStringLiteral("C+A+Del"), true, true, false, false, keysym::Delete);
-    addMacroBtn(QStringLiteral("Alt+Tab"), false, true, false, false, keysym::Tab);
-    addMacroBtn(QStringLiteral("C+S+Esc"), true, false, true, false, keysym::Escape);
-    rootLayout->addLayout(utilRow);
-
-    auto addCharBtn = [&](QHBoxLayout* layout, char32_t ch, const QString& normal, const QString& shifted, int rowIdx, int stretch = 2) {
-        QPushButton* btn = makeKeyButton(normal);
-        connect(btn, &QPushButton::clicked, this, [this, ch]() { pressCharKey(ch); });
-        layout->addWidget(btn, stretch);
-        charKeys_.append({btn, ch, normal, shifted, rowIdx});
-    };
-
-    // Row 1: ` 1..0 - = Bksp (toggles 1..= <-> F1..F12 when Fn active)
-    auto* row1 = new QHBoxLayout();
-    row1->setSpacing(4);
-    addCharBtn(row1, U'`', QStringLiteral("`"), QStringLiteral("~"), 1, 2);
-
-    struct NumSpec {
-        char32_t ch;
-        const char* normal;
-        const char* shifted;
-        uint32_t fnKs;
-        const char* fnLabel;
-    };
-    const NumSpec numSpecs[] = {
-        {U'1', "1", "!", keysym::F1, "F1"},
-        {U'2', "2", "@", keysym::F1 + 1, "F2"},
-        {U'3', "3", "#", keysym::F1 + 2, "F3"},
-        {U'4', "4", "$", keysym::F1 + 3, "F4"},
-        {U'5', "5", "%", keysym::F1 + 4, "F5"},
-        {U'6', "6", "^", keysym::F1 + 5, "F6"},
-        {U'7', "7", "&", keysym::F1 + 6, "F7"},
-        {U'8', "8", "*", keysym::F1 + 7, "F8"},
-        {U'9', "9", "(", keysym::F1 + 8, "F9"},
-        {U'0', "0", ")", keysym::F1 + 9, "F10"},
-        {U'-', "-", "_", keysym::F1 + 10, "F11"},
-        {U'=', "=", "+", keysym::F1 + 11, "F12"},
-    };
-    for (const auto& spec : numSpecs) {
-        QPushButton* btn = makeKeyButton(QString::fromLatin1(spec.normal));
-        const char32_t ch = spec.ch;
-        const uint32_t fnKs = spec.fnKs;
-        connect(btn, &QPushButton::clicked, this, [this, ch, fnKs]() {
-            if (fnActive_) {
-                pressNamedKey(fnKs);
-                setFnActive(false);
-            } else {
-                pressCharKey(ch);
-            }
-        });
-        row1->addWidget(btn, 2);
-        numFnKeys_.append({
-            btn,
-            spec.ch,
-            QString::fromLatin1(spec.normal),
-            QString::fromLatin1(spec.shifted),
-            spec.fnKs,
-            QString::fromLatin1(spec.fnLabel),
-        });
-    }
-    addNamedBtn(row1, QStringLiteral("Bksp"), keysym::BackSpace, QStringLiteral("util"), 3);
-    rootLayout->addLayout(row1);
-
-    // Row 2: Tab Q..P [ ] backslash
-    auto* row2 = new QHBoxLayout();
-    row2->setSpacing(4);
-    addNamedBtn(row2, QStringLiteral("Tab"), keysym::Tab, QStringLiteral("util"), 3);
-    for (const char* letters = "qwertyuiop"; *letters != '\0'; ++letters) {
-        const char32_t ch = static_cast<char32_t>(*letters);
-        const QString lower = QString(QChar(*letters));
-        addCharBtn(row2, ch, lower, lower.toUpper(), 2, 2);
-    }
-    addCharBtn(row2, U'[', QStringLiteral("["), QStringLiteral("{"), 2, 2);
-    addCharBtn(row2, U']', QStringLiteral("]"), QStringLiteral("}"), 2, 2);
-    addCharBtn(row2, U'\\', QStringLiteral("\\"), QStringLiteral("|"), 2, 2);
-    rootLayout->addLayout(row2);
-
-    // Row 3: A..L ; ' Enter
-    auto* row3 = new QHBoxLayout();
-    row3->setSpacing(4);
-    row3->addSpacing(14);
-    for (const char* letters = "asdfghjkl"; *letters != '\0'; ++letters) {
-        const char32_t ch = static_cast<char32_t>(*letters);
-        const QString lower = QString(QChar(*letters));
-        addCharBtn(row3, ch, lower, lower.toUpper(), 3, 2);
-    }
-    addCharBtn(row3, U';', QStringLiteral(";"), QStringLiteral(":"), 3, 2);
-    addCharBtn(row3, U'\'', QStringLiteral("'"), QStringLiteral("\""), 3, 2);
-    addNamedBtn(row3, QStringLiteral("Enter"), keysym::Return, QStringLiteral("util"), 4);
-    rootLayout->addLayout(row3);
-
-    auto addModBtn = [&](QHBoxLayout* layout, const QString& label, Modifier mod, int stretch) {
-        QPushButton* btn = makeKeyButton(label, QStringLiteral("util"));
-        connect(btn, &QPushButton::clicked, this, [this, mod]() { tapModifier(mod); });
-        layout->addWidget(btn, stretch);
+    auto addModBarBtn = [&](const QString& label, Modifier mod) {
+        auto* btn = makeBtn(label, GboardKeyButton::Role::Modifier);
+        btn->onTap = [this, mod]() { tapModifier(mod); };
         modButtons_[mod].append(btn);
+        bar->addWidget(btn, 1);
+        return btn;
     };
 
-    // Row 4: Shift Z..M , . / Up Shift
-    auto* row4 = new QHBoxLayout();
-    row4->setSpacing(4);
-    addModBtn(row4, QStringLiteral("Shift"), Modifier::Shift, 3);
-    for (const char* letters = "zxcvbnm"; *letters != '\0'; ++letters) {
-        const char32_t ch = static_cast<char32_t>(*letters);
-        const QString lower = QString(QChar(*letters));
-        addCharBtn(row4, ch, lower, lower.toUpper(), 4, 2);
-    }
-    addCharBtn(row4, U',', QStringLiteral(","), QStringLiteral("<"), 4, 2);
-    addCharBtn(row4, U'.', QStringLiteral("."), QStringLiteral(">"), 4, 2);
-    addCharBtn(row4, U'/', QStringLiteral("/"), QStringLiteral("?"), 4, 2);
-    addNamedBtn(row4, QStringLiteral("↑"), keysym::Up, QStringLiteral("util"), 2);
-    addModBtn(row4, QStringLiteral("Shift"), Modifier::Shift, 3);
-    rootLayout->addLayout(row4);
+    if (compact_) {
+        addModBarBtn(QStringLiteral("Ctrl"), Modifier::Ctrl);
+        addModBarBtn(QStringLiteral("Alt"), Modifier::Alt);
+        addModBarBtn(QStringLiteral("Win"), Modifier::Super);
 
-    // Row 5: Ctrl Super Alt Space AltGr Left Down Right
-    auto* row5 = new QHBoxLayout();
-    row5->setSpacing(4);
-    addModBtn(row5, QStringLiteral("Ctrl"), Modifier::Ctrl, 2);
-    addModBtn(row5, QStringLiteral("Win"), Modifier::Super, 2);
-    addModBtn(row5, QStringLiteral("Alt"), Modifier::Alt, 2);
-    addNamedBtn(row5, QStringLiteral("Space"), 0x20u, QString(), 8);
-    addModBtn(row5, QStringLiteral("AltGr"), Modifier::AltGr, 2);
-    addNamedBtn(row5, QStringLiteral("←"), keysym::Left, QStringLiteral("util"), 2);
-    addNamedBtn(row5, QStringLiteral("↓"), keysym::Down, QStringLiteral("util"), 2);
-    addNamedBtn(row5, QStringLiteral("→"), keysym::Right, QStringLiteral("util"), 2);
-    rootLayout->addLayout(row5);
+        auto* symBtn = makeBtn(QStringLiteral("123"), GboardKeyButton::Role::Utility);
+        symBtn->onTap = [this]() { setSymbolsActive(!symbolsActive_); };
+        symbolsButton_ = symBtn;
+        bar->addWidget(symBtn, 1);
+
+        auto* fnBtn = makeBtn(QStringLiteral("Fn"), GboardKeyButton::Role::Utility);
+        fnBtn->onTap = [this]() { setFnActive(!fnActive_); };
+        fnButton_ = fnBtn;
+        bar->addWidget(fnBtn, 1);
+
+        addNamedBarBtn(QStringLiteral("Esc"), keysym::Escape);
+        addNamedBarBtn(QStringLiteral("Tab"), keysym::Tab);
+    } else {
+        addNamedBarBtn(QStringLiteral("Esc"), keysym::Escape);
+        addNamedBarBtn(QStringLiteral("Tab"), keysym::Tab);
+        addModBarBtn(QStringLiteral("Ctrl"), Modifier::Ctrl);
+        addModBarBtn(QStringLiteral("Alt"), Modifier::Alt);
+        addModBarBtn(QStringLiteral("Win"), Modifier::Super);
+        addNamedBarBtn(QStringLiteral("Del"), keysym::Delete);
+        addNamedBarBtn(QStringLiteral("←"), keysym::Left, true);
+        addNamedBarBtn(QStringLiteral("↓"), keysym::Down, true);
+        addNamedBarBtn(QStringLiteral("↑"), keysym::Up, true);
+        addNamedBarBtn(QStringLiteral("→"), keysym::Right, true);
+
+        auto* fnBtn = makeBtn(QStringLiteral("Fn"), GboardKeyButton::Role::Utility);
+        fnBtn->onTap = [this]() { setFnActive(!fnActive_); };
+        fnButton_ = fnBtn;
+        bar->addWidget(fnBtn, 1);
+
+        auto* vibBtn = makeBtn(QStringLiteral("Vib"), GboardKeyButton::Role::Utility);
+        vibBtn->setToggleActive(HapticFeedback::instance().isEnabled());
+        vibBtn->onTap = [this, vibBtn]() {
+            const bool next = !HapticFeedback::instance().isEnabled();
+            HapticFeedback::instance().setEnabled(next);
+            vibBtn->setToggleActive(next);
+            if (next) {
+                HapticFeedback::instance().trigger(HapticStrength::Medium);
+            }
+        };
+        hapticsButton_ = vibBtn;
+        bar->addWidget(vibBtn, 1);
+    }
+
+    root->addLayout(bar);
+
+    buildLayerPages();
+    root->addWidget(layerStack_, 1);
 }
 
-void TouchKeyboardWidget::buildCompactUi()
+void TouchKeyboardWidget::buildLayerPages()
 {
-    auto* rootLayout = new QVBoxLayout(this);
-    rootLayout->setContentsMargins(2, 2, 2, 2);
-    rootLayout->setSpacing(3);
+    layerStack_ = new QStackedWidget(this);
+    layerStack_->addWidget(buildLettersPage());
+    layerStack_->addWidget(buildSymbolsPage());
+    layerStack_->addWidget(buildExtSymbolsPage());
+    layerStack_->addWidget(buildFnPage());
+}
 
-    auto addNamedBtn = [&](QHBoxLayout* layout, const QString& label, uint32_t ks, const QString& role = QStringLiteral("util"), int stretch = 1) {
-        QPushButton* btn = makeKeyButton(label, role);
-        connect(btn, &QPushButton::clicked, this, [this, ks]() { pressNamedKey(ks); });
-        layout->addWidget(btn, stretch);
+QWidget* TouchKeyboardWidget::buildLettersPage()
+{
+    auto* page = new QWidget(layerStack_);
+    auto* rows = new QVBoxLayout(page);
+    rows->setContentsMargins(0, 0, 0, 0);
+    rows->setSpacing(compact_ ? 4 : 7);
+
+    const int gap = compact_ ? 3 : 6;
+    const int minH = compact_ ? 42 : 52;
+
+    auto makeLetterBtn = [&](const LetterSpec& s) {
+        auto* btn = createGboardKey(
+            QString::fromLatin1(s.lower),
+            GboardKeyButton::Role::Normal,
+            this,
+            compact_,
+            QString::fromLatin1(s.altLabel));
+        btn->setMinimumHeight(minH);
+        const char32_t ch = s.ch;
+        const char32_t altCh = s.altChar;
+        btn->onTap = [this, ch]() { pressCharKey(ch); };
+        btn->onLongPress = [this, altCh]() { pressCharKey(altCh); };
+        btn->showPreview = [this](QWidget* w, const QString& text, bool isAlt) {
+            showKeyPreview(w, text, isAlt);
+        };
+        btn->hidePreview = [this](QWidget* w) {
+            hideKeyPreview(w);
+        };
+        letterKeys_.append({
+            btn,
+            s.ch,
+            QString::fromLatin1(s.lower),
+            QString::fromLatin1(s.upper),
+        });
         return btn;
     };
-    auto addModBtn = [&](QHBoxLayout* layout, const QString& label, Modifier mod, int stretch) {
-        QPushButton* btn = makeKeyButton(label, QStringLiteral("util"));
-        connect(btn, &QPushButton::clicked, this, [this, mod]() { tapModifier(mod); });
-        layout->addWidget(btn, stretch);
-        modButtons_[mod].append(btn);
+
+    auto makeUtilBtn = [&](const QString& label, GboardKeyButton::Role role) {
+        auto* btn = createGboardKey(label, role, this, compact_);
+        btn->setMinimumHeight(minH);
+        btn->showPreview = [this](QWidget* w, const QString& text, bool isAlt) {
+            showKeyPreview(w, text, isAlt);
+        };
+        btn->hidePreview = [this](QWidget* w) {
+            hideKeyPreview(w);
+        };
         return btn;
     };
 
-    // Row 0: Sticky modifiers + layer switches + Esc/Tab
-    auto* row0 = new QHBoxLayout();
-    row0->setSpacing(3);
-    addModBtn(row0, QStringLiteral("Ctrl"), Modifier::Ctrl, 1);
-    addModBtn(row0, QStringLiteral("Alt"), Modifier::Alt, 1);
-    addModBtn(row0, QStringLiteral("Win"), Modifier::Super, 1);
-
-    symbolsButton_ = makeKeyButton(QStringLiteral("123"), QStringLiteral("util"));
-    connect(symbolsButton_, &QPushButton::clicked, this, [this]() { setSymbolsActive(!symbolsActive_); });
-    row0->addWidget(symbolsButton_, 1);
-
-    fnButton_ = makeKeyButton(QStringLiteral("Fn"), QStringLiteral("util"));
-    connect(fnButton_, &QPushButton::clicked, this, [this]() { setFnActive(!fnActive_); });
-    row0->addWidget(fnButton_, 1);
-
-    addNamedBtn(row0, QStringLiteral("Esc"), keysym::Escape, QStringLiteral("util"), 1);
-    addNamedBtn(row0, QStringLiteral("Tab"), keysym::Tab, QStringLiteral("util"), 1);
-    rootLayout->addLayout(row0, 1);
-
-    struct CompactSpec {
-        char32_t normalChar;
-        const char* normalLabel;
-        const char* shiftedLabel;
-        char32_t symChar;
-        const char* symLabel;
-        uint32_t fnKeysym;
-        const char* fnLabel;
+    // Row 1: Q W E R T Y U I O P (long-press 1..0)
+    auto* r1 = new QHBoxLayout();
+    r1->setSpacing(gap);
+    static constexpr LetterSpec row1Specs[] = {
+        {U'q', "q", "Q", U'1', "1"},
+        {U'w', "w", "W", U'2', "2"},
+        {U'e', "e", "E", U'3', "3"},
+        {U'r', "r", "R", U'4', "4"},
+        {U't', "t", "T", U'5', "5"},
+        {U'y', "y", "Y", U'6', "6"},
+        {U'u', "u", "U", U'7', "7"},
+        {U'i', "i", "I", U'8', "8"},
+        {U'o', "o", "O", U'9', "9"},
+        {U'p', "p", "P", U'0', "0"},
     };
+    for (const auto& spec : row1Specs) {
+        r1->addWidget(makeLetterBtn(spec), 2);
+    }
+    rows->addLayout(r1, 1);
 
-    auto addCompactSpecs = [&](QHBoxLayout* layout, const CompactSpec* specs, int count, int stretch) {
+    // Row 2: Indented A S D F G H J K L (long-press @ # $ _ & - + ( ))
+    auto* r2 = new QHBoxLayout();
+    r2->setSpacing(gap);
+    r2->addStretch(1);
+    static constexpr LetterSpec row2Specs[] = {
+        {U'a', "a", "A", U'@', "@"},
+        {U's', "s", "S", U'#', "#"},
+        {U'd', "d", "D", U'$', "$"},
+        {U'f', "f", "F", U'_', "_"},
+        {U'g', "g", "G", U'&', "&"},
+        {U'h', "h", "H", U'-', "-"},
+        {U'j', "j", "J", U'+', "+"},
+        {U'k', "k", "K", U'(', "("},
+        {U'l', "l", "L", U')', ")"},
+    };
+    for (const auto& spec : row2Specs) {
+        r2->addWidget(makeLetterBtn(spec), 2);
+    }
+    r2->addStretch(1);
+    rows->addLayout(r2, 1);
+
+    // Row 3: Shift + Z X C V B N M + Backspace
+    auto* r3 = new QHBoxLayout();
+    r3->setSpacing(gap);
+    auto* shiftBtn = makeUtilBtn(QStringLiteral("⇧"), GboardKeyButton::Role::Modifier);
+    shiftBtn->onTap = [this]() { tapModifier(Modifier::Shift); };
+    modButtons_[Modifier::Shift].append(shiftBtn);
+    r3->addWidget(shiftBtn, 3);
+
+    static constexpr LetterSpec row3Specs[] = {
+        {U'z', "z", "Z", U'*', "*"},
+        {U'x', "x", "X", U'"', "\""},
+        {U'c', "c", "C", U'\'', "'"},
+        {U'v', "v", "V", U':', ":"},
+        {U'b', "b", "B", U';', ";"},
+        {U'n', "n", "N", U'!', "!"},
+        {U'm', "m", "M", U'?', "?"},
+    };
+    for (const auto& spec : row3Specs) {
+        r3->addWidget(makeLetterBtn(spec), 2);
+    }
+
+    auto* bkspBtn = makeUtilBtn(QStringLiteral("⌫"), GboardKeyButton::Role::Utility);
+    bkspBtn->onTap = [this]() { pressNamedKey(keysym::BackSpace); };
+    bkspBtn->onRepeat = [this]() { pressNamedKey(keysym::BackSpace); };
+    r3->addWidget(bkspBtn, 3);
+    rows->addLayout(r3, 1);
+
+    // Row 4: ?123 , Space . Enter (Gboard bottom row)
+    auto* r4 = new QHBoxLayout();
+    r4->setSpacing(gap);
+
+    auto* symSwitchBtn = makeUtilBtn(QStringLiteral("?123"), GboardKeyButton::Role::Utility);
+    symSwitchBtn->onTap = [this]() { setSymbolsActive(true); };
+    r4->addWidget(symSwitchBtn, 3);
+
+    auto* commaBtn = createGboardKey(
+        QStringLiteral(","),
+        GboardKeyButton::Role::Utility,
+        this,
+        compact_,
+        QStringLiteral("-"));
+    commaBtn->setMinimumHeight(minH);
+    commaBtn->onTap = [this]() { pressCharKey(U','); };
+    commaBtn->onLongPress = [this]() { pressCharKey(U'-'); };
+    commaBtn->showPreview = [this](QWidget* w, const QString& text, bool isAlt) {
+        showKeyPreview(w, text, isAlt);
+    };
+    commaBtn->hidePreview = [this](QWidget* w) {
+        hideKeyPreview(w);
+    };
+    r4->addWidget(commaBtn, 2);
+
+    auto* spaceBtn = createGboardKey(
+        QStringLiteral("Space"),
+        GboardKeyButton::Role::Space,
+        this,
+        compact_);
+    spaceBtn->setMinimumHeight(minH);
+    spaceBtn->onTap = [this]() { pressNamedKey(0x20u); };
+    spaceBtn->onSpaceSlide = [this](int steps) {
+        const uint32_t ks = (steps > 0) ? keysym::Right : keysym::Left;
+        const int count = std::abs(steps);
         for (int i = 0; i < count; ++i) {
-            const CompactSpec& s = specs[i];
-            const QString normLbl = QString::fromUtf8(s.normalLabel);
-            QPushButton* btn = makeKeyButton(normLbl);
-            const char32_t normCh = s.normalChar;
-            const char32_t symCh = s.symChar;
-            const uint32_t fnKs = s.fnKeysym;
-            connect(btn, &QPushButton::clicked, this, [this, normCh, symCh, fnKs]() {
-                if (fnActive_ && fnKs != 0) {
-                    pressNamedKey(fnKs);
-                    setFnActive(false);
-                } else if (symbolsActive_ && symCh != 0) {
-                    pressCharKey(symCh);
-                } else {
-                    pressCharKey(normCh);
-                }
-            });
-            layout->addWidget(btn, stretch);
-            compactKeys_.append({
-                btn,
-                normCh,
-                normLbl,
-                QString::fromUtf8(s.shiftedLabel),
-                symCh,
-                QString::fromUtf8(s.symLabel),
-                fnKs,
-                QString::fromUtf8(s.fnLabel),
-            });
+            pressNamedKey(ks);
         }
     };
+    r4->addWidget(spaceBtn, 10);
 
-    // Row 1: Q..P / 1..0 / F1..F10
-    auto* row1 = new QHBoxLayout();
-    row1->setSpacing(3);
-    const CompactSpec row1Specs[] = {
-        {U'q', "q", "Q", U'1', "1", keysym::F1, "F1"},
-        {U'w', "w", "W", U'2', "2", keysym::F1 + 1, "F2"},
-        {U'e', "e", "E", U'3', "3", keysym::F1 + 2, "F3"},
-        {U'r', "r", "R", U'4', "4", keysym::F1 + 3, "F4"},
-        {U't', "t", "T", U'5', "5", keysym::F1 + 4, "F5"},
-        {U'y', "y", "Y", U'6', "6", keysym::F1 + 5, "F6"},
-        {U'u', "u", "U", U'7', "7", keysym::F1 + 6, "F7"},
-        {U'i', "i", "I", U'8', "8", keysym::F1 + 7, "F8"},
-        {U'o', "o", "O", U'9', "9", keysym::F1 + 8, "F9"},
-        {U'p', "p", "P", U'0', "0", keysym::F1 + 9, "F10"},
+    auto* dotBtn = createGboardKey(
+        QStringLiteral("."),
+        GboardKeyButton::Role::Utility,
+        this,
+        compact_,
+        QStringLiteral("/"));
+    dotBtn->setMinimumHeight(minH);
+    dotBtn->onTap = [this]() { pressCharKey(U'.'); };
+    dotBtn->onLongPress = [this]() { pressCharKey(U'/'); };
+    dotBtn->showPreview = [this](QWidget* w, const QString& text, bool isAlt) {
+        showKeyPreview(w, text, isAlt);
     };
-    addCompactSpecs(row1, row1Specs, 10, 2);
-    rootLayout->addLayout(row1, 1);
-
-    // Row 2: A..L / punctuation / F11..PrtSc
-    auto* row2 = new QHBoxLayout();
-    row2->setSpacing(3);
-    const CompactSpec row2Specs[] = {
-        {U'a', "a", "A", U'-', "-", keysym::F1 + 10, "F11"},
-        {U's', "s", "S", U'=', "=", keysym::F1 + 11, "F12"},
-        {U'd', "d", "D", U'[', "[", keysym::Insert, "Ins"},
-        {U'f', "f", "F", U']', "]", keysym::Delete, "Del"},
-        {U'g', "g", "G", U'\\', "\\", keysym::Home, "Home"},
-        {U'h', "h", "H", U';', ";", keysym::End, "End"},
-        {U'j', "j", "J", U'\'', "'", keysym::PageUp, "PgUp"},
-        {U'k', "k", "K", U',', ",", keysym::PageDown, "PgDn"},
-        {U'l', "l", "L", U'.', ".", keysym::Print, "Prt"},
+    dotBtn->hidePreview = [this](QWidget* w) {
+        hideKeyPreview(w);
     };
-    addCompactSpecs(row2, row2Specs, 9, 2);
-    rootLayout->addLayout(row2, 1);
+    r4->addWidget(dotBtn, 2);
 
-    // Row 3: Shift, Z..M (`/( ) : ! ?), Backspace
-    auto* row3 = new QHBoxLayout();
-    row3->setSpacing(3);
-    addModBtn(row3, QStringLiteral("⇧"), Modifier::Shift, 3);
-    const CompactSpec row3Specs[] = {
-        {U'z', "z", "Z", U'`', "`", 0, ""},
-        {U'x', "x", "X", U'/', "/", 0, ""},
-        {U'c', "c", "C", U'(', "(", 0, ""},
-        {U'v', "v", "V", U')', ")", 0, ""},
-        {U'b', "b", "B", U':', ":", 0, ""},
-        {U'n', "n", "N", U'!', "!", 0, ""},
-        {U'm', "m", "M", U'?', "?", 0, ""},
+    auto* enterBtn = makeUtilBtn(QStringLiteral("↵"), GboardKeyButton::Role::Accent);
+    enterBtn->onTap = [this]() { pressNamedKey(keysym::Return); };
+    r4->addWidget(enterBtn, 3);
+    rows->addLayout(r4, 1);
+
+    return page;
+}
+
+QWidget* TouchKeyboardWidget::buildSymbolsPage()
+{
+    auto* page = new QWidget(layerStack_);
+    auto* rows = new QVBoxLayout(page);
+    rows->setContentsMargins(0, 0, 0, 0);
+    rows->setSpacing(compact_ ? 4 : 7);
+
+    const int gap = compact_ ? 3 : 6;
+    const int minH = compact_ ? 42 : 52;
+
+    auto makeSymBtn = [&](const CharKeySpec& s) {
+        auto* btn = createGboardKey(
+            QString::fromLatin1(s.label),
+            GboardKeyButton::Role::Normal,
+            this,
+            compact_,
+            s.altLabel != nullptr ? QString::fromLatin1(s.altLabel) : QString());
+        btn->setMinimumHeight(minH);
+        const char32_t ch = s.ch;
+        const char32_t altCh = s.altChar;
+        btn->onTap = [this, ch]() { pressCharKey(ch); };
+        if (altCh != 0) {
+            btn->onLongPress = [this, altCh]() { pressCharKey(altCh); };
+        }
+        btn->showPreview = [this](QWidget* w, const QString& text, bool isAlt) {
+            showKeyPreview(w, text, isAlt);
+        };
+        btn->hidePreview = [this](QWidget* w) {
+            hideKeyPreview(w);
+        };
+        return btn;
     };
-    addCompactSpecs(row3, row3Specs, 7, 2);
-    addNamedBtn(row3, QStringLiteral("⌫"), keysym::BackSpace, QStringLiteral("util"), 3);
-    rootLayout->addLayout(row3, 1);
 
-    // Row 4: Arrow cluster, Space, Enter
-    auto* row4 = new QHBoxLayout();
-    row4->setSpacing(3);
-    addNamedBtn(row4, QStringLiteral("←"), keysym::Left, QStringLiteral("util"), 2);
-    addNamedBtn(row4, QStringLiteral("↓"), keysym::Down, QStringLiteral("util"), 2);
-    addNamedBtn(row4, QStringLiteral("↑"), keysym::Up, QStringLiteral("util"), 2);
-    addNamedBtn(row4, QStringLiteral("→"), keysym::Right, QStringLiteral("util"), 2);
-    addNamedBtn(row4, QStringLiteral("Space"), 0x20u, QString(), 6);
-    addNamedBtn(row4, QStringLiteral("Enter"), keysym::Return, QStringLiteral("util"), 4);
-    rootLayout->addLayout(row4, 1);
+    auto makeUtilBtn = [&](const QString& label, GboardKeyButton::Role role) {
+        auto* btn = createGboardKey(label, role, this, compact_);
+        btn->setMinimumHeight(minH);
+        return btn;
+    };
+
+    // Row 1: 1..0
+    auto* r1 = new QHBoxLayout();
+    r1->setSpacing(gap);
+    static constexpr CharKeySpec row1[] = {
+        {U'1', "1", U'!', "!"},
+        {U'2', "2", U'@', "@"},
+        {U'3', "3", U'#', "#"},
+        {U'4', "4", U'$', "$"},
+        {U'5', "5", U'%', "%"},
+        {U'6', "6", U'^', "^"},
+        {U'7', "7", U'&', "&"},
+        {U'8', "8", U'*', "*"},
+        {U'9', "9", U'(', "("},
+        {U'0', "0", U')', ")"},
+    };
+    for (const auto& spec : row1) {
+        r1->addWidget(makeSymBtn(spec), 2);
+    }
+    rows->addLayout(r1, 1);
+
+    // Row 2: @ # $ _ & - + ( ) /
+    auto* r2 = new QHBoxLayout();
+    r2->setSpacing(gap);
+    static constexpr CharKeySpec row2[] = {
+        {U'@', "@", 0, nullptr},
+        {U'#', "#", 0, nullptr},
+        {U'$', "$", 0, nullptr},
+        {U'_', "_", 0, nullptr},
+        {U'&', "&", 0, nullptr},
+        {U'-', "-", U'~', "~"},
+        {U'+', "+", U'=', "="},
+        {U'(', "(", U'[', "["},
+        {U')', ")", U']', "]"},
+        {U'/', "/", U'\\', "\\"},
+    };
+    for (const auto& spec : row2) {
+        r2->addWidget(makeSymBtn(spec), 2);
+    }
+    rows->addLayout(r2, 1);
+
+    // Row 3: =\< + * " ' : ; ! ? + Backspace
+    auto* r3 = new QHBoxLayout();
+    r3->setSpacing(gap);
+    auto* extBtn = makeUtilBtn(QStringLiteral("=\\<"), GboardKeyButton::Role::Utility);
+    extBtn->onTap = [this]() { setExtendedSymbolsActive(true); };
+    r3->addWidget(extBtn, 3);
+
+    static constexpr CharKeySpec row3[] = {
+        {U'*', "*", 0, nullptr},
+        {U'"', "\"", 0, nullptr},
+        {U'\'', "'", U'`', "`"},
+        {U':', ":", 0, nullptr},
+        {U';', ";", 0, nullptr},
+        {U'!', "!", 0, nullptr},
+        {U'?', "?", 0, nullptr},
+    };
+    for (const auto& spec : row3) {
+        r3->addWidget(makeSymBtn(spec), 2);
+    }
+
+    auto* bkspBtn = makeUtilBtn(QStringLiteral("⌫"), GboardKeyButton::Role::Utility);
+    bkspBtn->onTap = [this]() { pressNamedKey(keysym::BackSpace); };
+    bkspBtn->onRepeat = [this]() { pressNamedKey(keysym::BackSpace); };
+    r3->addWidget(bkspBtn, 3);
+    rows->addLayout(r3, 1);
+
+    // Row 4: ABC , Space . Enter
+    auto* r4 = new QHBoxLayout();
+    r4->setSpacing(gap);
+    auto* abcBtn = makeUtilBtn(QStringLiteral("ABC"), GboardKeyButton::Role::Utility);
+    abcBtn->onTap = [this]() { setSymbolsActive(false); };
+    r4->addWidget(abcBtn, 3);
+
+    auto* commaBtn = makeSymBtn({U',', ",", U'<', "<"});
+    r4->addWidget(commaBtn, 2);
+
+    auto* spaceBtn = makeUtilBtn(QStringLiteral("Space"), GboardKeyButton::Role::Space);
+    spaceBtn->onTap = [this]() { pressNamedKey(0x20u); };
+    spaceBtn->onSpaceSlide = [this](int steps) {
+        const uint32_t ks = (steps > 0) ? keysym::Right : keysym::Left;
+        for (int i = 0; i < std::abs(steps); ++i) {
+            pressNamedKey(ks);
+        }
+    };
+    r4->addWidget(spaceBtn, 10);
+
+    auto* dotBtn = makeSymBtn({U'.', ".", U'>', ">"});
+    r4->addWidget(dotBtn, 2);
+
+    auto* enterBtn = makeUtilBtn(QStringLiteral("↵"), GboardKeyButton::Role::Accent);
+    enterBtn->onTap = [this]() { pressNamedKey(keysym::Return); };
+    r4->addWidget(enterBtn, 3);
+    rows->addLayout(r4, 1);
+
+    return page;
+}
+
+QWidget* TouchKeyboardWidget::buildExtSymbolsPage()
+{
+    auto* page = new QWidget(layerStack_);
+    auto* rows = new QVBoxLayout(page);
+    rows->setContentsMargins(0, 0, 0, 0);
+    rows->setSpacing(compact_ ? 4 : 7);
+
+    const int gap = compact_ ? 3 : 6;
+    const int minH = compact_ ? 42 : 52;
+
+    auto makeSymBtn = [&](const CharKeySpec& s) {
+        auto* btn = createGboardKey(
+            QString::fromLatin1(s.label),
+            GboardKeyButton::Role::Normal,
+            this,
+            compact_,
+            s.altLabel != nullptr ? QString::fromLatin1(s.altLabel) : QString());
+        btn->setMinimumHeight(minH);
+        const char32_t ch = s.ch;
+        btn->onTap = [this, ch]() { pressCharKey(ch); };
+        btn->showPreview = [this](QWidget* w, const QString& text, bool isAlt) {
+            showKeyPreview(w, text, isAlt);
+        };
+        btn->hidePreview = [this](QWidget* w) {
+            hideKeyPreview(w);
+        };
+        return btn;
+    };
+
+    auto makeNamedBtn = [&](const QString& label, uint32_t ks) {
+        auto* btn = createGboardKey(label, GboardKeyButton::Role::Normal, this, compact_);
+        btn->setMinimumHeight(minH);
+        btn->onTap = [this, ks]() { pressNamedKey(ks); };
+        return btn;
+    };
+
+    auto makeUtilBtn = [&](const QString& label, GboardKeyButton::Role role) {
+        auto* btn = createGboardKey(label, role, this, compact_);
+        btn->setMinimumHeight(minH);
+        return btn;
+    };
+
+    // Row 1: ~ ` | ^ % = [ ] { }
+    auto* r1 = new QHBoxLayout();
+    r1->setSpacing(gap);
+    static constexpr CharKeySpec row1[] = {
+        {U'~', "~", 0, nullptr},
+        {U'`', "`", 0, nullptr},
+        {U'|', "|", 0, nullptr},
+        {U'^', "^", 0, nullptr},
+        {U'%', "%", 0, nullptr},
+        {U'=', "=", 0, nullptr},
+        {U'[', "[", 0, nullptr},
+        {U']', "]", 0, nullptr},
+        {U'{', "{", 0, nullptr},
+        {U'}', "}", 0, nullptr},
+    };
+    for (const auto& spec : row1) {
+        r1->addWidget(makeSymBtn(spec), 2);
+    }
+    rows->addLayout(r1, 1);
+
+    // Row 2: \ < > ! @ # $ ( ) /
+    auto* r2 = new QHBoxLayout();
+    r2->setSpacing(gap);
+    static constexpr CharKeySpec row2[] = {
+        {U'\\', "\\", 0, nullptr},
+        {U'<', "<", 0, nullptr},
+        {U'>', ">", 0, nullptr},
+        {U'!', "!", 0, nullptr},
+        {U'@', "@", 0, nullptr},
+        {U'#', "#", 0, nullptr},
+        {U'$', "$", 0, nullptr},
+        {U'(', "(", 0, nullptr},
+        {U')', ")", 0, nullptr},
+        {U'/', "/", 0, nullptr},
+    };
+    for (const auto& spec : row2) {
+        r2->addWidget(makeSymBtn(spec), 2);
+    }
+    rows->addLayout(r2, 1);
+
+    // Row 3: ?123 + Home End PgUp PgDn Ins - _ + Backspace
+    auto* r3 = new QHBoxLayout();
+    r3->setSpacing(gap);
+    auto* backSymBtn = makeUtilBtn(QStringLiteral("?123"), GboardKeyButton::Role::Utility);
+    backSymBtn->onTap = [this]() { setExtendedSymbolsActive(false); };
+    r3->addWidget(backSymBtn, 3);
+
+    r3->addWidget(makeNamedBtn(QStringLiteral("Home"), keysym::Home), 2);
+    r3->addWidget(makeNamedBtn(QStringLiteral("End"), keysym::End), 2);
+    r3->addWidget(makeNamedBtn(QStringLiteral("PgUp"), keysym::PageUp), 2);
+    r3->addWidget(makeNamedBtn(QStringLiteral("PgDn"), keysym::PageDown), 2);
+    r3->addWidget(makeNamedBtn(QStringLiteral("Ins"), keysym::Insert), 2);
+    r3->addWidget(makeSymBtn({U'-', "-", 0, nullptr}), 2);
+    r3->addWidget(makeSymBtn({U'_', "_", 0, nullptr}), 2);
+
+    auto* bkspBtn = makeUtilBtn(QStringLiteral("⌫"), GboardKeyButton::Role::Utility);
+    bkspBtn->onTap = [this]() { pressNamedKey(keysym::BackSpace); };
+    bkspBtn->onRepeat = [this]() { pressNamedKey(keysym::BackSpace); };
+    r3->addWidget(bkspBtn, 3);
+    rows->addLayout(r3, 1);
+
+    // Row 4: ABC , Space . Enter
+    auto* r4 = new QHBoxLayout();
+    r4->setSpacing(gap);
+    auto* abcBtn = makeUtilBtn(QStringLiteral("ABC"), GboardKeyButton::Role::Utility);
+    abcBtn->onTap = [this]() { setSymbolsActive(false); };
+    r4->addWidget(abcBtn, 3);
+
+    r4->addWidget(makeSymBtn({U',', ",", 0, nullptr}), 2);
+
+    auto* spaceBtn = makeUtilBtn(QStringLiteral("Space"), GboardKeyButton::Role::Space);
+    spaceBtn->onTap = [this]() { pressNamedKey(0x20u); };
+    spaceBtn->onSpaceSlide = [this](int steps) {
+        const uint32_t ks = (steps > 0) ? keysym::Right : keysym::Left;
+        for (int i = 0; i < std::abs(steps); ++i) {
+            pressNamedKey(ks);
+        }
+    };
+    r4->addWidget(spaceBtn, 10);
+
+    r4->addWidget(makeSymBtn({U'.', ".", 0, nullptr}), 2);
+
+    auto* enterBtn = makeUtilBtn(QStringLiteral("↵"), GboardKeyButton::Role::Accent);
+    enterBtn->onTap = [this]() { pressNamedKey(keysym::Return); };
+    r4->addWidget(enterBtn, 3);
+    rows->addLayout(r4, 1);
+
+    return page;
+}
+
+QWidget* TouchKeyboardWidget::buildFnPage()
+{
+    auto* page = new QWidget(layerStack_);
+    auto* rows = new QVBoxLayout(page);
+    rows->setContentsMargins(0, 0, 0, 0);
+    rows->setSpacing(compact_ ? 4 : 7);
+
+    const int gap = compact_ ? 3 : 6;
+    const int minH = compact_ ? 42 : 52;
+
+    auto makeFnBtn = [&](const QString& label, uint32_t ks) {
+        auto* btn = createGboardKey(label, GboardKeyButton::Role::Normal, this, compact_);
+        btn->setMinimumHeight(minH);
+        btn->onTap = [this, ks]() {
+            pressNamedKey(ks);
+            setFnActive(false);
+        };
+        return btn;
+    };
+
+    auto makeMacroBtn = [&](
+                            const QString& label,
+                            bool ctrl,
+                            bool alt,
+                            bool shift,
+                            bool super,
+                            uint32_t ks,
+                            char32_t ch = 0) {
+        auto* btn = createGboardKey(label, GboardKeyButton::Role::Utility, this, compact_);
+        btn->setMinimumHeight(minH);
+        btn->onTap = [this, ctrl, alt, shift, super, ks, ch]() {
+            triggerCombo(ctrl, alt, shift, super, ks, ch);
+            setFnActive(false);
+        };
+        return btn;
+    };
+
+    auto makeUtilBtn = [&](const QString& label, GboardKeyButton::Role role) {
+        auto* btn = createGboardKey(label, role, this, compact_);
+        btn->setMinimumHeight(minH);
+        return btn;
+    };
+
+    // Row 1: F1..F10
+    auto* r1 = new QHBoxLayout();
+    r1->setSpacing(gap);
+    for (int i = 0; i < 10; ++i) {
+        r1->addWidget(makeFnBtn(QStringLiteral("F%1").arg(i + 1), keysym::F1 + static_cast<uint32_t>(i)), 2);
+    }
+    rows->addLayout(r1, 1);
+
+    // Row 2: F11 F12 Ins Del Home End PgUp PgDn PrtSc
+    auto* r2 = new QHBoxLayout();
+    r2->setSpacing(gap);
+    r2->addWidget(makeFnBtn(QStringLiteral("F11"), keysym::F1 + 10), 2);
+    r2->addWidget(makeFnBtn(QStringLiteral("F12"), keysym::F1 + 11), 2);
+    r2->addWidget(makeFnBtn(QStringLiteral("Ins"), keysym::Insert), 2);
+    r2->addWidget(makeFnBtn(QStringLiteral("Del"), keysym::Delete), 2);
+    r2->addWidget(makeFnBtn(QStringLiteral("Home"), keysym::Home), 2);
+    r2->addWidget(makeFnBtn(QStringLiteral("End"), keysym::End), 2);
+    r2->addWidget(makeFnBtn(QStringLiteral("PgUp"), keysym::PageUp), 2);
+    r2->addWidget(makeFnBtn(QStringLiteral("PgDn"), keysym::PageDown), 2);
+    r2->addWidget(makeFnBtn(QStringLiteral("Prt"), keysym::Print), 2);
+    rows->addLayout(r2, 1);
+
+    // Row 3: Quick desktop shortcut combos + Backspace
+    auto* r3 = new QHBoxLayout();
+    r3->setSpacing(gap);
+    r3->addWidget(makeMacroBtn(QStringLiteral("C+A+Del"), true, true, false, false, keysym::Delete), 3);
+    r3->addWidget(makeMacroBtn(QStringLiteral("Alt+Tab"), false, true, false, false, keysym::Tab), 3);
+    r3->addWidget(makeMacroBtn(QStringLiteral("C+S+Esc"), true, false, true, false, keysym::Escape), 3);
+    r3->addWidget(makeMacroBtn(QStringLiteral("Win+D"), false, false, false, true, 0, U'd'), 2);
+    r3->addWidget(makeMacroBtn(QStringLiteral("Copy"), true, false, false, false, 0, U'c'), 2);
+    r3->addWidget(makeMacroBtn(QStringLiteral("Paste"), true, false, false, false, 0, U'v'), 2);
+    r3->addWidget(makeMacroBtn(QStringLiteral("Undo"), true, false, false, false, 0, U'z'), 2);
+
+    auto* bkspBtn = makeUtilBtn(QStringLiteral("⌫"), GboardKeyButton::Role::Utility);
+    bkspBtn->onTap = [this]() { pressNamedKey(keysym::BackSpace); };
+    bkspBtn->onRepeat = [this]() { pressNamedKey(keysym::BackSpace); };
+    r3->addWidget(bkspBtn, 3);
+    rows->addLayout(r3, 1);
+
+    // Row 4: ABC , Space . Enter
+    auto* r4 = new QHBoxLayout();
+    r4->setSpacing(gap);
+    auto* abcBtn = makeUtilBtn(QStringLiteral("ABC"), GboardKeyButton::Role::Utility);
+    abcBtn->onTap = [this]() { setFnActive(false); };
+    r4->addWidget(abcBtn, 3);
+
+    auto* commaBtn = createGboardKey(QStringLiteral(","), GboardKeyButton::Role::Utility, this, compact_);
+    commaBtn->setMinimumHeight(minH);
+    commaBtn->onTap = [this]() { pressCharKey(U','); };
+    r4->addWidget(commaBtn, 2);
+
+    auto* spaceBtn = makeUtilBtn(QStringLiteral("Space"), GboardKeyButton::Role::Space);
+    spaceBtn->onTap = [this]() { pressNamedKey(0x20u); };
+    r4->addWidget(spaceBtn, 10);
+
+    auto* dotBtn = createGboardKey(QStringLiteral("."), GboardKeyButton::Role::Utility, this, compact_);
+    dotBtn->setMinimumHeight(minH);
+    dotBtn->onTap = [this]() { pressCharKey(U'.'); };
+    r4->addWidget(dotBtn, 2);
+
+    auto* enterBtn = makeUtilBtn(QStringLiteral("↵"), GboardKeyButton::Role::Accent);
+    enterBtn->onTap = [this]() { pressNamedKey(keysym::Return); };
+    r4->addWidget(enterBtn, 3);
+    rows->addLayout(r4, 1);
+
+    return page;
+}
+
+void TouchKeyboardWidget::syncActiveLayerPage()
+{
+    if (layerStack_ == nullptr) {
+        return;
+    }
+    if (fnActive_) {
+        layerStack_->setCurrentIndex(3);
+    } else if (symbolsActive_) {
+        layerStack_->setCurrentIndex(extendedSymbolsActive_ ? 2 : 1);
+    } else {
+        layerStack_->setCurrentIndex(0);
+    }
+
+    if (auto* fnBtn = static_cast<GboardKeyButton*>(fnButton_)) {
+        fnBtn->setToggleActive(fnActive_);
+    }
+    if (auto* symBtn = static_cast<GboardKeyButton*>(symbolsButton_)) {
+        symBtn->setToggleActive(symbolsActive_);
+    }
 }
 
 void TouchKeyboardWidget::updateModifierStyles()
 {
     for (auto it = modButtons_.cbegin(); it != modButtons_.cend(); ++it) {
         const ModState st = modStates_.value(it.key(), ModState::Off);
-        QString prop = QStringLiteral("off");
-        if (st == ModState::Once) {
-            prop = QStringLiteral("once");
-        } else if (st == ModState::Locked) {
-            prop = QStringLiteral("locked");
-        }
-
-        for (QPushButton* btn : it.value()) {
-            btn->setProperty("modState", prop);
-            btn->style()->unpolish(btn);
-            btn->style()->polish(btn);
+        for (QPushButton* rawBtn : it.value()) {
+            if (auto* btn = static_cast<GboardKeyButton*>(rawBtn)) {
+                btn->setModVisual(st);
+                if (it.key() == Modifier::Shift) {
+                    btn->setKeyLabels(
+                        st == ModState::Locked ? QStringLiteral("⇪") : QStringLiteral("⇧"));
+                }
+            }
         }
     }
 }
@@ -649,39 +1391,11 @@ void TouchKeyboardWidget::updateModifierStyles()
 void TouchKeyboardWidget::updateKeycapLabels()
 {
     const bool shiftHeld = modifierState(Modifier::Shift) != ModState::Off;
-
-    for (const CharKeyBinding& binding : charKeys_) {
-        const QString& label = shiftHeld ? binding.shiftedLabel : binding.normalLabel;
-        binding.button->setText(escapeButtonText(label));
-    }
-
-    for (const NumFnBinding& binding : numFnKeys_) {
-        QString label;
-        if (fnActive_) {
-            label = binding.fnLabel;
-        } else {
-            label = shiftHeld ? binding.shiftedLabel : binding.normalLabel;
+    for (const CharKeyBinding& binding : letterKeys_) {
+        if (auto* btn = static_cast<GboardKeyButton*>(binding.button)) {
+            const QString& label = shiftHeld ? binding.shiftedLabel : binding.normalLabel;
+            btn->setKeyLabels(label, label);
         }
-        binding.button->setText(escapeButtonText(label));
-    }
-
-    for (const CompactKeyBinding& binding : compactKeys_) {
-        QString label;
-        if (fnActive_ && !binding.fnLabel.isEmpty()) {
-            label = binding.fnLabel;
-        } else if (symbolsActive_ && !binding.symLabel.isEmpty()) {
-            if (shiftHeld) {
-                const char32_t shiftedSym = shiftUsChar(binding.symChar);
-                label = (shiftedSym != 0)
-                    ? QString::fromUcs4(&shiftedSym, 1)
-                    : binding.symLabel;
-            } else {
-                label = binding.symLabel;
-            }
-        } else {
-            label = shiftHeld ? binding.shiftedLabel : binding.normalLabel;
-        }
-        binding.button->setText(escapeButtonText(label));
     }
 }
 

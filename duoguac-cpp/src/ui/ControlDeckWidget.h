@@ -4,6 +4,7 @@
 #include "ui/SessionManager.h"
 #include "ui/TouchKeyboardWidget.h"
 
+#include <QElapsedTimer>
 #include <QMap>
 #include <QPlainTextEdit>
 #include <QPointer>
@@ -109,6 +110,7 @@ private:
 
     void populateConnectionTree(const QVector<ConnectionGroupNode>& trees);
     void filterConnectionTree(const QString& query);
+    void connectConnectionItem(QTreeWidgetItem* item);
     void connectSelectedItem();
 
     void showInlineLogin(
@@ -167,6 +169,9 @@ private:
     QLabel* devicesHintLabel_ = nullptr;
     QTreeWidget* connectionTree_ = nullptr;
     QVector<ConnectionNode> loadedConnections_;
+    int lastTappedConnIdx_ = -1;
+    QElapsedTimer lastTapTimer_;
+    QElapsedTimer lastConnectLaunchTimer_;
 
     QWidget* loginPage_ = nullptr;
     QLabel* loginTitleLabel_ = nullptr;

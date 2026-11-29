@@ -73,11 +73,13 @@ SessionManager::SessionManager(QObject* parent)
         const QString msg = userInitiatedDisconnect_
             ? QStringLiteral("Disconnected")
             : QStringLiteral("Session ended by server");
+        qInfo("Tunnel closed cleanly (userInitiated=%d)", userInitiatedDisconnect_ ? 1 : 0);
         setState(ConnectionState::Disconnected, msg);
     });
 
     connect(&tunnel_, &GuacTunnel::errorOccurred, this, [this](GuacStatusCode code, const QString& msg) {
         buttonMask_ = 0;
+        qWarning("Tunnel error code=%d msg=%s", static_cast<int>(code), qPrintable(msg));
         if (!userInitiatedDisconnect_ && isAutoReconnectable(code) && reconnectAttempts_ < kMaxReconnectAttempts) {
             scheduleReconnect(msg);
         } else {
@@ -89,11 +91,15 @@ SessionManager::SessionManager(QObject* parent)
     connect(&client_, &GuacClient::synced, this, [this](qint64) {
         if (state_ != ConnectionState::Connected) {
             reconnectAttempts_ = 0;
+            qInfo("Session connected: %s", qPrintable(activeConnection_.name));
             setState(ConnectionState::Connected, QStringLiteral("Connected: %1").arg(activeConnection_.name));
         }
     });
 
-    connect(&client_, &GuacClient::parametersRequired, this, &SessionManager::connectionParametersRequired);
+    connect(&client_, &GuacClient::parametersRequired, this, [this](const QStringList& names) {
+        qInfo("Device parameters required: %s", qPrintable(names.join(QStringLiteral(", "))));
+        emit connectionParametersRequired(names);
+    });
 
     connect(&client_, &GuacClient::clipboardTextReceived, this, [this](const QString& text) {
         lastRemoteClipboard_ = text;
@@ -274,6 +280,7 @@ void SessionManager::connectToServer(const ServerProfile& profile, bool forcePro
     pendingAuthPassword_.clear();
 
     const QString displayHost = profile.name.isEmpty() ? profile.baseUrl : profile.name;
+    qInfo("Probing server: %s", qPrintable(displayHost));
     emit serverProbing(QStringLiteral("Connecting to %1...").arg(displayHost));
 
     probeNextCandidate(
@@ -460,6 +467,7 @@ void SessionManager::performLogin(
         fields,
         [this, profileId, baseUrl, usedSavedCreds](const GuacAuthClient::LoginResult& res) {
             if (res.ok) {
+                qInfo("Resolved auth base URL: %s (authSucceeded follows login)", qPrintable(res.session.baseUrl));
                 activeProfileId_ = profileId;
                 currentSession_ = res.session;
                 if (pendingSaveOnAuthSuccess_) {
@@ -497,7 +505,9 @@ void SessionManager::performLogin(
 
             pendingSaveOnAuthSuccess_ = false;
             pendingAuthPassword_.clear();
-            emit authFailed(res.errorMessage.isEmpty() ? QStringLiteral("Sign-in failed") : res.errorMessage);
+            const QString failMsg = res.errorMessage.isEmpty() ? QStringLiteral("Sign-in failed") : res.errorMessage;
+            qWarning("Auth failed on %s: %s", qPrintable(baseUrl), qPrintable(failMsg));
+            emit authFailed(failMsg);
         });
 }
 
@@ -538,10 +548,15 @@ void SessionManager::connectToConnection(
     int displayDpi)
 {
     if (currentSession_.token.isEmpty()) {
+        qWarning("connectToConnection ignored: not signed in");
         setState(ConnectionState::Error, QStringLiteral("Sign in to a server first"));
         return;
     }
 
+    qInfo("Connecting to device '%s' (protocol=%s, id=%s)",
+        qPrintable(node.name),
+        qPrintable(node.protocol),
+        qPrintable(node.identifier));
     activeConnection_ = node;
     targetSize_ = displayPixelSize.isEmpty() ? QSize(1280, 720) : displayPixelSize;
     targetDpi_ = std::max(72, displayDpi);
@@ -576,6 +591,7 @@ void SessionManager::startTunnelConnect()
 
 void SessionManager::disconnectSession()
 {
+    qInfo("Disconnecting active session (%s)", qPrintable(activeConnection_.name));
     reconnectTimer_.stop();
     userInitiatedDisconnect_ = true;
     buttonMask_ = 0;
