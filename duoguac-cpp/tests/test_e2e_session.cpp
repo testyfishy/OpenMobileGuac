@@ -1,12 +1,15 @@
+#include "core/CredentialStore.h"
 #include "core/GuacInstruction.h"
 #include "core/GuacKeysyms.h"
-#include "core/GuacParser.h"
 #include "core/GuacModels.h"
+#include "core/GuacParser.h"
+#include "core/ProfileStore.h"
 #include "ui/SessionManager.h"
 
 #include <QBuffer>
 #include <QColor>
 #include <QCryptographicHash>
+#include <QFile>
 #include <QHostAddress>
 #include <QImage>
 #include <QMap>
@@ -91,10 +94,40 @@ public:
     }
 
     int tokenRequestCount = 0;
+    bool requireTotp = true;
+    bool sendRequiredOnConnect = false;
     bool treeAuthHeaderOk = false;
     bool wsParamsOk = false;
     bool wsSubprotocolOk = false;
     QVector<GuacInstruction> receivedInstructions;
+
+    void sendInitialDisplayFrame()
+    {
+        sendTunnelInstruction(QStringLiteral("size"), {QStringLiteral("0"), QStringLiteral("16"), QStringLiteral("16")});
+
+        QImage patch(4, 4, QImage::Format_ARGB32);
+        patch.fill(QColor(255, 110, 20, 255));
+        QByteArray pngBytes;
+        QBuffer buf(&pngBytes);
+        buf.open(QIODevice::WriteOnly);
+        patch.save(&buf, "PNG");
+
+        sendTunnelInstruction(
+            QStringLiteral("img"),
+            {
+                QStringLiteral("0"),
+                QStringLiteral("14"),
+                QStringLiteral("0"),
+                QStringLiteral("image/png"),
+                QStringLiteral("0"),
+                QStringLiteral("0"),
+            });
+        sendTunnelInstruction(
+            QStringLiteral("blob"),
+            {QStringLiteral("0"), QString::fromLatin1(pngBytes.toBase64())});
+        sendTunnelInstruction(QStringLiteral("end"), {QStringLiteral("0")});
+        sendTunnelInstruction(QStringLiteral("sync"), {QStringLiteral("1000")});
+    }
 
 private:
     struct ConnState {
@@ -196,24 +229,33 @@ private:
         if (method == QLatin1String("POST") && path == QLatin1String("/guacamole/api/tokens")) {
             ++tokenRequestCount;
             const QUrlQuery form(QString::fromUtf8(body));
-            if (form.queryItemValue(QStringLiteral("username")) == QLatin1String("tester")
-                && form.queryItemValue(QStringLiteral("password")) == QLatin1String("secret")
-                && form.queryItemValue(QStringLiteral("guac-totp")) == QLatin1String("123456")) {
+            const QString user = form.queryItemValue(QStringLiteral("username"));
+            const QString pass = form.queryItemValue(QStringLiteral("password"));
+            const QString totp = form.queryItemValue(QStringLiteral("guac-totp"));
+            if (user == QLatin1String("tester") && pass == QLatin1String("secret")) {
+                if (!requireTotp || totp == QLatin1String("123456")) {
+                    sendHttpJson(
+                        sock,
+                        200,
+                        "OK",
+                        QByteArray("{\"authToken\":\"tok-abc-123\",\"username\":\"tester\","
+                                   "\"dataSource\":\"postgresql\",\"availableDataSources\":[\"postgresql\"]}"));
+                    return;
+                }
                 sendHttpJson(
                     sock,
-                    200,
-                    "OK",
-                    QByteArray("{\"authToken\":\"tok-abc-123\",\"username\":\"tester\","
-                               "\"dataSource\":\"postgresql\",\"availableDataSources\":[\"postgresql\"]}"));
+                    403,
+                    "Forbidden",
+                    QByteArray("{\"message\":\"TOTP required\",\"type\":\"INSUFFICIENT_CREDENTIALS\","
+                               "\"expected\":[{\"name\":\"guac-totp\",\"type\":\"GUAC_TOTP_CODE\","
+                               "\"options\":[],\"extra\":{\"secret\":\"BASE32SECRET\"}}]}"));
                 return;
             }
             sendHttpJson(
                 sock,
                 403,
                 "Forbidden",
-                QByteArray("{\"message\":\"TOTP required\",\"type\":\"INSUFFICIENT_CREDENTIALS\","
-                           "\"expected\":[{\"name\":\"guac-totp\",\"type\":\"GUAC_TOTP_CODE\","
-                           "\"options\":[],\"extra\":{\"secret\":\"BASE32SECRET\"}}]}"));
+                QByteArray("{\"message\":\"Invalid Login\",\"type\":\"INVALID_CREDENTIALS\",\"expected\":[]}"));
             return;
         }
 
@@ -269,32 +311,13 @@ private:
         state.wsMode = true;
         wsSocket_ = sock;
 
-        // Send initial tunnel UUID, display resize, 4x4 orange PNG frame, and sync.
+        // Send initial tunnel UUID, then either request required parameters or send initial frame.
         sendTunnelInstruction(QString(), {QStringLiteral("test-uuid")});
-        sendTunnelInstruction(QStringLiteral("size"), {QStringLiteral("0"), QStringLiteral("16"), QStringLiteral("16")});
-
-        QImage patch(4, 4, QImage::Format_ARGB32);
-        patch.fill(QColor(255, 110, 20, 255));
-        QByteArray pngBytes;
-        QBuffer buf(&pngBytes);
-        buf.open(QIODevice::WriteOnly);
-        patch.save(&buf, "PNG");
-
-        sendTunnelInstruction(
-            QStringLiteral("img"),
-            {
-                QStringLiteral("0"),
-                QStringLiteral("14"),
-                QStringLiteral("0"),
-                QStringLiteral("image/png"),
-                QStringLiteral("0"),
-                QStringLiteral("0"),
-            });
-        sendTunnelInstruction(
-            QStringLiteral("blob"),
-            {QStringLiteral("0"), QString::fromLatin1(pngBytes.toBase64())});
-        sendTunnelInstruction(QStringLiteral("end"), {QStringLiteral("0")});
-        sendTunnelInstruction(QStringLiteral("sync"), {QStringLiteral("1000")});
+        if (sendRequiredOnConnect) {
+            sendTunnelInstruction(QStringLiteral("required"), {QStringLiteral("password")});
+        } else {
+            sendInitialDisplayFrame();
+        }
 
         if (!state.rxBuf.isEmpty()) {
             consumeWsFrames(sock, state.rxBuf);
@@ -548,6 +571,95 @@ private slots:
         QVERIFY(!sawCleanEnded);
 
         session.disconnectSession();
+    }
+
+    void bareHostPortAutoProbeSavedCredsAndRequiredPasscode()
+    {
+        QStandardPaths::setTestModeEnabled(true);
+        QFile::remove(ProfileStore::defaultFilePath());
+        QFile::remove(CredentialStore::defaultFilePath());
+
+        MockGuacServer mockServer;
+        mockServer.requireTotp = false;
+        mockServer.sendRequiredOnConnect = true;
+        QVERIFY(mockServer.start());
+
+        const QString bareAddress = QStringLiteral("127.0.0.1:%1").arg(mockServer.port());
+
+        // 1) Bare host:port auto-probes HTTPS->HTTP and prompts for credentials once.
+        SessionManager session1;
+        QSignalSpy credsReqSpy1(&session1, &SessionManager::serverCredentialsRequired);
+        QSignalSpy treesSpy1(&session1, &SessionManager::connectionTreesReady);
+        QSignalSpy authFailSpy1(&session1, &SessionManager::authFailed);
+
+        const ServerProfile created = session1.findOrCreateProfileForAddress(bareAddress);
+        QVERIFY(!created.id.isEmpty());
+        session1.connectToServer(created, false);
+
+        QTRY_COMPARE_WITH_TIMEOUT(credsReqSpy1.count(), 1, 8000);
+        const ServerProfile promptedProfile = qvariant_cast<ServerProfile>(credsReqSpy1.at(0).at(0));
+        const QString resolvedBaseUrl = credsReqSpy1.at(0).at(1).toString();
+        QVERIFY(resolvedBaseUrl.startsWith(QLatin1String("http://127.0.0.1:")));
+        QVERIFY(resolvedBaseUrl.endsWith(QLatin1String("/guacamole"))
+            || resolvedBaseUrl.endsWith(QLatin1String("/guacamole/")));
+
+        session1.loginWithCredentials(
+            promptedProfile,
+            resolvedBaseUrl,
+            QStringLiteral("tester"),
+            QStringLiteral("secret"),
+            true);
+        QTRY_COMPARE_WITH_TIMEOUT(treesSpy1.count(), 1, 5000);
+        QCOMPARE(authFailSpy1.count(), 0);
+        QVERIFY(session1.hasSavedCredentials(created.id));
+
+        // 2) Fresh SessionManager reuses saved backend credentials without prompting,
+        //    then handles a device-level 'required' passcode prompt before sync.
+        SessionManager session2;
+        QSignalSpy credsReqSpy2(&session2, &SessionManager::serverCredentialsRequired);
+        QSignalSpy treesSpy2(&session2, &SessionManager::connectionTreesReady);
+        QSignalSpy paramReqSpy2(&session2, &SessionManager::connectionParametersRequired);
+
+        const ServerProfile matched = session2.findOrCreateProfileForAddress(bareAddress);
+        QCOMPARE(matched.id, created.id);
+        session2.connectToServer(matched, false);
+
+        QTRY_COMPARE_WITH_TIMEOUT(treesSpy2.count(), 1, 5000);
+        QCOMPARE(credsReqSpy2.count(), 0);
+
+        const auto trees = qvariant_cast<QVector<ConnectionGroupNode>>(treesSpy2.at(0).at(0));
+        const ConnectionNode targetConn = trees.at(0).childConnections.at(0);
+        session2.connectToConnection(targetConn, QSize(1280, 720), 96);
+
+        QTRY_COMPARE_WITH_TIMEOUT(paramReqSpy2.count(), 1, 5000);
+        QCOMPARE(paramReqSpy2.at(0).at(0).toStringList(), QStringList{QStringLiteral("password")});
+
+        session2.sendRequiredParameters({{QStringLiteral("password"), QStringLiteral("device-pass-99")}});
+        QTRY_VERIFY_WITH_TIMEOUT(
+            mockServer.hasInstruction(
+                QStringLiteral("argv"),
+                {QStringLiteral("0"), QStringLiteral("text/plain"), QStringLiteral("password")}),
+            5000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            mockServer.hasInstruction(
+                QStringLiteral("blob"),
+                {QStringLiteral("0"), QString::fromLatin1(QByteArray("device-pass-99").toBase64())}),
+            5000);
+
+        mockServer.sendInitialDisplayFrame();
+        QTRY_VERIFY_WITH_TIMEOUT(
+            session2.connectionState() == SessionManager::ConnectionState::Connected,
+            5000);
+
+        // 3) Rejected saved credentials fall back cleanly to credential prompt instead of failing silently.
+        session2.saveCredentials(matched.id, QStringLiteral("tester"), QStringLiteral("wrong-password"));
+        session2.connectToServer(matched, false);
+        QTRY_COMPARE_WITH_TIMEOUT(credsReqSpy2.count(), 1, 5000);
+        QVERIFY(credsReqSpy2.at(0).at(2).toString().contains(QLatin1String("rejected")));
+
+        session2.disconnectSession();
+        QFile::remove(ProfileStore::defaultFilePath());
+        QFile::remove(CredentialStore::defaultFilePath());
     }
 };
 

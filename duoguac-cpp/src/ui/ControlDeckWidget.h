@@ -15,13 +15,14 @@
 #include <optional>
 #include <utility>
 
+class QCheckBox;
 class QComboBox;
+class QFormLayout;
 class QLabel;
 class QLineEdit;
-class QListWidget;
-class QPlainTextEdit;
 class QPushButton;
 class QSplitter;
+class QStackedWidget;
 class QTabWidget;
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -36,7 +37,8 @@ class TrackpadWidget;
  * Persistent bottom-screen cockpit for DuoLinux / KDE Plasma.
  *
  * Hosts top quick-view controls, persistent touchscreen QWERTY keyboard,
- * relative trackpad, split mode, clipboard/macro editor, and server/connection tree.
+ * relative trackpad, split mode, clipboard/macro editor, and a streamlined
+ * Servers tab with inline login, 2FA, TLS verification, and device list.
  */
 class ControlDeckWidget : public QWidget {
     Q_OBJECT
@@ -50,6 +52,7 @@ public:
     };
 
     using ScreenInfoProvider = std::function<std::pair<QSize, int>()>;
+    using LocalKeySink = std::function<bool(const QVector<KeyEvent>&)>;
 
     ControlDeckWidget(
         SessionManager* session,
@@ -58,6 +61,8 @@ public:
     ~ControlDeckWidget() override;
 
     void setScreenInfoProvider(ScreenInfoProvider provider);
+    void setLocalKeySink(LocalKeySink sink);
+    void setExternalRequiredPromptHandled(bool handled);
     void selectTabByName(const QString& tabName);
     void setSplitPanes(SplitPaneKind left, SplitPaneKind right);
 
@@ -75,6 +80,10 @@ private:
     QWidget* buildSplitTab();
     QWidget* buildClipboardTab();
     QWidget* buildServersTab();
+    QWidget* buildDevicesPage(QWidget* parent);
+    QWidget* buildLoginPage(QWidget* parent);
+    QWidget* buildExtraAuthPage(QWidget* parent);
+    QWidget* buildTlsPage(QWidget* parent);
 
     QWidget* createSplitModule(SplitPaneKind kind, QWidget* parent);
     void rebuildSplitSide(bool isLeft, SplitPaneKind kind);
@@ -93,17 +102,26 @@ private:
         QPushButton* typeBtn);
 
     void refreshServerList();
+    void connectFromAddressBar();
+    void forgetSelectedServer();
+    void reloginActiveServer();
+    void setServerNotice(const QString& text, bool isError = false);
+
     void populateConnectionTree(const QVector<ConnectionGroupNode>& trees);
     void filterConnectionTree(const QString& query);
     void connectSelectedItem();
 
-    void promptAddOrEditServer(const ServerProfile* existing);
-    void promptLoginForSelectedServer();
-    void promptAdditionalCredentials(
+    void showInlineLogin(
+        const ServerProfile& profile,
+        const QString& resolvedBaseUrl,
+        const QString& message);
+    void submitInlineLogin();
+    void showInlineAdditionalCredentials(
         const QString& baseUrl,
         const QVector<AuthField>& fields,
         const QString& message);
-    void promptTrustCertificate(
+    void submitInlineAdditionalCredentials();
+    void showInlineTrustCertificate(
         const QString& hostKey,
         const QString& fingerprint,
         const QSslCertificate& certificate,
@@ -113,6 +131,8 @@ private:
     SessionManager* session_ = nullptr;
     RemoteDisplayWidget* display_ = nullptr;
     ScreenInfoProvider screenInfoProvider_;
+    LocalKeySink localKeySink_;
+    bool externalRequiredPromptHandled_ = false;
 
     QLabel* statusLabel_ = nullptr;
     QPushButton* fitModeButton_ = nullptr;
@@ -135,14 +155,41 @@ private:
     QVector<QPointer<TouchKeyboardWidget>> splitKeyboards_;
     QVector<QPointer<QPlainTextEdit>> splitClipboardEdits_;
 
-    QListWidget* serverList_ = nullptr;
+    QComboBox* savedServersCombo_ = nullptr;
+    QLineEdit* serverAddressEdit_ = nullptr;
+    QPushButton* serverConnectBtn_ = nullptr;
+    QPushButton* forgetServerBtn_ = nullptr;
+    QLabel* serverNoticeLabel_ = nullptr;
+    QStackedWidget* serverBodyStack_ = nullptr;
+
+    QWidget* devicesPage_ = nullptr;
     QLineEdit* treeSearchEdit_ = nullptr;
+    QLabel* devicesHintLabel_ = nullptr;
     QTreeWidget* connectionTree_ = nullptr;
     QVector<ConnectionNode> loadedConnections_;
 
-    QString lastLoginProfileId_;
-    QString lastLoginPassword_;
+    QWidget* loginPage_ = nullptr;
+    QLabel* loginTitleLabel_ = nullptr;
+    QLabel* loginMsgLabel_ = nullptr;
+    QLineEdit* loginUserEdit_ = nullptr;
+    QLineEdit* loginPassEdit_ = nullptr;
+    QPushButton* loginShowPassBtn_ = nullptr;
+    QCheckBox* loginSaveCredsCheck_ = nullptr;
+    ServerProfile pendingLoginProfile_;
+    QString pendingResolvedBaseUrl_;
+
+    QWidget* extraAuthPage_ = nullptr;
+    QLabel* extraAuthMsgLabel_ = nullptr;
+    QFormLayout* extraAuthForm_ = nullptr;
+    QMap<QString, QLineEdit*> extraAuthInputs_;
+    QString pendingExtraAuthBaseUrl_;
     QMap<QString, QString> pendingLoginFields_;
+
+    QWidget* tlsPage_ = nullptr;
+    QLabel* tlsHeadlineLabel_ = nullptr;
+    QLineEdit* tlsFingerprintEdit_ = nullptr;
+    QString pendingTlsHostKey_;
+    QString pendingTlsFingerprint_;
 };
 
 } // namespace duoguac

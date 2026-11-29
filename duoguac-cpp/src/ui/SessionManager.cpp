@@ -5,10 +5,13 @@
 #include "session/GuacAudioPlayer.h"
 
 #include <QClipboard>
+#include <QDateTime>
 #include <QDir>
 #include <QGuiApplication>
 #include <QStandardPaths>
 #include <QTimeZone>
+#include <QUrl>
+#include <QUuid>
 
 #include <algorithm>
 #include <cmath>
@@ -19,6 +22,22 @@ namespace {
 
 constexpr int kMaxReconnectAttempts = 5;
 
+QString hostPortKey(const QString& urlOrAddress)
+{
+    const QString norm = normalizeBaseUrl(urlOrAddress);
+    if (!norm.isEmpty()) {
+        const QUrl url(norm);
+        const QString host = url.host().toLower();
+        const int port = url.port(-1);
+        if (!host.isEmpty()) {
+            return (port > 0)
+                ? QStringLiteral("%1:%2").arg(host).arg(port)
+                : host;
+        }
+    }
+    return urlOrAddress.trimmed().toLower();
+}
+
 } // namespace
 
 SessionManager::SessionManager(QObject* parent)
@@ -27,6 +46,7 @@ SessionManager::SessionManager(QObject* parent)
     , tunnel_(&pinStore_)
 {
     pinStore_.load(tlsPinsFilePath());
+    credentialStore_.load(CredentialStore::defaultFilePath());
     ProfileStore::load(ProfileStore::defaultFilePath(), profiles_);
 
     client_.attachTunnel(&tunnel_);
@@ -136,26 +156,202 @@ void SessionManager::removeProfile(const QString& profileId)
             break;
         }
     }
+    credentialStore_.remove(profileId);
+    credentialStore_.save(CredentialStore::defaultFilePath());
     ProfileStore::save(ProfileStore::defaultFilePath(), profiles_);
     emit profilesChanged();
+}
+
+std::optional<ServerProfile> SessionManager::findProfileById(const QString& profileId) const
+{
+    for (const ServerProfile& p : profiles_) {
+        if (p.id == profileId) {
+            return p;
+        }
+    }
+    return std::nullopt;
+}
+
+ServerProfile SessionManager::findOrCreateProfileForAddress(const QString& rawAddress)
+{
+    const QString trimmed = rawAddress.trimmed();
+    if (trimmed.isEmpty()) {
+        return {};
+    }
+
+    const QString targetKey = hostPortKey(trimmed);
+    const QUrl typedUrl(normalizeBaseUrl(trimmed));
+    const QString typedPath = typedUrl.isValid() ? typedUrl.path() : QString();
+
+    for (ServerProfile& existing : profiles_) {
+        if (hostPortKey(existing.baseUrl) == targetKey) {
+            // Update stored address only when the user specified a concrete custom non-root path
+            // (or explicit scheme) that differs from an unprobed entry.
+            if (!typedPath.isEmpty() && typedPath != QLatin1String("/") && !existing.baseUrl.contains(typedPath)) {
+                existing.baseUrl = trimmed;
+                ProfileStore::save(ProfileStore::defaultFilePath(), profiles_);
+                emit profilesChanged();
+            }
+            return existing;
+        }
+    }
+
+    ServerProfile created;
+    created.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    created.name = targetKey;
+    created.baseUrl = trimmed;
+    created.rememberPassword = false;
+    created.createdAtMs = QDateTime::currentMSecsSinceEpoch();
+    addOrUpdateProfile(created);
+    return created;
+}
+
+bool SessionManager::hasSavedCredentials(const QString& profileId) const
+{
+    return credentialStore_.contains(profileId);
+}
+
+std::optional<SavedCredential> SessionManager::savedCredentials(const QString& profileId) const
+{
+    return credentialStore_.get(profileId);
+}
+
+void SessionManager::saveCredentials(
+    const QString& profileId,
+    const QString& username,
+    const QString& password)
+{
+    if (profileId.isEmpty()) {
+        return;
+    }
+    credentialStore_.set(profileId, SavedCredential{username, password});
+    credentialStore_.save(CredentialStore::defaultFilePath());
+
+    for (ServerProfile& p : profiles_) {
+        if (p.id == profileId) {
+            p.username = username;
+            p.rememberPassword = true;
+            ProfileStore::save(ProfileStore::defaultFilePath(), profiles_);
+            emit profilesChanged();
+            break;
+        }
+    }
+}
+
+void SessionManager::clearCredentials(const QString& profileId)
+{
+    if (profileId.isEmpty()) {
+        return;
+    }
+    credentialStore_.remove(profileId);
+    credentialStore_.save(CredentialStore::defaultFilePath());
+
+    for (ServerProfile& p : profiles_) {
+        if (p.id == profileId) {
+            p.rememberPassword = false;
+            ProfileStore::save(ProfileStore::defaultFilePath(), profiles_);
+            emit profilesChanged();
+            break;
+        }
+    }
+}
+
+void SessionManager::connectToServer(const ServerProfile& profile, bool forcePromptCredentials)
+{
+    activeProfileId_ = profile.id;
+    const QStringList candidates = autoProbeCandidates(profile.baseUrl);
+    if (candidates.isEmpty()) {
+        emit authFailed(QStringLiteral("Invalid server address: %1").arg(profile.baseUrl));
+        return;
+    }
+
+    pendingFlow_ = PendingFlow::ConnectToServer;
+    pendingProfile_ = profile;
+    pendingPassword_.clear();
+    pendingForcePrompt_ = forcePromptCredentials;
+    pendingSaveOnAuthSuccess_ = false;
+    pendingAuthUsername_.clear();
+    pendingAuthPassword_.clear();
+
+    const QString displayHost = profile.name.isEmpty() ? profile.baseUrl : profile.name;
+    emit serverProbing(QStringLiteral("Connecting to %1...").arg(displayHost));
+
+    probeNextCandidate(
+        profile.id,
+        candidates,
+        0,
+        true,
+        forcePromptCredentials,
+        {},
+        {},
+        {});
+}
+
+void SessionManager::loginWithCredentials(
+    const ServerProfile& profile,
+    const QString& resolvedBaseUrl,
+    const QString& username,
+    const QString& password,
+    bool saveCreds)
+{
+    activeProfileId_ = profile.id;
+    pendingSaveOnAuthSuccess_ = saveCreds;
+    pendingAuthUsername_ = username;
+    pendingAuthPassword_ = password;
+
+    performLogin(
+        profile.id,
+        resolvedBaseUrl,
+        {
+            {QStringLiteral("username"), username},
+            {QStringLiteral("password"), password},
+        },
+        false);
+}
+
+void SessionManager::retryAfterTlsTrust()
+{
+    if (pendingFlow_ == PendingFlow::ConnectToServer && !pendingProfile_.baseUrl.isEmpty()) {
+        connectToServer(pendingProfile_, pendingForcePrompt_);
+    } else if (pendingFlow_ == PendingFlow::LegacyProbeAndLogin && !pendingProfile_.baseUrl.isEmpty()) {
+        probeAndLogin(pendingProfile_, pendingPassword_);
+    }
 }
 
 void SessionManager::probeAndLogin(const ServerProfile& profile, const QString& password)
 {
     activeProfileId_ = profile.id;
-    const QStringList candidates = probeCandidates(profile.baseUrl, true);
+    const QStringList candidates = autoProbeCandidates(profile.baseUrl);
     if (candidates.isEmpty()) {
         emit authFailed(QStringLiteral("Invalid server URL: %1").arg(profile.baseUrl));
         return;
     }
 
-    probeNextCandidate(profile.id, candidates, 0, profile.username, password, {});
+    pendingFlow_ = PendingFlow::LegacyProbeAndLogin;
+    pendingProfile_ = profile;
+    pendingPassword_ = password;
+    pendingForcePrompt_ = false;
+    pendingSaveOnAuthSuccess_ = false;
+    pendingAuthUsername_.clear();
+    pendingAuthPassword_.clear();
+
+    probeNextCandidate(
+        profile.id,
+        candidates,
+        0,
+        false,
+        false,
+        profile.username,
+        password,
+        {});
 }
 
 void SessionManager::probeNextCandidate(
     const QString& profileId,
     const QStringList& candidates,
     int index,
+    bool promptCredsFlow,
+    bool forcePromptCreds,
     const QString& username,
     const QString& password,
     const QString& bestFailure)
@@ -168,24 +364,52 @@ void SessionManager::probeNextCandidate(
     const QString candidate = candidates.at(index);
     authClient_.probeServer(
         candidate,
-        [this, profileId, candidates, index, username, password, bestFailure](
+        [this, profileId, candidates, index, promptCredsFlow, forcePromptCreds, username, password, bestFailure](
             const GuacAuthClient::ProbeResult& res) {
             if (res.ok) {
+                ServerProfile updatedProfile = findProfileById(profileId).value_or(pendingProfile_);
                 for (ServerProfile& p : profiles_) {
                     if (p.id == profileId && p.baseUrl != res.baseUrl) {
                         p.baseUrl = res.baseUrl;
                         ProfileStore::save(ProfileStore::defaultFilePath(), profiles_);
                         emit profilesChanged();
+                        updatedProfile = p;
                         break;
                     }
                 }
+                if (updatedProfile.id == profileId) {
+                    updatedProfile.baseUrl = res.baseUrl;
+                    pendingProfile_ = updatedProfile;
+                }
+
+                if (promptCredsFlow) {
+                    const auto saved = credentialStore_.get(profileId);
+                    if (!forcePromptCreds && saved.has_value()) {
+                        pendingSaveOnAuthSuccess_ = false;
+                        pendingAuthUsername_ = saved->username;
+                        pendingAuthPassword_ = saved->password;
+                        performLogin(
+                            profileId,
+                            res.baseUrl,
+                            {
+                                {QStringLiteral("username"), saved->username},
+                                {QStringLiteral("password"), saved->password},
+                            },
+                            true);
+                    } else {
+                        emit serverCredentialsRequired(updatedProfile, res.baseUrl, {});
+                    }
+                    return;
+                }
+
                 performLogin(
                     profileId,
                     res.baseUrl,
                     {
                         {QStringLiteral("username"), username},
                         {QStringLiteral("password"), password},
-                    });
+                    },
+                    false);
                 return;
             }
 
@@ -196,23 +420,53 @@ void SessionManager::probeNextCandidate(
                 return;
             }
 
+            int nextIndex = index + 1;
+            if (res.httpStatus == 0) {
+                const QUrl failedUrl(candidates.at(index));
+                while (nextIndex < candidates.size()) {
+                    const QUrl nextUrl(candidates.at(nextIndex));
+                    if (nextUrl.scheme() == failedUrl.scheme()
+                        && nextUrl.host().compare(failedUrl.host(), Qt::CaseInsensitive) == 0
+                        && nextUrl.port(nextUrl.scheme() == QLatin1String("https") ? 443 : 80)
+                            == failedUrl.port(failedUrl.scheme() == QLatin1String("https") ? 443 : 80)) {
+                        ++nextIndex;
+                        continue;
+                    }
+                    break;
+                }
+            }
+
             const QString nextFailure = bestFailure.isEmpty() ? res.errorMessage : bestFailure;
-            probeNextCandidate(profileId, candidates, index + 1, username, password, nextFailure);
+            probeNextCandidate(
+                profileId,
+                candidates,
+                nextIndex,
+                promptCredsFlow,
+                forcePromptCreds,
+                username,
+                password,
+                nextFailure);
         });
 }
 
 void SessionManager::performLogin(
     const QString& profileId,
     const QString& baseUrl,
-    const QMap<QString, QString>& fields)
+    const QMap<QString, QString>& fields,
+    bool usedSavedCreds)
 {
     authClient_.login(
         baseUrl,
         fields,
-        [this, profileId, baseUrl](const GuacAuthClient::LoginResult& res) {
+        [this, profileId, baseUrl, usedSavedCreds](const GuacAuthClient::LoginResult& res) {
             if (res.ok) {
                 activeProfileId_ = profileId;
                 currentSession_ = res.session;
+                if (pendingSaveOnAuthSuccess_) {
+                    saveCredentials(profileId, pendingAuthUsername_, pendingAuthPassword_);
+                }
+                pendingSaveOnAuthSuccess_ = false;
+                pendingAuthPassword_.clear();
                 emit authSucceeded(currentSession_);
                 refreshConnectionTrees();
                 return;
@@ -226,13 +480,30 @@ void SessionManager::performLogin(
                 return;
             }
 
+            const bool rejectedCreds = (res.httpStatus == 401 || res.httpStatus == 403)
+                || (res.apiError
+                    && (res.apiError->type == QLatin1String("INVALID_CREDENTIALS")
+                        || res.apiError->type == QLatin1String("PERMISSION_DENIED")));
+            if (usedSavedCreds && rejectedCreds) {
+                pendingSaveOnAuthSuccess_ = false;
+                pendingAuthPassword_.clear();
+                const ServerProfile profile = findProfileById(profileId).value_or(pendingProfile_);
+                emit serverCredentialsRequired(
+                    profile,
+                    baseUrl,
+                    QStringLiteral("Saved credentials were rejected. Please sign in again."));
+                return;
+            }
+
+            pendingSaveOnAuthSuccess_ = false;
+            pendingAuthPassword_.clear();
             emit authFailed(res.errorMessage.isEmpty() ? QStringLiteral("Sign-in failed") : res.errorMessage);
         });
 }
 
 void SessionManager::submitExtraAuthFields(const QString& baseUrl, const QMap<QString, QString>& fields)
 {
-    performLogin(activeProfileId_, baseUrl, fields);
+    performLogin(activeProfileId_, baseUrl, fields, false);
 }
 
 void SessionManager::trustCertificate(const QString& hostKey, const QString& sha256Fingerprint)

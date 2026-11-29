@@ -12,6 +12,8 @@ option(DUOGUAC_BUILD_TESTS "Build DuoGuac unit tests" ON)
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network WebSockets Multimedia)
 
 add_library(duoguac_core STATIC
+    src/core/CredentialStore.cpp
+    src/core/CredentialStore.h
     src/core/GuacAuthClient.cpp
     src/core/GuacAuthClient.h
     src/core/GuacInstruction.h

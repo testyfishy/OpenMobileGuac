@@ -8,9 +8,9 @@
 
 #include <QAbstractButton>
 #include <QAbstractItemView>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
-#include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -20,19 +20,18 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
-#include <QListWidget>
-#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTimer>
 #include <QTreeWidget>
-#include <QUuid>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -118,6 +117,13 @@ void populateSplitCombo(QComboBox* combo)
     combo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 }
 
+QLabel* makeFormFieldLabel(const QString& text, QWidget* parent)
+{
+    auto* lbl = new QLabel(text, parent);
+    lbl->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 14px; color: #c7d4e8;"));
+    return lbl;
+}
+
 } // namespace
 
 ControlDeckWidget::ControlDeckWidget(
@@ -133,39 +139,73 @@ ControlDeckWidget::ControlDeckWidget(
     refreshServerList();
 
     connect(session_, &SessionManager::profilesChanged, this, &ControlDeckWidget::refreshServerList);
+    connect(session_, &SessionManager::serverProbing, this, [this](const QString& msg) {
+        statusLabel_->setText(msg);
+        setServerNotice(msg, false);
+        if (serverBodyStack_ != nullptr && devicesPage_ != nullptr) {
+            serverBodyStack_->setCurrentWidget(devicesPage_);
+        }
+    });
+    connect(
+        session_,
+        &SessionManager::serverCredentialsRequired,
+        this,
+        &ControlDeckWidget::showInlineLogin);
     connect(session_, &SessionManager::authSucceeded, this, [this](const AuthSession& auth) {
-        statusLabel_->setText(QStringLiteral("Signed in: %1").arg(auth.username.isEmpty() ? QStringLiteral("anonymous") : auth.username));
+        const QString userLabel = auth.username.isEmpty() ? QStringLiteral("anonymous") : auth.username;
+        statusLabel_->setText(QStringLiteral("Signed in: %1").arg(userLabel));
+        setServerNotice(QStringLiteral("Signed in as %1 — select a device below.").arg(userLabel), false);
+        if (serverBodyStack_ != nullptr && devicesPage_ != nullptr) {
+            serverBodyStack_->setCurrentWidget(devicesPage_);
+        }
     });
     connect(session_, &SessionManager::authFailed, this, [this](const QString& msg) {
         statusLabel_->setText(msg);
-        QMessageBox::warning(this, QStringLiteral("Sign-in Failed"), msg);
+        setServerNotice(msg, true);
+        if (tabs_ != nullptr) {
+            tabs_->setCurrentIndex(4);
+        }
+        if (serverBodyStack_ != nullptr && devicesPage_ != nullptr) {
+            serverBodyStack_->setCurrentWidget(devicesPage_);
+        }
     });
     connect(
         session_,
         &SessionManager::additionalCredentialsRequired,
         this,
-        &ControlDeckWidget::promptAdditionalCredentials);
+        &ControlDeckWidget::showInlineAdditionalCredentials);
     connect(
         session_,
         &SessionManager::connectionTreesReady,
         this,
         [this](const QVector<ConnectionGroupNode>& trees, const QStringList& unavailable) {
             populateConnectionTree(trees);
+            if (serverBodyStack_ != nullptr && devicesPage_ != nullptr) {
+                serverBodyStack_->setCurrentWidget(devicesPage_);
+            }
             if (!unavailable.isEmpty()) {
-                statusLabel_->setText(
-                    QStringLiteral("Loaded (unavailable: %1)").arg(unavailable.join(QStringLiteral(", "))));
+                const QString msg = QStringLiteral("Loaded (unavailable: %1)").arg(unavailable.join(QStringLiteral(", ")));
+                statusLabel_->setText(msg);
+                setServerNotice(msg, false);
+            } else {
+                setServerNotice(QString(), false);
             }
         });
     connect(
         session_,
         &SessionManager::tlsCertificateUntrusted,
         this,
-        &ControlDeckWidget::promptTrustCertificate);
+        &ControlDeckWidget::showInlineTrustCertificate);
     connect(
         session_,
         &SessionManager::connectionParametersRequired,
         this,
-        &ControlDeckWidget::promptRequiredParameters);
+        [this](const QStringList& names) {
+            if (externalRequiredPromptHandled_) {
+                return;
+            }
+            promptRequiredParameters(names);
+        });
 
     connect(
         session_,
@@ -210,6 +250,16 @@ ControlDeckWidget::~ControlDeckWidget() = default;
 void ControlDeckWidget::setScreenInfoProvider(ScreenInfoProvider provider)
 {
     screenInfoProvider_ = std::move(provider);
+}
+
+void ControlDeckWidget::setLocalKeySink(LocalKeySink sink)
+{
+    localKeySink_ = std::move(sink);
+}
+
+void ControlDeckWidget::setExternalRequiredPromptHandled(bool handled)
+{
+    externalRequiredPromptHandled_ = handled;
 }
 
 void ControlDeckWidget::selectTabByName(const QString& tabName)
@@ -329,7 +379,12 @@ void ControlDeckWidget::saveSplitPreferences() const
 
 void ControlDeckWidget::wireKeyboard(TouchKeyboardWidget* kb)
 {
-    connect(kb, &TouchKeyboardWidget::keyEventsGenerated, session_, &SessionManager::sendKeyEvents);
+    connect(kb, &TouchKeyboardWidget::keyEventsGenerated, this, [this](const QVector<KeyEvent>& events) {
+        if (localKeySink_ && localKeySink_(events)) {
+            return;
+        }
+        session_->sendKeyEvents(events);
+    });
 }
 
 void ControlDeckWidget::wireTrackpad(TrackpadWidget* pad)
@@ -388,8 +443,10 @@ void ControlDeckWidget::buildUi()
         "QComboBox QAbstractItemView { background-color: #1b202b; color: #eef3fb; selection-background-color: #1d6fe8; border: 1px solid #3c465c; }"
         "QComboBox QAbstractItemView::item { min-height: 44px; padding: 8px 12px; font-size: 14px; }"
         "QSplitter::handle { background-color: #262f40; width: 10px; border-radius: 3px; }"
-        "QLineEdit, QPlainTextEdit, QListWidget, QTreeWidget { background-color: #1b202b; color: #eef3fb; border: 1px solid #323a4b; border-radius: 5px; font-size: 13px; }"
-        "QListWidget::item, QTreeWidget::item { min-height: 38px; padding: 6px; font-size: 13px; }"
+        "QLineEdit, QPlainTextEdit, QListWidget, QTreeWidget { background-color: #1b202b; color: #eef3fb; border: 1px solid #323a4b; border-radius: 5px; padding: 4px 8px; font-size: 14px; }"
+        "QCheckBox { font-size: 14px; color: #d7e2f2; spacing: 8px; }"
+        "QCheckBox::indicator { width: 22px; height: 22px; }"
+        "QListWidget::item, QTreeWidget::item { min-height: 44px; padding: 6px 8px; font-size: 14px; }"
         "QDialog QPushButton { min-height: 44px; min-width: 96px; font-size: 14px; }"));
 
     auto* root = new QVBoxLayout(this);
@@ -740,81 +797,130 @@ QWidget* ControlDeckWidget::buildClipboardTab()
 
 QWidget* ControlDeckWidget::buildServersTab()
 {
-    auto* splitter = new QSplitter(Qt::Horizontal, this);
+    auto* container = new QWidget(this);
+    auto* root = new QVBoxLayout(container);
+    root->setContentsMargins(8, 8, 8, 8);
+    root->setSpacing(8);
 
-    auto* leftPane = new QWidget(splitter);
-    auto* leftLayout = new QVBoxLayout(leftPane);
-    leftLayout->setContentsMargins(4, 4, 4, 4);
-    leftLayout->setSpacing(4);
+    // Top bar: saved server picker + host:port entry + Connect + Forget
+    auto* bar = new QHBoxLayout();
+    bar->setSpacing(6);
 
-    serverList_ = new QListWidget(leftPane);
-    connect(serverList_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem*) {
-        promptLoginForSelectedServer();
-    });
-    leftLayout->addWidget(serverList_, 1);
-
-    auto* srvBtns = new QHBoxLayout();
-    auto* addBtn = makeBarButton(QStringLiteral("Add"), leftPane);
-    addBtn->setMinimumHeight(46);
-    addBtn->setProperty("btnRole", QStringLiteral("accent"));
-    connect(addBtn, &QPushButton::clicked, this, [this]() { promptAddOrEditServer(nullptr); });
-    srvBtns->addWidget(addBtn);
-
-    auto* editBtn = makeBarButton(QStringLiteral("Edit"), leftPane);
-    editBtn->setMinimumHeight(46);
-    connect(editBtn, &QPushButton::clicked, this, [this]() {
-        const int row = serverList_->currentRow();
-        if (row >= 0 && row < session_->profiles().size()) {
-            const ServerProfile p = session_->profiles().at(row);
-            promptAddOrEditServer(&p);
+    savedServersCombo_ = new QComboBox(container);
+    savedServersCombo_->setObjectName(QStringLiteral("savedServersCombo"));
+    savedServersCombo_->setFocusPolicy(Qt::NoFocus);
+    savedServersCombo_->setMinimumHeight(46);
+    savedServersCombo_->setMinimumWidth(120);
+    savedServersCombo_->setMaximumWidth(185);
+    connect(savedServersCombo_, &QComboBox::activated, this, [this](int index) {
+        const QString profileId = savedServersCombo_->itemData(index).toString();
+        if (profileId.isEmpty()) {
+            return;
+        }
+        for (const ServerProfile& p : session_->profiles()) {
+            if (p.id == profileId) {
+                serverAddressEdit_->setText(p.baseUrl);
+                session_->connectToServer(p, false);
+                return;
+            }
         }
     });
-    srvBtns->addWidget(editBtn);
+    bar->addWidget(savedServersCombo_);
 
-    auto* delBtn = makeBarButton(QStringLiteral("Delete"), leftPane);
-    delBtn->setMinimumHeight(46);
-    connect(delBtn, &QPushButton::clicked, this, [this]() {
-        const int row = serverList_->currentRow();
-        if (row >= 0 && row < session_->profiles().size()) {
-            session_->removeProfile(session_->profiles().at(row).id);
-        }
-    });
-    srvBtns->addWidget(delBtn);
+    serverAddressEdit_ = new QLineEdit(container);
+    serverAddressEdit_->setObjectName(QStringLiteral("serverAddressEdit"));
+    serverAddressEdit_->setMinimumHeight(46);
+    serverAddressEdit_->setPlaceholderText(QStringLiteral("Server host:port (e.g. 100.64.1.2:8080)"));
+    connect(serverAddressEdit_, &QLineEdit::returnPressed, this, &ControlDeckWidget::connectFromAddressBar);
+    bar->addWidget(serverAddressEdit_, 1);
 
-    auto* signInBtn = makeBarButton(QStringLiteral("Sign In"), leftPane);
-    signInBtn->setMinimumHeight(46);
-    connect(signInBtn, &QPushButton::clicked, this, &ControlDeckWidget::promptLoginForSelectedServer);
-    srvBtns->addWidget(signInBtn);
+    serverConnectBtn_ = makeBarButton(QStringLiteral("Connect"), container);
+    serverConnectBtn_->setObjectName(QStringLiteral("serverConnectButton"));
+    serverConnectBtn_->setMinimumHeight(46);
+    serverConnectBtn_->setMinimumWidth(96);
+    serverConnectBtn_->setProperty("btnRole", QStringLiteral("accent"));
+    connect(serverConnectBtn_, &QPushButton::clicked, this, &ControlDeckWidget::connectFromAddressBar);
+    bar->addWidget(serverConnectBtn_);
 
-    leftLayout->addLayout(srvBtns);
-    splitter->addWidget(leftPane);
+    forgetServerBtn_ = makeBarButton(QStringLiteral("Forget"), container);
+    forgetServerBtn_->setObjectName(QStringLiteral("forgetServerButton"));
+    forgetServerBtn_->setMinimumHeight(46);
+    forgetServerBtn_->setMinimumWidth(74);
+    forgetServerBtn_->setProperty("btnRole", QStringLiteral("danger"));
+    connect(forgetServerBtn_, &QPushButton::clicked, this, &ControlDeckWidget::forgetSelectedServer);
+    bar->addWidget(forgetServerBtn_);
 
-    auto* rightPane = new QWidget(splitter);
-    auto* rightLayout = new QVBoxLayout(rightPane);
-    rightLayout->setContentsMargins(4, 4, 4, 4);
-    rightLayout->setSpacing(4);
+    root->addLayout(bar);
 
-    auto* searchRow = new QHBoxLayout();
-    treeSearchEdit_ = new QLineEdit(rightPane);
-    treeSearchEdit_->setMinimumHeight(42);
-    treeSearchEdit_->setPlaceholderText(QStringLiteral("Search connections..."));
+    serverNoticeLabel_ = new QLabel(container);
+    serverNoticeLabel_->setWordWrap(true);
+    serverNoticeLabel_->hide();
+    root->addWidget(serverNoticeLabel_);
+
+    serverBodyStack_ = new QStackedWidget(container);
+    serverBodyStack_->setObjectName(QStringLiteral("serverBodyStack"));
+
+    devicesPage_ = buildDevicesPage(serverBodyStack_);
+    loginPage_ = buildLoginPage(serverBodyStack_);
+    extraAuthPage_ = buildExtraAuthPage(serverBodyStack_);
+    tlsPage_ = buildTlsPage(serverBodyStack_);
+
+    serverBodyStack_->addWidget(devicesPage_);
+    serverBodyStack_->addWidget(loginPage_);
+    serverBodyStack_->addWidget(extraAuthPage_);
+    serverBodyStack_->addWidget(tlsPage_);
+    serverBodyStack_->setCurrentWidget(devicesPage_);
+
+    root->addWidget(serverBodyStack_, 1);
+    return container;
+}
+
+QWidget* ControlDeckWidget::buildDevicesPage(QWidget* parent)
+{
+    auto* page = new QWidget(parent);
+    auto* layout = new QVBoxLayout(page);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(6);
+
+    auto* actionRow = new QHBoxLayout();
+    actionRow->setSpacing(6);
+
+    treeSearchEdit_ = new QLineEdit(page);
+    treeSearchEdit_->setMinimumHeight(44);
+    treeSearchEdit_->setPlaceholderText(QStringLiteral("Filter devices..."));
     connect(treeSearchEdit_, &QLineEdit::textChanged, this, &ControlDeckWidget::filterConnectionTree);
-    searchRow->addWidget(treeSearchEdit_, 1);
+    actionRow->addWidget(treeSearchEdit_, 1);
 
-    auto* refreshBtn = makeBarButton(QStringLiteral("Refresh"), rightPane);
-    refreshBtn->setMinimumHeight(46);
+    auto* refreshBtn = makeBarButton(QStringLiteral("Refresh"), page);
+    refreshBtn->setMinimumHeight(44);
+    refreshBtn->setMinimumWidth(88);
     connect(refreshBtn, &QPushButton::clicked, session_, &SessionManager::refreshConnectionTrees);
-    searchRow->addWidget(refreshBtn);
+    actionRow->addWidget(refreshBtn);
 
-    auto* connectBtn = makeBarButton(QStringLiteral("Connect"), rightPane);
-    connectBtn->setMinimumHeight(46);
-    connectBtn->setProperty("btnRole", QStringLiteral("accent"));
-    connect(connectBtn, &QPushButton::clicked, this, &ControlDeckWidget::connectSelectedItem);
-    searchRow->addWidget(connectBtn);
-    rightLayout->addLayout(searchRow);
+    auto* reloginBtn = makeBarButton(QStringLiteral("Sign In"), page);
+    reloginBtn->setMinimumHeight(44);
+    reloginBtn->setMinimumWidth(86);
+    connect(reloginBtn, &QPushButton::clicked, this, &ControlDeckWidget::reloginActiveServer);
+    actionRow->addWidget(reloginBtn);
 
-    connectionTree_ = new QTreeWidget(rightPane);
-    connectionTree_->setHeaderLabels({QStringLiteral("Connection"), QStringLiteral("Protocol"), QStringLiteral("Active")});
+    auto* openDeviceBtn = makeBarButton(QStringLiteral("Open Device"), page);
+    openDeviceBtn->setMinimumHeight(44);
+    openDeviceBtn->setMinimumWidth(118);
+    openDeviceBtn->setProperty("btnRole", QStringLiteral("accent"));
+    connect(openDeviceBtn, &QPushButton::clicked, this, &ControlDeckWidget::connectSelectedItem);
+    actionRow->addWidget(openDeviceBtn);
+
+    layout->addLayout(actionRow);
+
+    devicesHintLabel_ = new QLabel(
+        QStringLiteral("Enter a Guacamole server host:port above and tap Connect to list your devices."),
+        page);
+    devicesHintLabel_->setWordWrap(true);
+    devicesHintLabel_->setStyleSheet(QStringLiteral("color: #90a4c2; font-size: 13px; padding: 4px 2px;"));
+    layout->addWidget(devicesHintLabel_);
+
+    connectionTree_ = new QTreeWidget(page);
+    connectionTree_->setHeaderLabels({QStringLiteral("Device"), QStringLiteral("Protocol"), QStringLiteral("Active")});
     connectionTree_->header()->setStretchLastSection(false);
     connectionTree_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     connectionTree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
@@ -823,29 +929,369 @@ QWidget* ControlDeckWidget::buildServersTab()
     connect(connectionTree_, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem*, int) {
         connectSelectedItem();
     });
-    rightLayout->addWidget(connectionTree_, 1);
+    layout->addWidget(connectionTree_, 1);
 
-    splitter->addWidget(rightPane);
-    splitter->setStretchFactor(0, 2);
-    splitter->setStretchFactor(1, 3);
-    return splitter;
+    return page;
+}
+
+QWidget* ControlDeckWidget::buildLoginPage(QWidget* parent)
+{
+    auto* scroll = new QScrollArea(parent);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+
+    auto* page = new QWidget(scroll);
+    auto* outer = new QVBoxLayout(page);
+    outer->setContentsMargins(12, 8, 12, 8);
+    outer->setSpacing(10);
+
+    loginTitleLabel_ = new QLabel(QStringLiteral("Sign in to Server"), page);
+    loginTitleLabel_->setStyleSheet(QStringLiteral("font-size: 16px; font-weight: 700; color: #ffffff;"));
+    loginTitleLabel_->setWordWrap(true);
+    outer->addWidget(loginTitleLabel_);
+
+    loginMsgLabel_ = new QLabel(page);
+    loginMsgLabel_->setWordWrap(true);
+    loginMsgLabel_->setStyleSheet(QStringLiteral("color: #f3b562; font-size: 13px; font-weight: 600;"));
+    loginMsgLabel_->hide();
+    outer->addWidget(loginMsgLabel_);
+
+    auto* form = new QFormLayout();
+    form->setSpacing(10);
+    form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+    loginUserEdit_ = new QLineEdit(page);
+    loginUserEdit_->setObjectName(QStringLiteral("loginUserEdit"));
+    loginUserEdit_->setMinimumHeight(46);
+    loginUserEdit_->setPlaceholderText(QStringLiteral("Username"));
+    connect(loginUserEdit_, &QLineEdit::returnPressed, this, [this]() {
+        loginPassEdit_->setFocus();
+    });
+    form->addRow(makeFormFieldLabel(QStringLiteral("Username:"), page), loginUserEdit_);
+
+    auto* passRowWidget = new QWidget(page);
+    auto* passRow = new QHBoxLayout(passRowWidget);
+    passRow->setContentsMargins(0, 0, 0, 0);
+    passRow->setSpacing(6);
+
+    loginPassEdit_ = new QLineEdit(passRowWidget);
+    loginPassEdit_->setObjectName(QStringLiteral("loginPassEdit"));
+    loginPassEdit_->setMinimumHeight(46);
+    loginPassEdit_->setEchoMode(QLineEdit::Password);
+    loginPassEdit_->setPlaceholderText(QStringLiteral("Password"));
+    connect(loginPassEdit_, &QLineEdit::returnPressed, this, &ControlDeckWidget::submitInlineLogin);
+    passRow->addWidget(loginPassEdit_, 1);
+
+    loginShowPassBtn_ = makeBarButton(QStringLiteral("Show"), passRowWidget, true);
+    loginShowPassBtn_->setMinimumHeight(46);
+    loginShowPassBtn_->setMinimumWidth(72);
+    connect(loginShowPassBtn_, &QAbstractButton::toggled, this, [this](bool visible) {
+        loginPassEdit_->setEchoMode(visible ? QLineEdit::Normal : QLineEdit::Password);
+        loginShowPassBtn_->setText(visible ? QStringLiteral("Hide") : QStringLiteral("Show"));
+    });
+    passRow->addWidget(loginShowPassBtn_);
+    form->addRow(makeFormFieldLabel(QStringLiteral("Password:"), page), passRowWidget);
+
+    outer->addLayout(form);
+
+    loginSaveCredsCheck_ = new QCheckBox(QStringLiteral("Save credentials for this server"), page);
+    loginSaveCredsCheck_->setFocusPolicy(Qt::NoFocus);
+    loginSaveCredsCheck_->setChecked(true);
+    loginSaveCredsCheck_->setMinimumHeight(40);
+    outer->addWidget(loginSaveCredsCheck_);
+
+    auto* btnRow = new QHBoxLayout();
+    btnRow->setSpacing(8);
+
+    auto* cancelBtn = makeBarButton(QStringLiteral("Cancel"), page);
+    cancelBtn->setMinimumHeight(48);
+    cancelBtn->setMinimumWidth(110);
+    connect(cancelBtn, &QPushButton::clicked, this, [this]() {
+        serverBodyStack_->setCurrentWidget(devicesPage_);
+    });
+    btnRow->addWidget(cancelBtn);
+
+    btnRow->addStretch(1);
+
+    auto* submitBtn = makeBarButton(QStringLiteral("Sign In"), page);
+    submitBtn->setObjectName(QStringLiteral("loginSubmitButton"));
+    submitBtn->setMinimumHeight(48);
+    submitBtn->setMinimumWidth(140);
+    submitBtn->setProperty("btnRole", QStringLiteral("accent"));
+    connect(submitBtn, &QPushButton::clicked, this, &ControlDeckWidget::submitInlineLogin);
+    btnRow->addWidget(submitBtn);
+
+    outer->addLayout(btnRow);
+    outer->addStretch(1);
+
+    scroll->setWidget(page);
+    return scroll;
+}
+
+QWidget* ControlDeckWidget::buildExtraAuthPage(QWidget* parent)
+{
+    auto* scroll = new QScrollArea(parent);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+
+    auto* page = new QWidget(scroll);
+    auto* outer = new QVBoxLayout(page);
+    outer->setContentsMargins(12, 8, 12, 8);
+    outer->setSpacing(10);
+
+    auto* titleLbl = new QLabel(QStringLiteral("Additional Verification Required"), page);
+    titleLbl->setStyleSheet(QStringLiteral("font-size: 16px; font-weight: 700; color: #ffffff;"));
+    outer->addWidget(titleLbl);
+
+    extraAuthMsgLabel_ = new QLabel(page);
+    extraAuthMsgLabel_->setWordWrap(true);
+    extraAuthMsgLabel_->setStyleSheet(QStringLiteral("color: #c7d4e8; font-size: 13px;"));
+    outer->addWidget(extraAuthMsgLabel_);
+
+    extraAuthForm_ = new QFormLayout();
+    extraAuthForm_->setSpacing(10);
+    outer->addLayout(extraAuthForm_);
+
+    auto* btnRow = new QHBoxLayout();
+    btnRow->setSpacing(8);
+
+    auto* cancelBtn = makeBarButton(QStringLiteral("Cancel"), page);
+    cancelBtn->setMinimumHeight(48);
+    cancelBtn->setMinimumWidth(110);
+    connect(cancelBtn, &QPushButton::clicked, this, [this]() {
+        serverBodyStack_->setCurrentWidget(devicesPage_);
+    });
+    btnRow->addWidget(cancelBtn);
+
+    btnRow->addStretch(1);
+
+    auto* submitBtn = makeBarButton(QStringLiteral("Submit"), page);
+    submitBtn->setMinimumHeight(48);
+    submitBtn->setMinimumWidth(140);
+    submitBtn->setProperty("btnRole", QStringLiteral("accent"));
+    connect(submitBtn, &QPushButton::clicked, this, &ControlDeckWidget::submitInlineAdditionalCredentials);
+    btnRow->addWidget(submitBtn);
+
+    outer->addLayout(btnRow);
+    outer->addStretch(1);
+
+    scroll->setWidget(page);
+    return scroll;
+}
+
+QWidget* ControlDeckWidget::buildTlsPage(QWidget* parent)
+{
+    auto* scroll = new QScrollArea(parent);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+
+    auto* page = new QWidget(scroll);
+    auto* outer = new QVBoxLayout(page);
+    outer->setContentsMargins(12, 8, 12, 8);
+    outer->setSpacing(10);
+
+    auto* titleLbl = new QLabel(QStringLiteral("TLS Certificate Verification"), page);
+    titleLbl->setStyleSheet(QStringLiteral("font-size: 16px; font-weight: 700; color: #ffffff;"));
+    outer->addWidget(titleLbl);
+
+    tlsHeadlineLabel_ = new QLabel(page);
+    tlsHeadlineLabel_->setWordWrap(true);
+    outer->addWidget(tlsHeadlineLabel_);
+
+    auto* fpLabel = makeFormFieldLabel(QStringLiteral("SHA-256 Fingerprint:"), page);
+    outer->addWidget(fpLabel);
+
+    tlsFingerprintEdit_ = new QLineEdit(page);
+    tlsFingerprintEdit_->setReadOnly(true);
+    tlsFingerprintEdit_->setMinimumHeight(46);
+    outer->addWidget(tlsFingerprintEdit_);
+
+    auto* btnRow = new QHBoxLayout();
+    btnRow->setSpacing(8);
+
+    auto* cancelBtn = makeBarButton(QStringLiteral("Cancel"), page);
+    cancelBtn->setMinimumHeight(48);
+    cancelBtn->setMinimumWidth(110);
+    connect(cancelBtn, &QPushButton::clicked, this, [this]() {
+        serverBodyStack_->setCurrentWidget(devicesPage_);
+    });
+    btnRow->addWidget(cancelBtn);
+
+    btnRow->addStretch(1);
+
+    auto* trustBtn = makeBarButton(QStringLiteral("Trust Certificate"), page);
+    trustBtn->setMinimumHeight(48);
+    trustBtn->setMinimumWidth(170);
+    trustBtn->setProperty("btnRole", QStringLiteral("accent"));
+    connect(trustBtn, &QPushButton::clicked, this, [this]() {
+        session_->trustCertificate(pendingTlsHostKey_, pendingTlsFingerprint_);
+        setServerNotice(QStringLiteral("Certificate trusted — connecting..."), false);
+        serverBodyStack_->setCurrentWidget(devicesPage_);
+        session_->retryAfterTlsTrust();
+    });
+    btnRow->addWidget(trustBtn);
+
+    outer->addLayout(btnRow);
+    outer->addStretch(1);
+
+    scroll->setWidget(page);
+    return scroll;
+}
+
+void ControlDeckWidget::setServerNotice(const QString& text, bool isError)
+{
+    if (serverNoticeLabel_ == nullptr) {
+        return;
+    }
+    if (text.trimmed().isEmpty()) {
+        serverNoticeLabel_->clear();
+        serverNoticeLabel_->hide();
+        return;
+    }
+    if (isError) {
+        serverNoticeLabel_->setStyleSheet(QStringLiteral(
+            "background-color: #3a1f24; color: #ffd4d8; border: 1px solid #8f3b43;"
+            "border-radius: 6px; padding: 6px 10px; font-size: 13px; font-weight: 600;"));
+    } else {
+        serverNoticeLabel_->setStyleSheet(QStringLiteral(
+            "background-color: #1c2638; color: #b9d2f7; border: 1px solid #354b70;"
+            "border-radius: 6px; padding: 6px 10px; font-size: 13px; font-weight: 600;"));
+    }
+    serverNoticeLabel_->setText(text);
+    serverNoticeLabel_->show();
 }
 
 void ControlDeckWidget::refreshServerList()
 {
-    if (serverList_ == nullptr) {
+    if (savedServersCombo_ == nullptr) {
         return;
     }
-    const int prevRow = serverList_->currentRow();
-    serverList_->clear();
-    for (const ServerProfile& profile : session_->profiles()) {
-        const QString title = profile.name.isEmpty() ? profile.baseUrl : profile.name;
-        const QString label = QStringLiteral("%1  (%2)").arg(title, profile.baseUrl);
-        serverList_->addItem(label);
+    const QSignalBlocker blocker(savedServersCombo_);
+    const QString prevSelectedId = savedServersCombo_->currentData().toString();
+    savedServersCombo_->clear();
+
+    const QVector<ServerProfile>& profiles = session_->profiles();
+    if (profiles.isEmpty()) {
+        savedServersCombo_->addItem(QStringLiteral("No saved servers"), QString());
+        if (forgetServerBtn_ != nullptr) {
+            forgetServerBtn_->setEnabled(false);
+        }
+        return;
     }
-    if (serverList_->count() > 0) {
-        serverList_->setCurrentRow(std::clamp(prevRow, 0, serverList_->count() - 1));
+
+    if (forgetServerBtn_ != nullptr) {
+        forgetServerBtn_->setEnabled(true);
     }
+
+    savedServersCombo_->addItem(
+        QStringLiteral("Saved (%1)...").arg(profiles.size()),
+        QString());
+
+    int selectIndex = 0;
+    const QString targetId = !session_->activeProfileId().isEmpty()
+        ? session_->activeProfileId()
+        : prevSelectedId;
+
+    for (int i = 0; i < profiles.size(); ++i) {
+        const ServerProfile& p = profiles.at(i);
+        QString label = p.name.isEmpty() ? p.baseUrl : p.name;
+        if (session_->hasSavedCredentials(p.id)) {
+            label += QStringLiteral(" ★");
+        }
+        savedServersCombo_->addItem(label, p.id);
+        if (!targetId.isEmpty() && p.id == targetId) {
+            selectIndex = i + 1;
+        }
+    }
+
+    savedServersCombo_->setCurrentIndex(selectIndex);
+    if (serverAddressEdit_ != nullptr && serverAddressEdit_->text().trimmed().isEmpty()) {
+        const int fallbackIdx = (selectIndex > 0) ? (selectIndex - 1) : 0;
+        if (fallbackIdx < profiles.size()) {
+            serverAddressEdit_->setText(profiles.at(fallbackIdx).baseUrl);
+        }
+    }
+}
+
+void ControlDeckWidget::connectFromAddressBar()
+{
+    if (serverAddressEdit_ == nullptr) {
+        return;
+    }
+    const QString raw = serverAddressEdit_->text().trimmed();
+    if (raw.isEmpty()) {
+        setServerNotice(QStringLiteral("Enter a Guacamole server address (e.g. 100.64.1.2:8080)."), true);
+        return;
+    }
+
+    const ServerProfile profile = session_->findOrCreateProfileForAddress(raw);
+    if (profile.id.isEmpty()) {
+        setServerNotice(QStringLiteral("Invalid server address: %1").arg(raw), true);
+        return;
+    }
+    session_->connectToServer(profile, false);
+}
+
+void ControlDeckWidget::forgetSelectedServer()
+{
+    QString profileId = savedServersCombo_ != nullptr
+        ? savedServersCombo_->currentData().toString()
+        : QString();
+
+    if (profileId.isEmpty() && serverAddressEdit_ != nullptr) {
+        const QString addr = serverAddressEdit_->text().trimmed();
+        for (const ServerProfile& p : session_->profiles()) {
+            if (p.baseUrl.compare(addr, Qt::CaseInsensitive) == 0
+                || p.name.compare(addr, Qt::CaseInsensitive) == 0) {
+                profileId = p.id;
+                break;
+            }
+        }
+    }
+
+    if (profileId.isEmpty()) {
+        profileId = session_->activeProfileId();
+    }
+    if (profileId.isEmpty()) {
+        return;
+    }
+
+    const bool removingActive = (profileId == session_->activeProfileId());
+    session_->removeProfile(profileId);
+    if (removingActive && connectionTree_ != nullptr) {
+        loadedConnections_.clear();
+        connectionTree_->clear();
+        if (devicesHintLabel_ != nullptr) {
+            devicesHintLabel_->show();
+        }
+    }
+    if (serverAddressEdit_ != nullptr) {
+        serverAddressEdit_->clear();
+    }
+    if (serverBodyStack_ != nullptr && devicesPage_ != nullptr) {
+        serverBodyStack_->setCurrentWidget(devicesPage_);
+    }
+    setServerNotice(QStringLiteral("Removed saved server and credentials."), false);
+}
+
+void ControlDeckWidget::reloginActiveServer()
+{
+    QString raw = serverAddressEdit_ != nullptr ? serverAddressEdit_->text().trimmed() : QString();
+    if (!raw.isEmpty()) {
+        const ServerProfile profile = session_->findOrCreateProfileForAddress(raw);
+        if (!profile.id.isEmpty()) {
+            session_->connectToServer(profile, true);
+            return;
+        }
+    }
+    const QString activeId = session_->activeProfileId();
+    for (const ServerProfile& p : session_->profiles()) {
+        if (p.id == activeId) {
+            session_->connectToServer(p, true);
+            return;
+        }
+    }
+    setServerNotice(QStringLiteral("Enter a server address first."), true);
 }
 
 void ControlDeckWidget::populateConnectionTree(const QVector<ConnectionGroupNode>& trees)
@@ -890,6 +1336,9 @@ void ControlDeckWidget::populateConnectionTree(const QVector<ConnectionGroupNode
         }
     }
 
+    if (devicesHintLabel_ != nullptr) {
+        devicesHintLabel_->setVisible(loadedConnections_.isEmpty());
+    }
     filterConnectionTree(treeSearchEdit_->text());
 }
 
@@ -924,6 +1373,7 @@ void ControlDeckWidget::connectSelectedItem()
 {
     QTreeWidgetItem* item = connectionTree_->currentItem();
     if (item == nullptr) {
+        setServerNotice(QStringLiteral("Tap a device in the list first."), true);
         return;
     }
     const int idx = item->data(0, Qt::UserRole).toInt();
@@ -941,187 +1391,181 @@ void ControlDeckWidget::connectSelectedItem()
     session_->connectToConnection(loadedConnections_.at(idx), pxSize, dpi);
 }
 
-void ControlDeckWidget::promptAddOrEditServer(const ServerProfile* existing)
+void ControlDeckWidget::showInlineLogin(
+    const ServerProfile& profile,
+    const QString& resolvedBaseUrl,
+    const QString& message)
 {
-    QDialog dlg(this);
-    dlg.setWindowTitle(existing != nullptr ? QStringLiteral("Edit Guacamole Server") : QStringLiteral("Add Guacamole Server"));
-    dlg.setMinimumWidth(460);
-    auto* form = new QFormLayout(&dlg);
+    pendingLoginProfile_ = profile;
+    pendingResolvedBaseUrl_ = resolvedBaseUrl;
 
-    auto* nameEdit = new QLineEdit(existing != nullptr ? existing->name : QString(), &dlg);
-    nameEdit->setMinimumHeight(42);
-    auto* urlEdit = new QLineEdit(existing != nullptr ? existing->baseUrl : QString(), &dlg);
-    urlEdit->setMinimumHeight(42);
-    urlEdit->setPlaceholderText(QStringLiteral("https://guac.example/guacamole"));
-    auto* userEdit = new QLineEdit(existing != nullptr ? existing->username : QString(), &dlg);
-    userEdit->setMinimumHeight(42);
+    const QString displayServer = profile.name.isEmpty() ? resolvedBaseUrl : profile.name;
+    loginTitleLabel_->setText(QStringLiteral("Sign in to %1").arg(displayServer));
 
-    form->addRow(QStringLiteral("Name:"), nameEdit);
-    form->addRow(QStringLiteral("Server URL:"), urlEdit);
-    form->addRow(QStringLiteral("Username:"), userEdit);
-
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
-    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-    form->addRow(buttons);
-
-    if (dlg.exec() != QDialog::Accepted) {
-        return;
+    if (!message.isEmpty()) {
+        loginMsgLabel_->setText(message);
+        loginMsgLabel_->show();
+    } else {
+        loginMsgLabel_->clear();
+        loginMsgLabel_->hide();
     }
 
-    const QString rawUrl = urlEdit->text().trimmed();
-    if (rawUrl.isEmpty()) {
-        return;
+    QString prefillUser = profile.username;
+    if (prefillUser.isEmpty()) {
+        if (const auto saved = session_->savedCredentials(profile.id)) {
+            prefillUser = saved->username;
+        }
     }
+    loginUserEdit_->setText(prefillUser);
+    loginPassEdit_->clear();
+    {
+        const QSignalBlocker blocker(loginShowPassBtn_);
+        loginShowPassBtn_->setChecked(false);
+        loginShowPassBtn_->setText(QStringLiteral("Show"));
+        loginPassEdit_->setEchoMode(QLineEdit::Password);
+    }
+    loginSaveCredsCheck_->setChecked(true);
 
-    ServerProfile profile;
-    profile.id = (existing != nullptr)
-        ? existing->id
-        : QUuid::createUuid().toString(QUuid::WithoutBraces);
-    profile.name = nameEdit->text().trimmed();
-    profile.baseUrl = rawUrl;
-    profile.username = userEdit->text().trimmed();
-    profile.rememberPassword = false;
-    profile.createdAtMs = (existing != nullptr)
-        ? existing->createdAtMs
-        : QDateTime::currentMSecsSinceEpoch();
+    setServerNotice(QString(), false);
+    if (tabs_ != nullptr) {
+        tabs_->setCurrentIndex(4);
+    }
+    serverBodyStack_->setCurrentWidget(loginPage_);
 
-    session_->addOrUpdateProfile(profile);
+    if (prefillUser.isEmpty()) {
+        loginUserEdit_->setFocus();
+    } else {
+        loginPassEdit_->setFocus();
+    }
 }
 
-void ControlDeckWidget::promptLoginForSelectedServer()
+void ControlDeckWidget::submitInlineLogin()
 {
-    const int row = serverList_->currentRow();
-    if (row < 0 || row >= session_->profiles().size()) {
-        return;
-    }
-    ServerProfile profile = session_->profiles().at(row);
+    const QString username = loginUserEdit_->text().trimmed();
+    const QString password = loginPassEdit_->text();
+    const bool saveCreds = loginSaveCredsCheck_->isChecked();
 
-    QDialog dlg(this);
-    dlg.setWindowTitle(QStringLiteral("Sign In — %1").arg(profile.name.isEmpty() ? profile.baseUrl : profile.name));
-    dlg.setMinimumWidth(460);
-    auto* form = new QFormLayout(&dlg);
-
-    auto* userEdit = new QLineEdit(profile.username, &dlg);
-    userEdit->setMinimumHeight(42);
-    auto* passEdit = new QLineEdit(&dlg);
-    passEdit->setMinimumHeight(42);
-    passEdit->setEchoMode(QLineEdit::Password);
-
-    form->addRow(QStringLiteral("Username:"), userEdit);
-    form->addRow(QStringLiteral("Password:"), passEdit);
-
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
-    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-    form->addRow(buttons);
-
-    if (dlg.exec() != QDialog::Accepted) {
-        return;
-    }
-
-    profile.username = userEdit->text().trimmed();
-    session_->addOrUpdateProfile(profile);
-
-    lastLoginProfileId_ = profile.id;
-    lastLoginPassword_ = passEdit->text();
+    pendingLoginProfile_.username = username;
     pendingLoginFields_ = {
-        {QStringLiteral("username"), profile.username},
-        {QStringLiteral("password"), lastLoginPassword_},
+        {QStringLiteral("username"), username},
+        {QStringLiteral("password"), password},
     };
-    session_->probeAndLogin(profile, lastLoginPassword_);
+
+    setServerNotice(QStringLiteral("Signing in..."), false);
+    serverBodyStack_->setCurrentWidget(devicesPage_);
+    session_->loginWithCredentials(
+        pendingLoginProfile_,
+        pendingResolvedBaseUrl_,
+        username,
+        password,
+        saveCreds);
 }
 
-void ControlDeckWidget::promptAdditionalCredentials(
+void ControlDeckWidget::showInlineAdditionalCredentials(
     const QString& baseUrl,
     const QVector<AuthField>& fields,
     const QString& message)
 {
-    QDialog dlg(this);
-    dlg.setWindowTitle(QStringLiteral("Additional Credentials Required"));
-    dlg.setMinimumWidth(460);
-    auto* layout = new QVBoxLayout(&dlg);
+    pendingExtraAuthBaseUrl_ = baseUrl;
+    extraAuthInputs_.clear();
 
-    if (!message.isEmpty()) {
-        auto* msgLbl = new QLabel(message, &dlg);
-        msgLbl->setWordWrap(true);
-        layout->addWidget(msgLbl);
+    if (pendingLoginFields_.isEmpty()) {
+        if (const auto saved = session_->savedCredentials(session_->activeProfileId())) {
+            pendingLoginFields_.insert(QStringLiteral("username"), saved->username);
+            pendingLoginFields_.insert(QStringLiteral("password"), saved->password);
+        }
     }
 
-    auto* form = new QFormLayout();
-    QMap<QString, QLineEdit*> inputs;
+    while (extraAuthForm_->rowCount() > 0) {
+        extraAuthForm_->removeRow(0);
+    }
+
+    if (!message.isEmpty()) {
+        extraAuthMsgLabel_->setText(message);
+        extraAuthMsgLabel_->show();
+    } else {
+        extraAuthMsgLabel_->clear();
+        extraAuthMsgLabel_->hide();
+    }
+
+    QLineEdit* firstInput = nullptr;
     for (const AuthField& field : fields) {
         if (field.extra.contains(QStringLiteral("secret"))) {
             const QString secret = field.extra.value(QStringLiteral("secret")).toString();
-            auto* secretLbl = new QLineEdit(secret, &dlg);
-            secretLbl->setMinimumHeight(42);
-            secretLbl->setReadOnly(true);
-            form->addRow(QStringLiteral("TOTP Enrolment Secret:"), secretLbl);
+            auto* secretEdit = new QLineEdit(secret, extraAuthPage_);
+            secretEdit->setMinimumHeight(44);
+            secretEdit->setReadOnly(true);
+            extraAuthForm_->addRow(
+                makeFormFieldLabel(QStringLiteral("TOTP Enrolment Secret:"), extraAuthPage_),
+                secretEdit);
         }
 
-        auto* edit = new QLineEdit(&dlg);
-        edit->setMinimumHeight(42);
-        if (field.type == QLatin1String("PASSWORD") || field.name.contains(QLatin1String("password"), Qt::CaseInsensitive)) {
+        auto* edit = new QLineEdit(extraAuthPage_);
+        edit->setMinimumHeight(46);
+        if (field.type == QLatin1String("PASSWORD")
+            || field.name.contains(QLatin1String("password"), Qt::CaseInsensitive)) {
             edit->setEchoMode(QLineEdit::Password);
         }
         if (pendingLoginFields_.contains(field.name) && field.type != QLatin1String("GUAC_TOTP_CODE")) {
             edit->setText(pendingLoginFields_.value(field.name));
         }
-        form->addRow(field.name + QLatin1Char(':'), edit);
-        inputs.insert(field.name, edit);
-    }
-    layout->addLayout(form);
-
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
-    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-    layout->addWidget(buttons);
-
-    if (dlg.exec() != QDialog::Accepted) {
-        return;
+        connect(edit, &QLineEdit::returnPressed, this, &ControlDeckWidget::submitInlineAdditionalCredentials);
+        extraAuthForm_->addRow(makeFormFieldLabel(field.name + QLatin1Char(':'), extraAuthPage_), edit);
+        extraAuthInputs_.insert(field.name, edit);
+        if (firstInput == nullptr) {
+            firstInput = edit;
+        }
     }
 
-    for (auto it = inputs.cbegin(); it != inputs.cend(); ++it) {
-        pendingLoginFields_.insert(it.key(), it.value()->text());
+    setServerNotice(QString(), false);
+    if (tabs_ != nullptr) {
+        tabs_->setCurrentIndex(4);
     }
-    session_->submitExtraAuthFields(baseUrl, pendingLoginFields_);
+    serverBodyStack_->setCurrentWidget(extraAuthPage_);
+    if (firstInput != nullptr) {
+        firstInput->setFocus();
+    }
 }
 
-void ControlDeckWidget::promptTrustCertificate(
+void ControlDeckWidget::submitInlineAdditionalCredentials()
+{
+    for (auto it = extraAuthInputs_.cbegin(); it != extraAuthInputs_.cend(); ++it) {
+        pendingLoginFields_.insert(it.key(), it.value()->text());
+    }
+    setServerNotice(QStringLiteral("Verifying credentials..."), false);
+    serverBodyStack_->setCurrentWidget(devicesPage_);
+    session_->submitExtraAuthFields(pendingExtraAuthBaseUrl_, pendingLoginFields_);
+}
+
+void ControlDeckWidget::showInlineTrustCertificate(
     const QString& hostKey,
     const QString& fingerprint,
     const QSslCertificate&,
     bool isMismatch)
 {
-    QMessageBox box(this);
-    box.setWindowTitle(QStringLiteral("TLS Certificate Verification"));
-    box.setIcon(isMismatch ? QMessageBox::Critical : QMessageBox::Warning);
+    pendingTlsHostKey_ = hostKey;
+    pendingTlsFingerprint_ = fingerprint;
 
     const QString headline = isMismatch
         ? QStringLiteral("WARNING: The certificate presented by %1 does NOT match your previously pinned certificate!").arg(hostKey)
         : QStringLiteral("The certificate presented by %1 is not trusted by the system CA store.").arg(hostKey);
-    box.setText(headline);
-    box.setInformativeText(QStringLiteral("SHA-256 Fingerprint:\n%1").arg(fingerprint));
+    tlsHeadlineLabel_->setText(headline);
+    tlsHeadlineLabel_->setStyleSheet(isMismatch
+            ? QStringLiteral("color: #ff9aa2; font-size: 14px; font-weight: 700;")
+            : QStringLiteral("color: #f3c46b; font-size: 14px; font-weight: 600;"));
+    tlsFingerprintEdit_->setText(fingerprint);
 
-    auto* trustBtn = box.addButton(QStringLiteral("Trust Certificate"), QMessageBox::AcceptRole);
-    box.addButton(QMessageBox::Cancel);
-    box.exec();
-
-    if (box.clickedButton() == trustBtn) {
-        session_->trustCertificate(hostKey, fingerprint);
-        for (const ServerProfile& p : session_->profiles()) {
-            if (p.id == lastLoginProfileId_) {
-                session_->probeAndLogin(p, lastLoginPassword_);
-                break;
-            }
-        }
+    setServerNotice(QString(), false);
+    if (tabs_ != nullptr) {
+        tabs_->setCurrentIndex(4);
     }
+    serverBodyStack_->setCurrentWidget(tlsPage_);
 }
 
 void ControlDeckWidget::promptRequiredParameters(const QStringList& names)
 {
     QDialog dlg(this);
-    dlg.setWindowTitle(QStringLiteral("Connection Credentials Required"));
+    dlg.setWindowTitle(QStringLiteral("Device Passcode Required"));
     dlg.setMinimumWidth(460);
     auto* form = new QFormLayout(&dlg);
     QMap<QString, QLineEdit*> edits;
@@ -1129,7 +1573,10 @@ void ControlDeckWidget::promptRequiredParameters(const QStringList& names)
     for (const QString& name : names) {
         auto* edit = new QLineEdit(&dlg);
         edit->setMinimumHeight(42);
-        if (name.contains(QLatin1String("password"), Qt::CaseInsensitive)) {
+        if (name.contains(QLatin1String("password"), Qt::CaseInsensitive)
+            || name.contains(QLatin1String("passphrase"), Qt::CaseInsensitive)
+            || name.contains(QLatin1String("pin"), Qt::CaseInsensitive)
+            || name.contains(QLatin1String("secret"), Qt::CaseInsensitive)) {
             edit->setEchoMode(QLineEdit::Password);
         }
         form->addRow(name + QLatin1Char(':'), edit);

@@ -5,7 +5,10 @@
 #include "ui/TrackpadWidget.h"
 #include "ui/ViewportModel.h"
 
+#include <QLineEdit>
+#include <QPushButton>
 #include <QSignalSpy>
+#include <QStackedWidget>
 #include <QStandardPaths>
 #include <QTabWidget>
 #include <QtTest/QTest>
@@ -229,6 +232,52 @@ private slots:
             ControlDeckWidget::SplitPaneKind::Keyboard);
         QCOMPARE(deck.leftSplitPane(), ControlDeckWidget::SplitPaneKind::Clipboard);
         QCOMPARE(deck.rightSplitPane(), ControlDeckWidget::SplitPaneKind::Keyboard);
+    }
+
+    void oskRelocationDecisionAndSimplifiedServersTab()
+    {
+        // Guard against initial zero/unseen window height before KWin places window.
+        QVERIFY(!DualScreenManager::shouldRelocateControlsForOsk(false, false, 100, 600, false, false));
+        QVERIFY(DualScreenManager::shouldRelocateControlsForOsk(true, false, 550, 600, true, false));
+        QVERIFY(DualScreenManager::shouldRelocateControlsForOsk(false, true, 550, 600, true, false));
+        // Geometry shrink hysteresis (< 55% enters, stays until >= 65%).
+        QVERIFY(DualScreenManager::shouldRelocateControlsForOsk(false, false, 200, 600, true, false));
+        QVERIFY(DualScreenManager::shouldRelocateControlsForOsk(false, false, 360, 600, true, true));
+        QVERIFY(!DualScreenManager::shouldRelocateControlsForOsk(false, false, 550, 600, true, true));
+
+        QStandardPaths::setTestModeEnabled(true);
+        SessionManager session;
+        ControlDeckWidget deck(&session, nullptr);
+
+        auto* addrEdit = deck.findChild<QLineEdit*>(QStringLiteral("serverAddressEdit"));
+        auto* bodyStack = deck.findChild<QStackedWidget*>(QStringLiteral("serverBodyStack"));
+        QVERIFY(addrEdit != nullptr);
+        QVERIFY(bodyStack != nullptr);
+        QCOMPARE(bodyStack->currentIndex(), 0);
+
+        ServerProfile srv;
+        srv.id = QStringLiteral("ui-srv-1");
+        srv.name = QStringLiteral("100.64.1.2:8080");
+        srv.baseUrl = QStringLiteral("http://100.64.1.2:8080/guacamole/");
+        srv.username = QStringLiteral("duo");
+        emit session.serverCredentialsRequired(srv, srv.baseUrl, {});
+        QCOMPARE(bodyStack->currentIndex(), 1);
+
+        auto* loginUser = deck.findChild<QLineEdit*>(QStringLiteral("loginUserEdit"));
+        QVERIFY(loginUser != nullptr);
+        QCOMPARE(loginUser->text(), QStringLiteral("duo"));
+
+        // LocalKeySink intercepts TouchKeyboardWidget events when installed.
+        QVector<KeyEvent> captured;
+        deck.setLocalKeySink([&captured](const QVector<KeyEvent>& evs) {
+            captured = evs;
+            return true;
+        });
+        auto* kb = deck.findChild<TouchKeyboardWidget*>();
+        QVERIFY(kb != nullptr);
+        const QVector<KeyEvent> k = kb->pressCharKey(U'a');
+        emit kb->keyEventsGenerated(k);
+        QCOMPARE(captured, k);
     }
 };
 

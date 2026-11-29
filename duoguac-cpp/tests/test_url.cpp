@@ -56,6 +56,34 @@ private slots:
             }));
     }
 
+    void buildsAutoProbeCandidatesForHttpAndHttps()
+    {
+        QCOMPARE(
+            autoProbeCandidates(QStringLiteral("100.64.1.2:8080")),
+            (QStringList{
+                QStringLiteral("https://100.64.1.2:8080/guacamole/"),
+                QStringLiteral("https://100.64.1.2:8080/"),
+                QStringLiteral("http://100.64.1.2:8080/guacamole/"),
+                QStringLiteral("http://100.64.1.2:8080/"),
+            }));
+
+        QCOMPARE(
+            autoProbeCandidates(QStringLiteral("http://100.64.1.2:8080")),
+            (QStringList{
+                QStringLiteral("http://100.64.1.2:8080/guacamole/"),
+                QStringLiteral("http://100.64.1.2:8080/"),
+                QStringLiteral("https://100.64.1.2:8080/guacamole/"),
+                QStringLiteral("https://100.64.1.2:8080/"),
+            }));
+
+        QCOMPARE(
+            autoProbeCandidates(QStringLiteral("https://guac.example:8443/guacamole")),
+            (QStringList{
+                QStringLiteral("https://guac.example:8443/guacamole/"),
+                QStringLiteral("http://guac.example:8443/guacamole/"),
+            }));
+    }
+
     void buildsRestAndWebSocketUrls()
     {
         QCOMPARE(

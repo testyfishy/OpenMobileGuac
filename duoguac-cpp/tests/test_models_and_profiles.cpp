@@ -1,6 +1,8 @@
+#include "core/CredentialStore.h"
 #include "core/GuacModels.h"
 #include "core/ProfileStore.h"
 
+#include <QFile>
 #include <QTemporaryDir>
 #include <QtTest/QTest>
 
@@ -156,6 +158,45 @@ private slots:
         QVector<ServerProfile> loaded;
         QVERIFY(ProfileStore::load(path, loaded));
         QCOMPARE(loaded, input);
+    }
+
+    void savesLoadsAndRemovesBackendCredentials()
+    {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString path = tempDir.filePath(QStringLiteral("nested/credentials.json"));
+
+        CredentialStore store;
+        QVERIFY(store.load(path));
+        QVERIFY(!store.contains(QStringLiteral("srv-1")));
+
+        store.set(QStringLiteral("srv-1"), SavedCredential{QStringLiteral("alice"), QStringLiteral("p@ss!123")});
+        store.set(QStringLiteral("srv-2"), SavedCredential{QStringLiteral("bob"), QStringLiteral("hunter2")});
+        QVERIFY(store.save(path));
+
+#ifdef Q_OS_UNIX
+        const QFileDevice::Permissions perms = QFile::permissions(path);
+        QVERIFY(perms.testFlag(QFileDevice::ReadOwner));
+        QVERIFY(perms.testFlag(QFileDevice::WriteOwner));
+        QVERIFY(!perms.testFlag(QFileDevice::ReadGroup));
+        QVERIFY(!perms.testFlag(QFileDevice::ReadOther));
+#endif
+
+        CredentialStore reloaded;
+        QVERIFY(reloaded.load(path));
+        QCOMPARE(reloaded.get(QStringLiteral("srv-1")),
+            (std::optional<SavedCredential>{SavedCredential{QStringLiteral("alice"), QStringLiteral("p@ss!123")}}));
+        QCOMPARE(reloaded.get(QStringLiteral("srv-2")),
+            (std::optional<SavedCredential>{SavedCredential{QStringLiteral("bob"), QStringLiteral("hunter2")}}));
+
+        reloaded.remove(QStringLiteral("srv-1"));
+        QVERIFY(!reloaded.contains(QStringLiteral("srv-1")));
+        QVERIFY(reloaded.save(path));
+
+        CredentialStore finalStore;
+        QVERIFY(finalStore.load(path));
+        QVERIFY(!finalStore.contains(QStringLiteral("srv-1")));
+        QVERIFY(finalStore.contains(QStringLiteral("srv-2")));
     }
 };
 

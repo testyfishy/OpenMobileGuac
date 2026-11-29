@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Installs idempotent KDE Plasma 6 KWin window rules so DuoGuac's top display
 # window stays borderless/fullscreen on screen 0 and the bottom control deck
-# stays borderless/fullscreen on screen 1.
+# stays maximized (keeping Plasma's bottom taskbar visible for duo-osk) on screen 1.
 
 KWRITE="${KWRITE_BIN:-$(command -v kwriteconfig6 || command -v kwriteconfig5 || true)}"
 if [[ -z "${KWRITE}" ]]; then
@@ -16,27 +16,60 @@ RULES_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/kwinrulesrc"
 TOP_RULE_ID="duo-guac-display"
 BOTTOM_RULE_ID="duo-guac-controls"
 
-write_window_rule() {
+write_top_rule() {
   local rule_id="$1"
   local description="$2"
   local title="$3"
   local screen_idx="$4"
 
   "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key Description "${description}"
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key wmclass "duoguac"
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key wmclasscomplete false
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key wmclassmatch 1
   "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key title "${title}"
-  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key titlematch 1
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key titlematch 2
   "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key types 1
-  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key typesrule 2
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key typesrule --delete || true
   "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key screen "${screen_idx}"
   "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key screenrule 2
   "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key fullscreen true
   "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key fullscreenrule 2
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key maximizehoriz --delete || true
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key maximizehorizrule --delete || true
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key maximizevert --delete || true
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key maximizevertrule --delete || true
   "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key noborder true
   "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key noborderrule 2
 }
 
-write_window_rule "${TOP_RULE_ID}" "DuoGuac Top Remote Display" "DuoGuac Display" 0
-write_window_rule "${BOTTOM_RULE_ID}" "DuoGuac Bottom Control Deck" "DuoGuac Controls" 1
+write_bottom_rule() {
+  local rule_id="$1"
+  local description="$2"
+  local title="$3"
+  local screen_idx="$4"
+
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key Description "${description}"
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key wmclass "duoguac"
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key wmclasscomplete false
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key wmclassmatch 1
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key title "${title}"
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key titlematch 2
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key types 1
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key typesrule --delete || true
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key screen "${screen_idx}"
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key screenrule 2
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key fullscreen false
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key fullscreenrule 2
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key maximizehoriz true
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key maximizehorizrule 2
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key maximizevert true
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key maximizevertrule 2
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key noborder true
+  "${KWRITE}" --file "${RULES_FILE}" --group "${rule_id}" --key noborderrule 2
+}
+
+write_top_rule "${TOP_RULE_ID}" "DuoGuac Top Remote Display" "DuoGuac Display" 0
+write_bottom_rule "${BOTTOM_RULE_ID}" "DuoGuac Bottom Control Deck" "DuoGuac Controls" 1
 
 EXISTING_RULES=""
 if [[ -n "${KREAD}" ]]; then
