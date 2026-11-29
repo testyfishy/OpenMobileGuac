@@ -36,8 +36,15 @@ ssh -o BatchMode=yes "${TARGET}" '
   set -euo pipefail
   mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
   install -m 0755 /tmp/duoguac.new "$HOME/.local/bin/duoguac"
-  install -m 0644 /tmp/duoguac.desktop.new "$HOME/.local/share/applications/duoguac.desktop"
+  sed "s|^Exec=.*|Exec=$HOME/.local/bin/duoguac|" /tmp/duoguac.desktop.new > "$HOME/.local/share/applications/duoguac.desktop"
+  chmod 0644 "$HOME/.local/share/applications/duoguac.desktop"
   rm -f /tmp/duoguac.new /tmp/duoguac.desktop.new
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+  fi
+  if command -v kbuildsycoca6 >/dev/null 2>&1; then
+    env LANG=C.UTF-8 DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" kbuildsycoca6 >/dev/null 2>&1 || true
+  fi
 '
 
 if [[ "${INSTALL_KWIN}" == "1" ]]; then
