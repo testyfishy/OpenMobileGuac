@@ -39,7 +39,7 @@ int main(int argc, char* argv[])
         QStringLiteral("name"));
     const QCommandLineOption tabOpt(
         QStringLiteral("tab"),
-        QStringLiteral("Initial bottom-screen tab (keyboard, trackpad, split, clipboard, servers)."),
+        QStringLiteral("Initial bottom-screen tab (keyboard, trackpad, split, clipboard, devices, settings[:server|trackpad|keyboard|voice])."),
         QStringLiteral("name"));
     const QCommandLineOption splitLeftOpt(
         QStringLiteral("split-left"),

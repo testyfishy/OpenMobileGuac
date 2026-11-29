@@ -7,8 +7,11 @@
 #include "ui/TouchKeyboardWidget.h"
 #include "ui/TrackpadWidget.h"
 #include "ui/ViewportModel.h"
+#include "ui/VisualToggleCard.h"
+#include "ui/VoiceDictator.h"
 
 #include <QApplication>
+#include <QFile>
 #include <QLineEdit>
 #include <QPointingDevice>
 #include <QPushButton>
@@ -18,8 +21,12 @@
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QTabWidget>
+#include <QTemporaryDir>
 #include <QTreeWidget>
+#include <QtEndian>
 #include <QtTest/QTest>
+
+#include <cstring>
 
 using namespace duoguac;
 
@@ -438,6 +445,171 @@ private slots:
         QVERIFY(cancelBtn2 != nullptr);
         cancelBtn2->click();
         QCoreApplication::processEvents();
+    }
+
+    void trackpadVisualSettingsAndSettingsPaneNavigation()
+    {
+        QStandardPaths::setTestModeEnabled(true);
+
+        // Trackpad defaults: decluttered (speed bar and scroll buttons hidden by default).
+        TrackpadWidget pad;
+        QVERIFY(!pad.isSpeedBarVisible());
+        QVERIFY(!pad.areScrollButtonsVisible());
+
+        QSignalSpy clickSpy(&pad, &TrackpadWidget::mouseClick);
+        QSignalSpy wheelSpy(&pad, &TrackpadWidget::wheelScroll);
+
+        // Gestures enabled by default.
+        pad.triggerTapGesture(1);
+        pad.triggerTapGesture(2);
+        QCOMPARE(clickSpy.count(), 2);
+        QCOMPARE(clickSpy.at(0).at(0).toInt(), 1);
+        QCOMPARE(clickSpy.at(1).at(0).toInt(), 4);
+
+        pad.triggerScrollDelta(30.0);
+        QCOMPARE(wheelSpy.count(), 1);
+        QCOMPARE(wheelSpy.at(0).at(0).toInt(), 1);
+
+        // Disable gestures, disable acceleration, enable natural scroll, show aux bars.
+        TrackpadSettings st = pad.settings();
+        st.sensitivity = 2.0;
+        st.pointerAcceleration = false;
+        st.tapToLeftClick = false;
+        st.twoFingerRightClick = false;
+        st.twoFingerScroll = false;
+        st.showSpeedBar = true;
+        st.showScrollButtons = true;
+        pad.applySettings(st);
+
+        QVERIFY(pad.isSpeedBarVisible());
+        QVERIFY(pad.areScrollButtonsVisible());
+        // Without acceleration, scaling is strictly linear (delta * sensitivity).
+        QCOMPARE(pad.scaleRelativeDelta(QPointF(10.0, -5.0)), QPointF(20.0, -10.0));
+
+        clickSpy.clear();
+        wheelSpy.clear();
+        pad.triggerTapGesture(1);
+        pad.triggerTapGesture(2);
+        pad.triggerScrollDelta(40.0);
+        QCOMPARE(clickSpy.count(), 0);
+        QCOMPARE(wheelSpy.count(), 0);
+
+        // Natural scroll inverts scroll direction.
+        st.twoFingerScroll = true;
+        st.naturalScroll = true;
+        pad.applySettings(st);
+        pad.triggerScrollDelta(35.0);
+        QCOMPARE(wheelSpy.count(), 1);
+        QCOMPARE(wheelSpy.at(0).at(0).toInt(), -1);
+
+        // Settings pane navigation & VisualToggleCard live sync into ControlDeckWidget.
+        SessionManager session;
+        ControlDeckWidget deck(&session, nullptr);
+        QVERIFY(!deck.isSettingsOpen());
+
+        deck.selectTabByName(QStringLiteral("devices"));
+        auto* tabs = deck.findChild<QTabWidget*>();
+        QVERIFY(tabs != nullptr);
+        QCOMPARE(tabs->currentIndex(), 4);
+        QCOMPARE(tabs->tabText(4), QStringLiteral("Devices"));
+
+        deck.selectTabByName(QStringLiteral("settings:trackpad"));
+        QVERIFY(deck.isSettingsOpen());
+
+        auto* showSpeedToggle = deck.findChild<VisualToggleCard*>(QStringLiteral("toggleShowSpeedBar"));
+        auto* showScrollToggle = deck.findChild<VisualToggleCard*>(QStringLiteral("toggleShowScrollButtons"));
+        auto* kbPreviewToggle = deck.findChild<VisualToggleCard*>(QStringLiteral("toggleKbPreview"));
+        QVERIFY(showSpeedToggle != nullptr);
+        QVERIFY(showScrollToggle != nullptr);
+        QVERIFY(kbPreviewToggle != nullptr);
+
+        showSpeedToggle->setChecked(true);
+        QVERIFY(deck.trackpadSettings().showSpeedBar);
+        showScrollToggle->setChecked(true);
+        QVERIFY(deck.trackpadSettings().showScrollButtons);
+
+        kbPreviewToggle->setChecked(false);
+        auto* kb = deck.findChild<TouchKeyboardWidget*>();
+        QVERIFY(kb != nullptr);
+        QVERIFY(!kb->isKeyPreviewEnabled());
+
+        auto* backBtn = deck.findChild<QPushButton*>(QStringLiteral("settingsBackButton"));
+        QVERIFY(backBtn != nullptr);
+        backBtn->click();
+        QVERIFY(!deck.isSettingsOpen());
+    }
+
+    void localVoiceDictatorWavRmsSanitizerAndMockFlow()
+    {
+        // 1) Pure C++ WAV generator & RMS level calculation.
+        QByteArray pcm(3200, '\0'); // 0.1s @ 16kHz mono s16
+        QCOMPARE(VoiceDictator::computeRmsLevel(pcm), 0.0f);
+
+        for (int i = 0; i < 1600; ++i) {
+            const int16_t sample = static_cast<int16_t>((i % 2 == 0) ? 12000 : -12000);
+            const int16_t le = qToLittleEndian(sample);
+            std::memcpy(pcm.data() + i * 2, &le, sizeof(le));
+        }
+        QVERIFY(VoiceDictator::computeRmsLevel(pcm) > 0.5f);
+
+        const QByteArray wav = VoiceDictator::buildWavFromPcm16(pcm, 16000, 1);
+        QCOMPARE(wav.size(), 44 + pcm.size());
+        QCOMPARE(wav.mid(0, 4), QByteArray("RIFF"));
+        QCOMPARE(wav.mid(8, 4), QByteArray("WAVE"));
+        QCOMPARE(wav.mid(36, 4), QByteArray("data"));
+
+        // 2) Whisper transcript sanitizer strips timestamps and silence/noise tokens.
+        QCOMPARE(
+            VoiceDictator::sanitizeTranscript(QStringLiteral(
+                "[00:00:00.000 --> 00:00:02.100]  Hello   Duo\n[BLANK_AUDIO] (silence)  world! ")),
+            QStringLiteral("Hello Duo world!"));
+        QCOMPARE(VoiceDictator::sanitizeTranscript(QStringLiteral(" [BLANK_AUDIO] \n(music)")), QString());
+
+        // 3) End-to-end async mock recorder -> WAV -> mock whisper-cli -> transcriptionReady.
+        QTemporaryDir tmpDir;
+        QVERIFY(tmpDir.isValid());
+
+        const QString fakeModel = tmpDir.filePath(QStringLiteral("ggml-tiny.en-q5_1.bin"));
+        {
+            QFile mf(fakeModel);
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write("dummy-model");
+        }
+
+        const QString mockRec = tmpDir.filePath(QStringLiteral("mock_rec.sh"));
+        {
+            QFile rf(mockRec);
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write("#!/bin/sh\nhead -c 6400 /dev/zero\nsleep 2\n");
+            rf.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+
+        const QString mockWhisper = tmpDir.filePath(QStringLiteral("mock_whisper.sh"));
+        {
+            QFile wf(mockWhisper);
+            QVERIFY(wf.open(QIODevice::WriteOnly));
+            wf.write("#!/bin/sh\necho \"[00:00:00.000 --> 00:00:01.000] open terminal now\"\n");
+            wf.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+
+        VoiceDictator dictator;
+        dictator.setRecorderOverride(mockRec, {});
+        dictator.setWhisperBinaryOverride(mockWhisper);
+        dictator.setModelPathOverride(fakeModel);
+        QVERIFY(dictator.isReady());
+
+        QSignalSpy transcriptSpy(&dictator, &VoiceDictator::transcriptionReady);
+        QSignalSpy errorSpy(&dictator, &VoiceDictator::errorOccurred);
+
+        dictator.startRecording();
+        QCOMPARE(dictator.state(), VoiceDictator::State::Recording);
+        QTest::qWait(120);
+        dictator.stopAndTranscribe();
+
+        QTRY_COMPARE_WITH_TIMEOUT(transcriptSpy.count(), 1, 4000);
+        QCOMPARE(errorSpy.count(), 0);
+        QCOMPARE(transcriptSpy.at(0).at(0).toString(), QStringLiteral("open terminal now"));
+        QCOMPARE(dictator.state(), VoiceDictator::State::Idle);
     }
 };
 

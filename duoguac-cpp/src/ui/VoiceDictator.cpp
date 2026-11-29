@@ -1,0 +1,617 @@
+#include "ui/VoiceDictator.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QRegularExpression>
+#include <QStandardPaths>
+#include <QThread>
+#include <QtEndian>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace duoguac {
+
+namespace {
+
+constexpr uint32_t kSampleRate = 16000;
+constexpr uint16_t kChannels = 1;
+constexpr uint16_t kBitsPerSample = 16;
+constexpr qsizetype kBytesPerSecond = kSampleRate * kChannels * (kBitsPerSample / 8);
+constexpr qsizetype kMinPcmBytes = kBytesPerSecond / 10; // 100 ms
+constexpr qsizetype kMaxPcmBytes = kBytesPerSecond * 60; // 60 seconds
+constexpr int kMaxRecordMs = 60000;
+constexpr int kTranscribeTimeoutMs = 45000;
+
+void appendLe16(QByteArray& out, uint16_t value)
+{
+    const uint16_t le = qToLittleEndian(value);
+    out.append(reinterpret_cast<const char*>(&le), sizeof(le));
+}
+
+void appendLe32(QByteArray& out, uint32_t value)
+{
+    const uint32_t le = qToLittleEndian(value);
+    out.append(reinterpret_cast<const char*>(&le), sizeof(le));
+}
+
+int modelPriorityRank(const QString& fileName)
+{
+    const QString lower = fileName.toLower();
+    if (lower.contains(QLatin1String("base.en-q5"))) {
+        return 0;
+    }
+    if (lower.contains(QLatin1String("base.en"))) {
+        return 1;
+    }
+    if (lower.contains(QLatin1String("tiny.en-q5"))) {
+        return 2;
+    }
+    if (lower.contains(QLatin1String("tiny.en"))) {
+        return 3;
+    }
+    if (lower.contains(QLatin1String("small.en-q5"))) {
+        return 4;
+    }
+    if (lower.contains(QLatin1String("base"))) {
+        return 5;
+    }
+    if (lower.contains(QLatin1String("tiny"))) {
+        return 6;
+    }
+    return 10;
+}
+
+} // namespace
+
+VoiceDictator::VoiceDictator(QObject* parent)
+    : QObject(parent)
+{
+    const int ideal = QThread::idealThreadCount();
+    if (ideal >= 2) {
+        threadCount_ = std::clamp(ideal / 2, 2, 6);
+    }
+
+    maxRecordTimer_.setSingleShot(true);
+    connect(&maxRecordTimer_, &QTimer::timeout, this, [this]() {
+        if (state_ == State::Recording) {
+            stopAndTranscribe();
+        }
+    });
+
+    transcribeTimeoutTimer_.setSingleShot(true);
+    connect(&transcribeTimeoutTimer_, &QTimer::timeout, this, [this]() {
+        if (state_ == State::Transcribing) {
+            cancel();
+            emit errorOccurred(QStringLiteral("Voice transcription timed out."));
+        }
+    });
+}
+
+VoiceDictator::~VoiceDictator()
+{
+    cancelInternal(false);
+}
+
+QByteArray VoiceDictator::buildWavFromPcm16(
+    const QByteArray& pcm,
+    uint32_t sampleRate,
+    uint16_t channels)
+{
+    const uint16_t bitsPerSample = 16;
+    const uint16_t blockAlign = static_cast<uint16_t>(channels * (bitsPerSample / 8));
+    const uint32_t byteRate = sampleRate * blockAlign;
+    const uint32_t dataBytes = static_cast<uint32_t>(pcm.size() - (pcm.size() % blockAlign));
+    const uint32_t riffSize = 36u + dataBytes;
+
+    QByteArray wav;
+    wav.reserve(44 + static_cast<qsizetype>(dataBytes));
+    wav.append("RIFF", 4);
+    appendLe32(wav, riffSize);
+    wav.append("WAVE", 4);
+
+    wav.append("fmt ", 4);
+    appendLe32(wav, 16u);
+    appendLe16(wav, 1u); // PCM
+    appendLe16(wav, channels);
+    appendLe32(wav, sampleRate);
+    appendLe32(wav, byteRate);
+    appendLe16(wav, blockAlign);
+    appendLe16(wav, bitsPerSample);
+
+    wav.append("data", 4);
+    appendLe32(wav, dataBytes);
+    if (dataBytes > 0) {
+        wav.append(pcm.constData(), static_cast<qsizetype>(dataBytes));
+    }
+    return wav;
+}
+
+float VoiceDictator::computeRmsLevel(const QByteArray& pcm16Chunk)
+{
+    const qsizetype sampleCount = pcm16Chunk.size() / 2;
+    if (sampleCount <= 0) {
+        return 0.0f;
+    }
+    double sumSq = 0.0;
+    const char* raw = pcm16Chunk.constData();
+    for (qsizetype i = 0; i < sampleCount; ++i) {
+        int16_t s = 0;
+        std::memcpy(&s, raw + i * 2, sizeof(s));
+        const double norm = static_cast<double>(qFromLittleEndian(s)) / 32768.0;
+        sumSq += norm * norm;
+    }
+    const double rms = std::sqrt(sumSq / static_cast<double>(sampleCount));
+    // Boost perceptual microphone scale slightly so normal speech fills 0.25..0.95.
+    return static_cast<float>(std::clamp(rms * 4.5, 0.0, 1.0));
+}
+
+QString VoiceDictator::sanitizeTranscript(const QString& rawOutput)
+{
+    QString text = rawOutput;
+    // Remove whisper timestamp prefixes if present: [00:00:00.000 --> 00:00:02.000]
+    static const QRegularExpression tsRe(
+        QStringLiteral(R"(\[\d{2}:\d{2}:\d{2}\.\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}\.\d{3}\])"));
+    text.remove(tsRe);
+
+    // Remove bracketed or parenthesized non-speech tags like [BLANK_AUDIO], (silence), [Music]
+    static const QRegularExpression bracketTagRe(
+        QStringLiteral(R"(\[(?:BLANK_AUDIO|INAUDIBLE|SILENCE|NOISE|MUSIC|APPLAUSE|LAUGHTER|[^\]]*silence[^\]]*)\])"),
+        QRegularExpression::CaseInsensitiveOption);
+    text.remove(bracketTagRe);
+
+    static const QRegularExpression parenTagRe(
+        QStringLiteral(R"(\((?:blank audio|inaudible|silence|noise|music|applause|laughter|sighs|clears throat)\))"),
+        QRegularExpression::CaseInsensitiveOption);
+    text.remove(parenTagRe);
+
+    // Collapse newlines & repeated spaces into clean single-line text.
+    static const QRegularExpression wsRe(QStringLiteral(R"(\s+)"));
+    text.replace(wsRe, QStringLiteral(" "));
+    return text.trimmed();
+}
+
+QString VoiceDictator::findWhisperBinary()
+{
+    const QString home = QDir::homePath();
+    const QStringList candidates = {
+        home + QStringLiteral("/.local/bin/whisper-cli"),
+        QStringLiteral("/usr/local/bin/whisper-cli"),
+        QStringLiteral("/usr/bin/whisper-cli"),
+        home + QStringLiteral("/.local/bin/whisper-cpp"),
+        QStringLiteral("/usr/local/bin/whisper-cpp"),
+    };
+    for (const QString& path : candidates) {
+        const QFileInfo fi(path);
+        if (fi.exists() && fi.isExecutable()) {
+            return fi.absoluteFilePath();
+        }
+    }
+    QString found = QStandardPaths::findExecutable(QStringLiteral("whisper-cli"));
+    if (!found.isEmpty()) {
+        return found;
+    }
+    return QStandardPaths::findExecutable(QStringLiteral("whisper-cpp"));
+}
+
+QStringList VoiceDictator::findAvailableModels()
+{
+    const QString home = QDir::homePath();
+    const QStringList dirs = {
+        home + QStringLiteral("/.local/share/DuoGuac/models"),
+        QStringLiteral("/usr/local/share/DuoGuac/models"),
+        QStringLiteral("/usr/share/whisper.cpp"),
+        home + QStringLiteral("/.cache/whisper"),
+    };
+
+    QStringList models;
+    for (const QString& dirPath : dirs) {
+        const QDir dir(dirPath);
+        if (!dir.exists()) {
+            continue;
+        }
+        const QStringList entries = dir.entryList({QStringLiteral("ggml-*.bin")}, QDir::Files | QDir::Readable);
+        for (const QString& entry : entries) {
+            const QString fullPath = dir.absoluteFilePath(entry);
+            if (!models.contains(fullPath)) {
+                models.append(fullPath);
+            }
+        }
+    }
+
+    std::sort(models.begin(), models.end(), [](const QString& a, const QString& b) {
+        const QString fa = QFileInfo(a).fileName();
+        const QString fb = QFileInfo(b).fileName();
+        const int ra = modelPriorityRank(fa);
+        const int rb = modelPriorityRank(fb);
+        if (ra != rb) {
+            return ra < rb;
+        }
+        return fa < fb;
+    });
+    return models;
+}
+
+QString VoiceDictator::findRecorderBinary()
+{
+    QString pw = QStandardPaths::findExecutable(QStringLiteral("pw-record"));
+    if (!pw.isEmpty()) {
+        return pw;
+    }
+    return QStandardPaths::findExecutable(QStringLiteral("arecord"));
+}
+
+QString VoiceDictator::resolvedWhisperBinary() const
+{
+    if (!whisperBinaryOverride_.trimmed().isEmpty()) {
+        return whisperBinaryOverride_.trimmed();
+    }
+    return findWhisperBinary();
+}
+
+QString VoiceDictator::resolvedModelPath() const
+{
+    if (!modelPathOverride_.trimmed().isEmpty()) {
+        return modelPathOverride_.trimmed();
+    }
+    const QStringList models = findAvailableModels();
+    return models.isEmpty() ? QString() : models.first();
+}
+
+QString VoiceDictator::resolvedRecorderBinary() const
+{
+    if (!recorderProgramOverride_.trimmed().isEmpty()) {
+        return recorderProgramOverride_.trimmed();
+    }
+    return findRecorderBinary();
+}
+
+bool VoiceDictator::isReady() const
+{
+    return !resolvedWhisperBinary().isEmpty()
+        && !resolvedModelPath().isEmpty()
+        && !resolvedRecorderBinary().isEmpty();
+}
+
+QString VoiceDictator::statusSummary() const
+{
+    const QString bin = resolvedWhisperBinary();
+    const QString model = resolvedModelPath();
+    const QString rec = resolvedRecorderBinary();
+    if (rec.isEmpty()) {
+        return QStringLiteral("No audio recorder (pw-record / arecord) found");
+    }
+    if (bin.isEmpty()) {
+        return QStringLiteral("whisper-cli not installed (~/.local/bin/whisper-cli)");
+    }
+    if (model.isEmpty()) {
+        return QStringLiteral("No whisper model in ~/.local/share/DuoGuac/models/");
+    }
+    return QStringLiteral("Ready • %1").arg(QFileInfo(model).fileName());
+}
+
+void VoiceDictator::setWhisperBinaryOverride(const QString& path)
+{
+    whisperBinaryOverride_ = path.trimmed();
+}
+
+void VoiceDictator::setModelPathOverride(const QString& path)
+{
+    modelPathOverride_ = path.trimmed();
+}
+
+void VoiceDictator::setRecorderOverride(const QString& program, const QStringList& args)
+{
+    recorderProgramOverride_ = program.trimmed();
+    recorderArgsOverride_ = args;
+}
+
+void VoiceDictator::setThreadCount(int threads)
+{
+    threadCount_ = std::clamp(threads, 1, 8);
+}
+
+void VoiceDictator::toggleRecording()
+{
+    switch (state_) {
+    case State::Idle:
+        startRecording();
+        break;
+    case State::Recording:
+        stopAndTranscribe();
+        break;
+    case State::Transcribing:
+        cancel();
+        break;
+    }
+}
+
+void VoiceDictator::startRecording()
+{
+    if (state_ != State::Idle) {
+        return;
+    }
+
+    const QString recBin = resolvedRecorderBinary();
+    if (recBin.isEmpty()) {
+        emit errorOccurred(QStringLiteral("No microphone recorder found (install pipewire or alsa-utils)."));
+        return;
+    }
+    const QString whisperBin = resolvedWhisperBinary();
+    if (whisperBin.isEmpty()) {
+        emit errorOccurred(QStringLiteral("Local C++ whisper-cli not found in ~/.local/bin/."));
+        return;
+    }
+    const QString modelPath = resolvedModelPath();
+    if (modelPath.isEmpty()) {
+        emit errorOccurred(QStringLiteral("No offline Whisper model found in ~/.local/share/DuoGuac/models/."));
+        return;
+    }
+
+    pcmBuffer_.clear();
+    pcmBuffer_.reserve(kBytesPerSecond * 6);
+
+    recorderProc_ = new QProcess(this);
+    QProcess* proc = recorderProc_;
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc]() {
+        if (proc != recorderProc_ || state_ != State::Recording) {
+            return;
+        }
+        const QByteArray chunk = proc->readAllStandardOutput();
+        if (chunk.isEmpty()) {
+            return;
+        }
+        const qsizetype room = kMaxPcmBytes - pcmBuffer_.size();
+        if (room > 0) {
+            pcmBuffer_.append(chunk.constData(), std::min(room, chunk.size()));
+        }
+        emit inputLevelChanged(computeRmsLevel(chunk));
+        if (pcmBuffer_.size() >= kMaxPcmBytes) {
+            stopAndTranscribe();
+        }
+    });
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+        if (proc != recorderProc_ || state_ != State::Recording) {
+            return;
+        }
+        const QString msg = QStringLiteral("Mic capture error: %1").arg(proc->errorString());
+        cancel();
+        emit errorOccurred(msg);
+    });
+
+    QStringList args;
+    if (!recorderProgramOverride_.isEmpty()) {
+        args = recorderArgsOverride_;
+    } else if (QFileInfo(recBin).fileName().contains(QLatin1String("pw-record"))) {
+        args = {
+            QStringLiteral("--raw"),
+            QStringLiteral("--rate=16000"),
+            QStringLiteral("--channels=1"),
+            QStringLiteral("--format=s16"),
+            QStringLiteral("-"),
+        };
+    } else {
+        args = {
+            QStringLiteral("-q"),
+            QStringLiteral("-f"),
+            QStringLiteral("S16_LE"),
+            QStringLiteral("-r"),
+            QStringLiteral("16000"),
+            QStringLiteral("-c"),
+            QStringLiteral("1"),
+            QStringLiteral("-t"),
+            QStringLiteral("raw"),
+        };
+    }
+
+    proc->start(recBin, args, QIODevice::ReadOnly);
+    if (!proc->waitForStarted(1500)) {
+        const QString err = proc->errorString();
+        proc->deleteLater();
+        recorderProc_ = nullptr;
+        emit errorOccurred(QStringLiteral("Failed to start microphone recorder: %1").arg(err));
+        return;
+    }
+
+    maxRecordTimer_.start(kMaxRecordMs);
+    setState(State::Recording, QStringLiteral("Listening... tap to stop & send"));
+}
+
+void VoiceDictator::stopAndTranscribe()
+{
+    if (state_ != State::Recording) {
+        return;
+    }
+    maxRecordTimer_.stop();
+
+    if (recorderProc_ != nullptr) {
+        QProcess* proc = recorderProc_;
+        recorderProc_ = nullptr;
+        proc->disconnect(this);
+        if (proc->state() != QProcess::NotRunning) {
+            proc->terminate();
+            if (!proc->waitForFinished(400)) {
+                proc->kill();
+                proc->waitForFinished(300);
+            }
+        }
+        const QByteArray tail = proc->readAllStandardOutput();
+        if (!tail.isEmpty() && pcmBuffer_.size() < kMaxPcmBytes) {
+            const qsizetype room = kMaxPcmBytes - pcmBuffer_.size();
+            pcmBuffer_.append(tail.constData(), std::min(room, tail.size()));
+        }
+        proc->deleteLater();
+    }
+
+    emit inputLevelChanged(0.0f);
+
+    if (pcmBuffer_.size() < kMinPcmBytes) {
+        pcmBuffer_.clear();
+        setState(State::Idle, QStringLiteral("Tap mic to dictate"));
+        emit errorOccurred(QStringLiteral("Recording was too short — speak for a moment before stopping."));
+        return;
+    }
+
+    const QByteArray wavData = buildWavFromPcm16(pcmBuffer_, kSampleRate, kChannels);
+    pcmBuffer_.clear();
+
+    cleanupTempWav();
+    ++wavSeq_;
+    const QString wavPath = QDir::tempPath()
+        + QStringLiteral("/duoguac_voice_%1_%2.wav")
+              .arg(QCoreApplication::applicationPid())
+              .arg(wavSeq_);
+
+    QFile wavFile(wavPath);
+    if (!wavFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        setState(State::Idle, QStringLiteral("Tap mic to dictate"));
+        emit errorOccurred(QStringLiteral("Unable to write temporary audio buffer."));
+        return;
+    }
+    wavFile.write(wavData);
+    wavFile.close();
+    activeWavPath_ = wavPath;
+
+    launchTranscription(wavPath);
+}
+
+void VoiceDictator::launchTranscription(const QString& wavPath)
+{
+    const QString whisperBin = resolvedWhisperBinary();
+    const QString modelPath = resolvedModelPath();
+    if (whisperBin.isEmpty() || modelPath.isEmpty()) {
+        cleanupTempWav();
+        setState(State::Idle, QStringLiteral("Tap mic to dictate"));
+        emit errorOccurred(QStringLiteral("Local whisper.cpp engine or model unavailable."));
+        return;
+    }
+
+    setState(State::Transcribing, QStringLiteral("Transcribing locally..."));
+    transcribeTimeoutTimer_.start(kTranscribeTimeoutMs);
+
+    whisperProc_ = new QProcess(this);
+    QProcess* proc = whisperProc_;
+
+    connect(
+        proc,
+        QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+        this,
+        [this, proc](int exitCode, QProcess::ExitStatus exitStatus) {
+            if (proc != whisperProc_) {
+                proc->deleteLater();
+                return;
+            }
+            transcribeTimeoutTimer_.stop();
+            whisperProc_ = nullptr;
+            const QString rawStdout = QString::fromUtf8(proc->readAllStandardOutput());
+            const QString rawStderr = QString::fromUtf8(proc->readAllStandardError()).trimmed();
+            proc->deleteLater();
+            cleanupTempWav();
+
+            setState(State::Idle, QStringLiteral("Tap mic to dictate"));
+            if (exitStatus != QProcess::NormalExit || exitCode != 0) {
+                const QString detail = rawStderr.isEmpty()
+                    ? QStringLiteral("exit code %1").arg(exitCode)
+                    : rawStderr.left(140);
+                emit errorOccurred(QStringLiteral("Local STT failed: %1").arg(detail));
+                return;
+            }
+
+            const QString cleaned = sanitizeTranscript(rawStdout);
+            if (cleaned.isEmpty()) {
+                emit errorOccurred(QStringLiteral("No speech detected."));
+                return;
+            }
+            emit transcriptionReady(cleaned);
+        });
+
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+        if (proc != whisperProc_) {
+            return;
+        }
+        const QString err = proc->errorString();
+        transcribeTimeoutTimer_.stop();
+        whisperProc_ = nullptr;
+        proc->deleteLater();
+        cleanupTempWav();
+        setState(State::Idle, QStringLiteral("Tap mic to dictate"));
+        emit errorOccurred(QStringLiteral("Unable to run whisper-cli: %1").arg(err));
+    });
+
+    const QStringList args = {
+        QStringLiteral("-m"),
+        modelPath,
+        QStringLiteral("-f"),
+        wavPath,
+        QStringLiteral("-l"),
+        QStringLiteral("en"),
+        QStringLiteral("-t"),
+        QString::number(threadCount_),
+        QStringLiteral("--no-timestamps"),
+        QStringLiteral("--no-prints"),
+    };
+    proc->start(whisperBin, args, QIODevice::ReadOnly);
+}
+
+void VoiceDictator::cancel()
+{
+    cancelInternal(true);
+}
+
+void VoiceDictator::cancelInternal(bool emitSignals)
+{
+    maxRecordTimer_.stop();
+    transcribeTimeoutTimer_.stop();
+
+    if (recorderProc_ != nullptr) {
+        QProcess* proc = recorderProc_;
+        recorderProc_ = nullptr;
+        proc->disconnect(this);
+        if (proc->state() != QProcess::NotRunning) {
+            proc->kill();
+            proc->waitForFinished(300);
+        }
+        proc->deleteLater();
+    }
+
+    if (whisperProc_ != nullptr) {
+        QProcess* proc = whisperProc_;
+        whisperProc_ = nullptr;
+        proc->disconnect(this);
+        if (proc->state() != QProcess::NotRunning) {
+            proc->kill();
+            proc->waitForFinished(300);
+        }
+        proc->deleteLater();
+    }
+
+    pcmBuffer_.clear();
+    cleanupTempWav();
+    if (emitSignals) {
+        emit inputLevelChanged(0.0f);
+        if (state_ != State::Idle) {
+            setState(State::Idle, QStringLiteral("Tap mic to dictate"));
+        }
+    } else {
+        state_ = State::Idle;
+    }
+}
+
+void VoiceDictator::setState(State next, const QString& statusText)
+{
+    state_ = next;
+    emit stateChanged(state_, statusText);
+}
+
+void VoiceDictator::cleanupTempWav()
+{
+    if (!activeWavPath_.isEmpty()) {
+        QFile::remove(activeWavPath_);
+        activeWavPath_.clear();
+    }
+}
+
+} // namespace duoguac

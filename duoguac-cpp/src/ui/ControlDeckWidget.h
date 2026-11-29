@@ -3,6 +3,8 @@
 #include "core/GuacModels.h"
 #include "ui/SessionManager.h"
 #include "ui/TouchKeyboardWidget.h"
+#include "ui/TrackpadWidget.h"
+#include "ui/VoiceDictator.h"
 
 #include <QElapsedTimer>
 #include <QMap>
@@ -21,7 +23,9 @@ class QComboBox;
 class QFormLayout;
 class QLabel;
 class QLineEdit;
+class QProgressBar;
 class QPushButton;
+class QSlider;
 class QSplitter;
 class QStackedWidget;
 class QTabWidget;
@@ -31,15 +35,15 @@ class QTreeWidgetItem;
 namespace duoguac {
 
 class RemoteDisplayWidget;
-class TouchKeyboardWidget;
-class TrackpadWidget;
+class VisualToggleCard;
 
 /**
  * Persistent bottom-screen cockpit for DuoLinux / KDE Plasma.
  *
  * Hosts top quick-view controls, persistent touchscreen QWERTY keyboard,
- * relative trackpad, split mode, clipboard/macro editor, and a streamlined
- * Servers tab with inline login, 2FA, TLS verification, and device list.
+ * decluttered relative trackpad, customizable split mode (with Macros + local
+ * C++ voice dictation), clipboard editor, clean Devices tab, and a dedicated
+ * Settings pane with visual gesture/feature toggles.
  */
 class ControlDeckWidget : public QWidget {
     Q_OBJECT
@@ -50,6 +54,13 @@ public:
         Trackpad,
         Macros,
         Clipboard,
+    };
+
+    enum class SettingsSection {
+        Server = 0,
+        Trackpad = 1,
+        Keyboard = 2,
+        Voice = 3,
     };
 
     using ScreenInfoProvider = std::function<std::pair<QSize, int>()>;
@@ -65,7 +76,14 @@ public:
     void setLocalKeySink(LocalKeySink sink);
     void setExternalRequiredPromptHandled(bool handled);
     void selectTabByName(const QString& tabName);
+    void openSettings(SettingsSection section = SettingsSection::Server);
+    void closeSettings();
+    [[nodiscard]] bool isSettingsOpen() const noexcept;
     void setSplitPanes(SplitPaneKind left, SplitPaneKind right);
+
+    [[nodiscard]] TrackpadSettings trackpadSettings() const noexcept { return trackpadSettings_; }
+    void setTrackpadSettings(const TrackpadSettings& settings);
+    [[nodiscard]] VoiceDictator* voiceDictator() const noexcept { return voiceDictator_; }
 
     [[nodiscard]] SplitPaneKind leftSplitPane() const noexcept { return splitLeftKind_; }
     [[nodiscard]] SplitPaneKind rightSplitPane() const noexcept { return splitRightKind_; }
@@ -76,23 +94,44 @@ signals:
     void quitRequested();
 
 private:
+    struct VoiceUiBinding {
+        QPointer<QPushButton> button;
+        QPointer<QProgressBar> levelBar;
+        QPointer<QLabel> statusLabel;
+    };
+
     void buildUi();
     QWidget* buildTopBar();
     QWidget* buildSplitTab();
     QWidget* buildClipboardTab();
-    QWidget* buildServersTab();
+    QWidget* buildDevicesTab();
     QWidget* buildDevicesPage(QWidget* parent);
     QWidget* buildLoginPage(QWidget* parent);
     QWidget* buildExtraAuthPage(QWidget* parent);
     QWidget* buildTlsPage(QWidget* parent);
+
+    QWidget* buildSettingsPane();
+    QWidget* buildServerSettingsPage(QWidget* parent);
+    QWidget* buildTrackpadSettingsPage(QWidget* parent);
+    QWidget* buildKeyboardSettingsPage(QWidget* parent);
+    QWidget* buildVoiceSettingsPage(QWidget* parent);
+    QWidget* buildVoiceDictationBar(QWidget* parent, bool compact);
 
     QWidget* createSplitModule(SplitPaneKind kind, QWidget* parent);
     void rebuildSplitSide(bool isLeft, SplitPaneKind kind);
     void applyDefaultSplitSizes();
     void swapSplitSides();
     void cycleFitMode();
-    void loadSplitPreferences();
+
+    void loadPreferences();
     void saveSplitPreferences() const;
+    void saveTrackpadSettings() const;
+    void saveKeyboardSettings() const;
+    void saveVoiceSettings() const;
+    void applyTrackpadSettingsToAll();
+    void applyKeyboardSettingsToAll();
+    void syncTrackpadSettingsControls();
+
     void wireKeyboard(TouchKeyboardWidget* kb);
     void wireTrackpad(TrackpadWidget* pad);
     void bindClipboardControls(
@@ -102,7 +141,14 @@ private:
         QPushButton* sendPasteBtn,
         QPushButton* typeBtn);
 
+    void updateVoiceUi(VoiceDictator::State state, const QString& statusText);
+    void updateVoiceLevels(float level);
+    void handleVoiceTranscript(const QString& text);
+    void handleVoiceError(const QString& message);
+    void refreshVoiceModelsUi();
+
     void refreshServerList();
+    void updateActiveServerBanner();
     void connectFromAddressBar();
     void forgetSelectedServer();
     void reloginActiveServer();
@@ -132,16 +178,31 @@ private:
 
     SessionManager* session_ = nullptr;
     RemoteDisplayWidget* display_ = nullptr;
+    VoiceDictator* voiceDictator_ = nullptr;
     ScreenInfoProvider screenInfoProvider_;
     LocalKeySink localKeySink_;
     bool externalRequiredPromptHandled_ = false;
+
+    TrackpadSettings trackpadSettings_;
+    bool kbHapticsEnabled_ = true;
+    bool kbPreviewEnabled_ = true;
+    bool kbSpaceSlideEnabled_ = true;
+    bool voicePasteViaClipboard_ = false;
+    bool voiceTrailingSpace_ = true;
+    QString voiceSelectedModel_;
 
     QLabel* statusLabel_ = nullptr;
     QPushButton* fitModeButton_ = nullptr;
     int fitModeIndex_ = 0;
     QPushButton* muteButton_ = nullptr;
+    QPushButton* settingsButton_ = nullptr;
     QPushButton* disconnectButton_ = nullptr;
+
+    QStackedWidget* deckStack_ = nullptr;
     QTabWidget* tabs_ = nullptr;
+    QWidget* settingsPane_ = nullptr;
+    QStackedWidget* settingsStack_ = nullptr;
+    QVector<QPushButton*> settingsNavButtons_;
 
     TouchKeyboardWidget* keyboard_ = nullptr;
     TrackpadWidget* trackpad_ = nullptr;
@@ -155,13 +216,40 @@ private:
     SplitPaneKind splitLeftKind_ = SplitPaneKind::Keyboard;
     SplitPaneKind splitRightKind_ = SplitPaneKind::Trackpad;
     QVector<QPointer<TouchKeyboardWidget>> splitKeyboards_;
+    QVector<QPointer<TrackpadWidget>> splitTrackpads_;
     QVector<QPointer<QPlainTextEdit>> splitClipboardEdits_;
+    QVector<VoiceUiBinding> voiceUiBindings_;
 
+    // Settings -> Trackpad controls
+    QSlider* settingsSpeedSlider_ = nullptr;
+    QLabel* settingsSpeedValueLabel_ = nullptr;
+    VisualToggleCard* toggleTapLeft_ = nullptr;
+    VisualToggleCard* toggleTwoFingerRight_ = nullptr;
+    VisualToggleCard* toggleTwoFingerScroll_ = nullptr;
+    VisualToggleCard* toggleNaturalScroll_ = nullptr;
+    VisualToggleCard* togglePointerAccel_ = nullptr;
+    VisualToggleCard* toggleShowSpeedBar_ = nullptr;
+    VisualToggleCard* toggleShowScrollButtons_ = nullptr;
+
+    // Settings -> Keyboard controls
+    VisualToggleCard* toggleKbHaptics_ = nullptr;
+    VisualToggleCard* toggleKbPreview_ = nullptr;
+    VisualToggleCard* toggleKbSpaceSlide_ = nullptr;
+
+    // Settings -> Voice controls
+    QLabel* voiceEngineStatusLabel_ = nullptr;
+    QComboBox* voiceModelCombo_ = nullptr;
+    VisualToggleCard* toggleVoicePaste_ = nullptr;
+    VisualToggleCard* toggleVoiceTrailingSpace_ = nullptr;
+
+    // Server settings + Devices tab widgets
     QComboBox* savedServersCombo_ = nullptr;
     QLineEdit* serverAddressEdit_ = nullptr;
     QPushButton* serverConnectBtn_ = nullptr;
     QPushButton* forgetServerBtn_ = nullptr;
     QLabel* serverNoticeLabel_ = nullptr;
+    QLabel* settingsServerNoticeLabel_ = nullptr;
+    QLabel* activeServerBannerLabel_ = nullptr;
     QStackedWidget* serverBodyStack_ = nullptr;
 
     QWidget* devicesPage_ = nullptr;

@@ -46,11 +46,16 @@ public:
     [[nodiscard]] bool isFnActive() const noexcept { return fnActive_; }
     [[nodiscard]] bool isSymbolsActive() const noexcept { return symbolsActive_; }
     [[nodiscard]] bool isExtendedSymbolsActive() const noexcept { return extendedSymbolsActive_; }
+    [[nodiscard]] bool isKeyPreviewEnabled() const noexcept { return keyPreviewEnabled_; }
+    [[nodiscard]] bool isSpacebarSlideEnabled() const noexcept { return spacebarSlideEnabled_; }
 
     void tapModifier(Modifier mod);
     void setFnActive(bool active);
     void setSymbolsActive(bool active);
     void setExtendedSymbolsActive(bool active);
+    void setKeyPreviewEnabled(bool enabled);
+    void setSpacebarSlideEnabled(bool enabled);
+    void syncHapticsIndicator();
     void releaseLockedModifiers();
 
     QVector<KeyEvent> pressCharKey(char32_t unshiftedChar, bool applyShift = true);
@@ -106,6 +111,8 @@ private:
     bool fnActive_ = false;
     bool symbolsActive_ = false;
     bool extendedSymbolsActive_ = false;
+    bool keyPreviewEnabled_ = true;
+    bool spacebarSlideEnabled_ = true;
 };
 
 } // namespace duoguac
