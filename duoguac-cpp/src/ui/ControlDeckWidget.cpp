@@ -1,10 +1,13 @@
 #include "ui/ControlDeckWidget.h"
 
 #include "core/GuacKeysyms.h"
+#include "ui/HapticFeedback.h"
 #include "ui/RemoteDisplayWidget.h"
 #include "ui/TouchKeyboardWidget.h"
 #include "ui/TrackpadWidget.h"
 #include "ui/ViewportModel.h"
+#include "ui/VisualToggleCard.h"
+#include "ui/VoiceDictator.h"
 
 #include <QAbstractButton>
 #include <QAbstractItemView>
@@ -14,7 +17,9 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QFileInfo>
 #include <QFormLayout>
+#include <QFrame>
 #include <QGridLayout>
 #include <QGuiApplication>
 #include <QHBoxLayout>
@@ -22,6 +27,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScroller>
@@ -29,8 +35,10 @@
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSizePolicy>
+#include <QSlider>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTimer>
@@ -38,6 +46,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 
 namespace duoguac {
 
@@ -127,6 +136,14 @@ QLabel* makeFormFieldLabel(const QString& text, QWidget* parent)
     return lbl;
 }
 
+QLabel* makeSectionHeader(const QString& text, QWidget* parent)
+{
+    auto* lbl = new QLabel(text, parent);
+    lbl->setStyleSheet(QStringLiteral(
+        "color: #8fb4eb; font-size: 13px; font-weight: 700; letter-spacing: 0.5px; padding: 4px 2px 2px 2px;"));
+    return lbl;
+}
+
 void enableTouchScroll(QAbstractScrollArea* area)
 {
     if (area == nullptr || area->viewport() == nullptr) {
@@ -154,6 +171,15 @@ void enableTouchScroll(QAbstractScrollArea* area)
     }
 }
 
+QWidget* makeSettingsCard(QWidget* parent)
+{
+    auto* card = new QFrame(parent);
+    card->setStyleSheet(QStringLiteral(
+        "QFrame { background-color: #1a202b; border: 1px solid #2c3545; border-radius: 10px; }"
+        "QLabel { background: transparent; border: none; }"));
+    return card;
+}
+
 } // namespace
 
 ControlDeckWidget::ControlDeckWidget(
@@ -163,12 +189,29 @@ ControlDeckWidget::ControlDeckWidget(
     : QWidget(parent)
     , session_(session)
     , display_(display)
+    , voiceDictator_(new VoiceDictator(this))
 {
-    loadSplitPreferences();
-    buildUi();
-    refreshServerList();
+    loadPreferences();
+    if (!voiceSelectedModel_.isEmpty()) {
+        voiceDictator_->setModelPathOverride(voiceSelectedModel_);
+    }
 
-    connect(session_, &SessionManager::profilesChanged, this, &ControlDeckWidget::refreshServerList);
+    buildUi();
+    applyTrackpadSettingsToAll();
+    applyKeyboardSettingsToAll();
+    refreshServerList();
+    updateActiveServerBanner();
+    refreshVoiceModelsUi();
+
+    connect(voiceDictator_, &VoiceDictator::stateChanged, this, &ControlDeckWidget::updateVoiceUi);
+    connect(voiceDictator_, &VoiceDictator::inputLevelChanged, this, &ControlDeckWidget::updateVoiceLevels);
+    connect(voiceDictator_, &VoiceDictator::transcriptionReady, this, &ControlDeckWidget::handleVoiceTranscript);
+    connect(voiceDictator_, &VoiceDictator::errorOccurred, this, &ControlDeckWidget::handleVoiceError);
+
+    connect(session_, &SessionManager::profilesChanged, this, [this]() {
+        refreshServerList();
+        updateActiveServerBanner();
+    });
     connect(session_, &SessionManager::serverProbing, this, [this](const QString& msg) {
         statusLabel_->setText(msg);
         setServerNotice(msg, false);
@@ -185,6 +228,7 @@ ControlDeckWidget::ControlDeckWidget(
         const QString userLabel = auth.username.isEmpty() ? QStringLiteral("anonymous") : auth.username;
         statusLabel_->setText(QStringLiteral("Signed in: %1").arg(userLabel));
         setServerNotice(QStringLiteral("Signed in as %1 — select a device below.").arg(userLabel), false);
+        updateActiveServerBanner();
         if (serverBodyStack_ != nullptr && devicesPage_ != nullptr) {
             serverBodyStack_->setCurrentWidget(devicesPage_);
         }
@@ -192,9 +236,6 @@ ControlDeckWidget::ControlDeckWidget(
     connect(session_, &SessionManager::authFailed, this, [this](const QString& msg) {
         statusLabel_->setText(msg);
         setServerNotice(msg, true);
-        if (tabs_ != nullptr) {
-            tabs_->setCurrentIndex(4);
-        }
         if (serverBodyStack_ != nullptr && devicesPage_ != nullptr) {
             serverBodyStack_->setCurrentWidget(devicesPage_);
         }
@@ -210,8 +251,17 @@ ControlDeckWidget::ControlDeckWidget(
         this,
         [this](const QVector<ConnectionGroupNode>& trees, const QStringList& unavailable) {
             populateConnectionTree(trees);
+            updateActiveServerBanner();
             if (serverBodyStack_ != nullptr && devicesPage_ != nullptr) {
                 serverBodyStack_->setCurrentWidget(devicesPage_);
+            }
+            if (isSettingsOpen()
+                && settingsStack_ != nullptr
+                && settingsStack_->currentIndex() == static_cast<int>(SettingsSection::Server)) {
+                closeSettings();
+                if (tabs_ != nullptr) {
+                    tabs_->setCurrentIndex(4);
+                }
             }
             if (!unavailable.isEmpty()) {
                 const QString msg = QStringLiteral("Loaded (unavailable: %1)").arg(unavailable.join(QStringLiteral(", ")));
@@ -254,7 +304,7 @@ ControlDeckWidget::ControlDeckWidget(
                         kb->releaseLockedModifiers();
                     }
                 }
-            } else if (state == SessionManager::ConnectionState::Connected && tabs_->currentIndex() == 4) {
+            } else if (state == SessionManager::ConnectionState::Connected && !isSettingsOpen() && tabs_->currentIndex() == 4) {
                 tabs_->setCurrentIndex(0);
             }
         });
@@ -277,7 +327,13 @@ ControlDeckWidget::ControlDeckWidget(
     });
 }
 
-ControlDeckWidget::~ControlDeckWidget() = default;
+ControlDeckWidget::~ControlDeckWidget()
+{
+    if (voiceDictator_ != nullptr) {
+        voiceDictator_->disconnect(this);
+        voiceDictator_->cancel();
+    }
+}
 
 void ControlDeckWidget::setScreenInfoProvider(ScreenInfoProvider provider)
 {
@@ -294,21 +350,86 @@ void ControlDeckWidget::setExternalRequiredPromptHandled(bool handled)
     externalRequiredPromptHandled_ = handled;
 }
 
+void ControlDeckWidget::openSettings(SettingsSection section)
+{
+    if (deckStack_ == nullptr || settingsPane_ == nullptr) {
+        return;
+    }
+    const int idx = std::clamp(static_cast<int>(section), 0, static_cast<int>(settingsNavButtons_.size()) - 1);
+    if (settingsStack_ != nullptr) {
+        settingsStack_->setCurrentIndex(idx);
+    }
+    for (int i = 0; i < settingsNavButtons_.size(); ++i) {
+        const QSignalBlocker blocker(settingsNavButtons_[i]);
+        settingsNavButtons_[i]->setChecked(i == idx);
+    }
+    deckStack_->setCurrentWidget(settingsPane_);
+    if (settingsButton_ != nullptr) {
+        const QSignalBlocker blocker(settingsButton_);
+        settingsButton_->setChecked(true);
+    }
+    if (section == SettingsSection::Keyboard && toggleKbHaptics_ != nullptr) {
+        const QSignalBlocker blocker(toggleKbHaptics_);
+        toggleKbHaptics_->setChecked(HapticFeedback::instance().isEnabled());
+    } else if (section == SettingsSection::Voice) {
+        refreshVoiceModelsUi();
+    }
+}
+
+void ControlDeckWidget::closeSettings()
+{
+    if (deckStack_ == nullptr || tabs_ == nullptr) {
+        return;
+    }
+    deckStack_->setCurrentWidget(tabs_);
+    if (settingsButton_ != nullptr) {
+        const QSignalBlocker blocker(settingsButton_);
+        settingsButton_->setChecked(false);
+    }
+}
+
+bool ControlDeckWidget::isSettingsOpen() const noexcept
+{
+    return deckStack_ != nullptr && settingsPane_ != nullptr && deckStack_->currentWidget() == settingsPane_;
+}
+
 void ControlDeckWidget::selectTabByName(const QString& tabName)
 {
     if (tabs_ == nullptr) {
         return;
     }
     const QString key = tabName.trimmed().toLower();
+    if (key == QLatin1String("settings") || key == QLatin1String("settings:server")) {
+        openSettings(SettingsSection::Server);
+        return;
+    }
+    if (key == QLatin1String("settings:trackpad")) {
+        openSettings(SettingsSection::Trackpad);
+        return;
+    }
+    if (key == QLatin1String("settings:keyboard")) {
+        openSettings(SettingsSection::Keyboard);
+        return;
+    }
+    if (key == QLatin1String("settings:voice")) {
+        openSettings(SettingsSection::Voice);
+        return;
+    }
+
     if (key == QLatin1String("keyboard")) {
+        closeSettings();
         tabs_->setCurrentIndex(0);
     } else if (key == QLatin1String("trackpad")) {
+        closeSettings();
         tabs_->setCurrentIndex(1);
     } else if (key == QLatin1String("split")) {
+        closeSettings();
         tabs_->setCurrentIndex(2);
     } else if (key == QLatin1String("clipboard") || key == QLatin1String("macros")) {
+        closeSettings();
         tabs_->setCurrentIndex(3);
-    } else if (key == QLatin1String("servers")) {
+    } else if (key == QLatin1String("devices") || key == QLatin1String("servers")) {
+        closeSettings();
         tabs_->setCurrentIndex(4);
     }
 }
@@ -322,7 +443,7 @@ std::optional<ControlDeckWidget::SplitPaneKind> ControlDeckWidget::parseSplitPan
     if (key == QLatin1String("trackpad") || key == QLatin1String("pad") || key == QLatin1String("mouse")) {
         return SplitPaneKind::Trackpad;
     }
-    if (key == QLatin1String("macros") || key == QLatin1String("macro")) {
+    if (key == QLatin1String("macros") || key == QLatin1String("macro") || key == QLatin1String("voice")) {
         return SplitPaneKind::Macros;
     }
     if (key == QLatin1String("clipboard") || key == QLatin1String("clip")) {
@@ -349,6 +470,15 @@ void ControlDeckWidget::setSplitPanes(SplitPaneKind left, SplitPaneKind right)
     rebuildSplitSide(false, splitRightKind_);
     applyDefaultSplitSizes();
     saveSplitPreferences();
+}
+
+void ControlDeckWidget::setTrackpadSettings(const TrackpadSettings& settings)
+{
+    trackpadSettings_ = settings;
+    trackpadSettings_.sensitivity = std::clamp(trackpadSettings_.sensitivity, 0.5, 3.0);
+    applyTrackpadSettingsToAll();
+    syncTrackpadSettingsControls();
+    saveTrackpadSettings();
 }
 
 void ControlDeckWidget::applyDefaultSplitSizes()
@@ -393,13 +523,34 @@ void ControlDeckWidget::cycleFitMode()
     }
 }
 
-void ControlDeckWidget::loadSplitPreferences()
+void ControlDeckWidget::loadPreferences()
 {
     QSettings settings(QStringLiteral("DuoGuac"), QStringLiteral("DuoGuac"));
     const QString leftKey = settings.value(QStringLiteral("ui/splitLeft"), QStringLiteral("keyboard")).toString();
     const QString rightKey = settings.value(QStringLiteral("ui/splitRight"), QStringLiteral("trackpad")).toString();
     splitLeftKind_ = parseSplitPaneKind(leftKey).value_or(SplitPaneKind::Keyboard);
     splitRightKind_ = parseSplitPaneKind(rightKey).value_or(SplitPaneKind::Trackpad);
+
+    trackpadSettings_.sensitivity = std::clamp(
+        settings.value(QStringLiteral("trackpad/sensitivity"), 1.4).toReal(),
+        0.5,
+        3.0);
+    trackpadSettings_.pointerAcceleration = settings.value(QStringLiteral("trackpad/acceleration"), true).toBool();
+    trackpadSettings_.tapToLeftClick = settings.value(QStringLiteral("trackpad/tapLeft"), true).toBool();
+    trackpadSettings_.twoFingerRightClick = settings.value(QStringLiteral("trackpad/twoFingerRight"), true).toBool();
+    trackpadSettings_.twoFingerScroll = settings.value(QStringLiteral("trackpad/twoFingerScroll"), true).toBool();
+    trackpadSettings_.naturalScroll = settings.value(QStringLiteral("trackpad/naturalScroll"), false).toBool();
+    trackpadSettings_.showSpeedBar = settings.value(QStringLiteral("trackpad/showSpeedBar"), false).toBool();
+    trackpadSettings_.showScrollButtons = settings.value(QStringLiteral("trackpad/showScrollButtons"), false).toBool();
+
+    kbHapticsEnabled_ = settings.value(QStringLiteral("keyboard/haptics"), true).toBool();
+    kbPreviewEnabled_ = settings.value(QStringLiteral("keyboard/keyPreview"), true).toBool();
+    kbSpaceSlideEnabled_ = settings.value(QStringLiteral("keyboard/spacebarSlide"), true).toBool();
+    HapticFeedback::instance().setEnabled(kbHapticsEnabled_);
+
+    voicePasteViaClipboard_ = settings.value(QStringLiteral("voice/pasteViaClipboard"), false).toBool();
+    voiceTrailingSpace_ = settings.value(QStringLiteral("voice/trailingSpace"), true).toBool();
+    voiceSelectedModel_ = settings.value(QStringLiteral("voice/modelPath"), QString()).toString();
 }
 
 void ControlDeckWidget::saveSplitPreferences() const
@@ -409,8 +560,95 @@ void ControlDeckWidget::saveSplitPreferences() const
     settings.setValue(QStringLiteral("ui/splitRight"), paneKindToKey(splitRightKind_));
 }
 
+void ControlDeckWidget::saveTrackpadSettings() const
+{
+    QSettings settings(QStringLiteral("DuoGuac"), QStringLiteral("DuoGuac"));
+    settings.setValue(QStringLiteral("trackpad/sensitivity"), trackpadSettings_.sensitivity);
+    settings.setValue(QStringLiteral("trackpad/acceleration"), trackpadSettings_.pointerAcceleration);
+    settings.setValue(QStringLiteral("trackpad/tapLeft"), trackpadSettings_.tapToLeftClick);
+    settings.setValue(QStringLiteral("trackpad/twoFingerRight"), trackpadSettings_.twoFingerRightClick);
+    settings.setValue(QStringLiteral("trackpad/twoFingerScroll"), trackpadSettings_.twoFingerScroll);
+    settings.setValue(QStringLiteral("trackpad/naturalScroll"), trackpadSettings_.naturalScroll);
+    settings.setValue(QStringLiteral("trackpad/showSpeedBar"), trackpadSettings_.showSpeedBar);
+    settings.setValue(QStringLiteral("trackpad/showScrollButtons"), trackpadSettings_.showScrollButtons);
+}
+
+void ControlDeckWidget::saveKeyboardSettings() const
+{
+    QSettings settings(QStringLiteral("DuoGuac"), QStringLiteral("DuoGuac"));
+    settings.setValue(QStringLiteral("keyboard/haptics"), kbHapticsEnabled_);
+    settings.setValue(QStringLiteral("keyboard/keyPreview"), kbPreviewEnabled_);
+    settings.setValue(QStringLiteral("keyboard/spacebarSlide"), kbSpaceSlideEnabled_);
+}
+
+void ControlDeckWidget::saveVoiceSettings() const
+{
+    QSettings settings(QStringLiteral("DuoGuac"), QStringLiteral("DuoGuac"));
+    settings.setValue(QStringLiteral("voice/pasteViaClipboard"), voicePasteViaClipboard_);
+    settings.setValue(QStringLiteral("voice/trailingSpace"), voiceTrailingSpace_);
+    settings.setValue(QStringLiteral("voice/modelPath"), voiceSelectedModel_);
+}
+
+void ControlDeckWidget::applyTrackpadSettingsToAll()
+{
+    if (trackpad_ != nullptr) {
+        trackpad_->applySettings(trackpadSettings_);
+    }
+    splitTrackpads_.removeIf([](const QPointer<TrackpadWidget>& p) { return p.isNull(); });
+    for (const QPointer<TrackpadWidget>& pad : splitTrackpads_) {
+        if (!pad.isNull()) {
+            pad->applySettings(trackpadSettings_);
+        }
+    }
+}
+
+void ControlDeckWidget::applyKeyboardSettingsToAll()
+{
+    HapticFeedback::instance().setEnabled(kbHapticsEnabled_);
+    auto applyOne = [this](TouchKeyboardWidget* kb) {
+        if (kb == nullptr) {
+            return;
+        }
+        kb->setKeyPreviewEnabled(kbPreviewEnabled_);
+        kb->setSpacebarSlideEnabled(kbSpaceSlideEnabled_);
+        kb->syncHapticsIndicator();
+    };
+    applyOne(keyboard_);
+    splitKeyboards_.removeIf([](const QPointer<TouchKeyboardWidget>& p) { return p.isNull(); });
+    for (const QPointer<TouchKeyboardWidget>& kb : splitKeyboards_) {
+        applyOne(kb.data());
+    }
+}
+
+void ControlDeckWidget::syncTrackpadSettingsControls()
+{
+    if (settingsSpeedSlider_ != nullptr) {
+        const QSignalBlocker blocker(settingsSpeedSlider_);
+        settingsSpeedSlider_->setValue(static_cast<int>(std::round(trackpadSettings_.sensitivity * 10.0)));
+    }
+    if (settingsSpeedValueLabel_ != nullptr) {
+        settingsSpeedValueLabel_->setText(QString::number(trackpadSettings_.sensitivity, 'f', 1) + QLatin1Char('x'));
+    }
+    auto syncCard = [](VisualToggleCard* card, bool val) {
+        if (card != nullptr) {
+            const QSignalBlocker blocker(card);
+            card->setChecked(val);
+        }
+    };
+    syncCard(toggleTapLeft_, trackpadSettings_.tapToLeftClick);
+    syncCard(toggleTwoFingerRight_, trackpadSettings_.twoFingerRightClick);
+    syncCard(toggleTwoFingerScroll_, trackpadSettings_.twoFingerScroll);
+    syncCard(toggleNaturalScroll_, trackpadSettings_.naturalScroll);
+    syncCard(togglePointerAccel_, trackpadSettings_.pointerAcceleration);
+    syncCard(toggleShowSpeedBar_, trackpadSettings_.showSpeedBar);
+    syncCard(toggleShowScrollButtons_, trackpadSettings_.showScrollButtons);
+}
+
 void ControlDeckWidget::wireKeyboard(TouchKeyboardWidget* kb)
 {
+    kb->setKeyPreviewEnabled(kbPreviewEnabled_);
+    kb->setSpacebarSlideEnabled(kbSpaceSlideEnabled_);
+    kb->syncHapticsIndicator();
     connect(kb, &TouchKeyboardWidget::keyEventsGenerated, this, [this](const QVector<KeyEvent>& events) {
         const LocalKeySink sink = localKeySink_;
         if (sink && sink(events)) {
@@ -422,10 +660,17 @@ void ControlDeckWidget::wireKeyboard(TouchKeyboardWidget* kb)
 
 void ControlDeckWidget::wireTrackpad(TrackpadWidget* pad)
 {
+    pad->applySettings(trackpadSettings_);
     connect(pad, &TrackpadWidget::relativeMove, session_, &SessionManager::sendPointerDelta);
     connect(pad, &TrackpadWidget::mouseButtonChanged, session_, &SessionManager::sendMouseButton);
     connect(pad, &TrackpadWidget::mouseClick, session_, &SessionManager::sendMouseClick);
     connect(pad, &TrackpadWidget::wheelScroll, session_, &SessionManager::sendWheel);
+    connect(pad, &TrackpadWidget::sensitivityChanged, this, [this](qreal nextSens) {
+        trackpadSettings_.sensitivity = std::clamp(nextSens, 0.5, 3.0);
+        applyTrackpadSettingsToAll();
+        syncTrackpadSettingsControls();
+        saveTrackpadSettings();
+    });
 }
 
 void ControlDeckWidget::bindClipboardControls(
@@ -464,12 +709,17 @@ void ControlDeckWidget::buildUi()
         "QPushButton:hover { background-color: #2c3445; }"
         "QPushButton:pressed { background-color: #3a465e; }"
         "QPushButton:checked { background-color: #1d6fe8; border-color: #93c5fd; color: #ffffff; }"
-        "QPushButton[barBtn=\"true\"] { padding: 4px 10px; font-size: 13px; }"
+        "QPushButton[barBtn=\"true\"] { padding: 4px 8px; font-size: 13px; }"
         "QPushButton[splitBtn=\"true\"] { padding: 2px 3px; font-size: 13px; }"
         "QPushButton[btnRole=\"accent\"] { background-color: #1f4f99; border-color: #4b86db; color: #ffffff; }"
         "QPushButton[btnRole=\"danger\"] { background-color: #5c2329; border-color: #8f3b43; }"
         "QPushButton[btnRole=\"danger\"]:disabled { background-color: #2a1c20; color: #7e686d; border-color: #452930; }"
         "QPushButton[btnRole=\"exit\"] { background-color: #3a2630; border-color: #6b4252; color: #f0d7de; }"
+        "QPushButton[voiceState=\"idle\"] { background-color: #1d3c6e; border: 1.5px solid #4b86db; color: #ffffff; font-size: 14px; font-weight: 700; border-radius: 8px; }"
+        "QPushButton[voiceState=\"recording\"] { background-color: #a3202d; border: 1.5px solid #ff7b88; color: #ffffff; font-size: 14px; font-weight: 700; border-radius: 8px; }"
+        "QPushButton[voiceState=\"transcribing\"] { background-color: #7c5216; border: 1.5px solid #f5b953; color: #ffffff; font-size: 14px; font-weight: 700; border-radius: 8px; }"
+        "QProgressBar { background-color: #1d2431; border: none; border-radius: 3px; }"
+        "QProgressBar::chunk { background-color: #3b82f6; border-radius: 3px; }"
         "QComboBox { background-color: #232936; color: #e6ecf5; border: 1px solid #3c465c; border-radius: 6px; padding: 4px 36px 4px 12px; font-size: 14px; font-weight: 600; }"
         "QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: top right; width: 32px; border-left: 1px solid #323a4b; }"
         "QComboBox::down-arrow { width: 0px; height: 0px; border-left: 6px solid transparent; border-right: 6px solid transparent; border-top: 7px solid #9bb0cf; }"
@@ -483,6 +733,8 @@ void ControlDeckWidget::buildUi()
         "QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 1px; }"
         "QScrollBar::handle:vertical { background: #3e4c66; min-height: 28px; border-radius: 3px; }"
         "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { height: 0px; background: transparent; }"
+        "QSlider::groove:horizontal { height: 8px; background: #2a3345; border-radius: 4px; }"
+        "QSlider::handle:horizontal { background: #3b82f6; border: 2px solid #93c5fd; width: 26px; height: 26px; margin: -9px 0; border-radius: 13px; }"
         "QDialog QPushButton { min-height: 44px; min-width: 96px; font-size: 14px; }"));
 
     auto* root = new QVBoxLayout(this);
@@ -491,7 +743,10 @@ void ControlDeckWidget::buildUi()
 
     root->addWidget(buildTopBar());
 
-    tabs_ = new QTabWidget(this);
+    deckStack_ = new QStackedWidget(this);
+    deckStack_->setObjectName(QStringLiteral("deckStack"));
+
+    tabs_ = new QTabWidget(deckStack_);
     tabs_->setFocusPolicy(Qt::NoFocus);
     tabs_->tabBar()->setExpanding(true);
 
@@ -505,13 +760,19 @@ void ControlDeckWidget::buildUi()
     tabs_->addTab(trackpad_, QStringLiteral("Trackpad"));
     tabs_->addTab(buildSplitTab(), QStringLiteral("Split"));
     tabs_->addTab(buildClipboardTab(), QStringLiteral("Clipboard"));
-    tabs_->addTab(buildServersTab(), QStringLiteral("Servers"));
+    tabs_->addTab(buildDevicesTab(), QStringLiteral("Devices"));
+
+    settingsPane_ = buildSettingsPane();
+
+    deckStack_->addWidget(tabs_);
+    deckStack_->addWidget(settingsPane_);
+    deckStack_->setCurrentWidget(tabs_);
 
     if (session_->profiles().isEmpty() || !session_->isLoggedIn()) {
         tabs_->setCurrentIndex(4);
     }
 
-    root->addWidget(tabs_, 1);
+    root->addWidget(deckStack_, 1);
 }
 
 QWidget* ControlDeckWidget::buildTopBar()
@@ -523,15 +784,15 @@ QWidget* ControlDeckWidget::buildTopBar()
 
     statusLabel_ = new QLabel(QStringLiteral("Disconnected"), bar);
     statusLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    statusLabel_->setMinimumWidth(80);
+    statusLabel_->setMinimumWidth(72);
     statusLabel_->setStyleSheet(QStringLiteral("color: #9bb0cf; font-weight: 600; font-size: 13px; padding-left: 4px;"));
     layout->addWidget(statusLabel_, 1);
 
-    fitModeButton_ = makeTopBarButton(QStringLiteral("Fit"), bar, 62);
+    fitModeButton_ = makeTopBarButton(QStringLiteral("Fit"), bar, 54);
     connect(fitModeButton_, &QPushButton::clicked, this, &ControlDeckWidget::cycleFitMode);
     layout->addWidget(fitModeButton_);
 
-    auto* zoomOutBtn = makeTopBarButton(QStringLiteral("−"), bar, 44);
+    auto* zoomOutBtn = makeTopBarButton(QStringLiteral("−"), bar, 40);
     connect(zoomOutBtn, &QPushButton::clicked, this, [this]() {
         if (display_ != nullptr) {
             display_->zoomBy(0.8);
@@ -539,7 +800,7 @@ QWidget* ControlDeckWidget::buildTopBar()
     });
     layout->addWidget(zoomOutBtn);
 
-    auto* zoomInBtn = makeTopBarButton(QStringLiteral("+"), bar, 44);
+    auto* zoomInBtn = makeTopBarButton(QStringLiteral("+"), bar, 40);
     connect(zoomInBtn, &QPushButton::clicked, this, [this]() {
         if (display_ != nullptr) {
             display_->zoomBy(1.25);
@@ -547,26 +808,179 @@ QWidget* ControlDeckWidget::buildTopBar()
     });
     layout->addWidget(zoomInBtn);
 
-    muteButton_ = makeTopBarButton(QStringLiteral("Mute"), bar, 64, true);
+    muteButton_ = makeTopBarButton(QStringLiteral("Mute"), bar, 56, true);
     connect(muteButton_, &QAbstractButton::toggled, session_, &SessionManager::setAudioMuted);
     layout->addWidget(muteButton_);
 
-    auto* swapBtn = makeTopBarButton(QStringLiteral("Swap"), bar, 64);
+    auto* swapBtn = makeTopBarButton(QStringLiteral("Swap"), bar, 56);
     connect(swapBtn, &QPushButton::clicked, this, &ControlDeckWidget::swapScreensRequested);
     layout->addWidget(swapBtn);
 
-    disconnectButton_ = makeTopBarButton(QStringLiteral("Disconnect"), bar, 92);
+    settingsButton_ = makeTopBarButton(QStringLiteral("⚙ Settings"), bar, 88, true);
+    settingsButton_->setObjectName(QStringLiteral("settingsButton"));
+    connect(settingsButton_, &QPushButton::clicked, this, [this](bool checked) {
+        HapticFeedback::instance().trigger(HapticStrength::Light);
+        if (checked) {
+            openSettings(SettingsSection::Server);
+        } else {
+            closeSettings();
+        }
+    });
+    layout->addWidget(settingsButton_);
+
+    disconnectButton_ = makeTopBarButton(QStringLiteral("Disconnect"), bar, 86);
     disconnectButton_->setEnabled(false);
     disconnectButton_->setProperty("btnRole", QStringLiteral("danger"));
     connect(disconnectButton_, &QPushButton::clicked, session_, &SessionManager::disconnectSession);
     layout->addWidget(disconnectButton_);
 
-    auto* exitBtn = makeTopBarButton(QStringLiteral("Exit"), bar, 56);
+    auto* exitBtn = makeTopBarButton(QStringLiteral("Exit"), bar, 50);
     exitBtn->setProperty("btnRole", QStringLiteral("exit"));
     connect(exitBtn, &QPushButton::clicked, this, &ControlDeckWidget::quitRequested);
     layout->addWidget(exitBtn);
 
     return bar;
+}
+
+QWidget* ControlDeckWidget::buildVoiceDictationBar(QWidget* parent, bool compact)
+{
+    auto* box = new QFrame(parent);
+    box->setStyleSheet(QStringLiteral(
+        "QFrame { background-color: #19202d; border: 1px solid #2d3950; border-radius: 8px; }"
+        "QLabel { background: transparent; border: none; }"));
+    auto* vbox = new QVBoxLayout(box);
+    vbox->setContentsMargins(6, 6, 6, 6);
+    vbox->setSpacing(4);
+
+    auto* micBtn = new QPushButton(QStringLiteral("🎤 Dictate to Remote"), box);
+    micBtn->setObjectName(QStringLiteral("voiceDictateButton"));
+    micBtn->setFocusPolicy(Qt::NoFocus);
+    micBtn->setMinimumHeight(compact ? 48 : 52);
+    micBtn->setProperty("voiceState", QStringLiteral("idle"));
+    connect(micBtn, &QPushButton::clicked, this, [this]() {
+        HapticFeedback::instance().trigger(HapticStrength::Medium);
+        voiceDictator_->toggleRecording();
+    });
+    vbox->addWidget(micBtn);
+
+    auto* levelBar = new QProgressBar(box);
+    levelBar->setRange(0, 100);
+    levelBar->setValue(0);
+    levelBar->setTextVisible(false);
+    levelBar->setFixedHeight(6);
+    vbox->addWidget(levelBar);
+
+    auto* statusLbl = new QLabel(voiceDictator_->isReady()
+            ? QStringLiteral("Offline C++ STT ready • Tap to speak")
+            : voiceDictator_->statusSummary(),
+        box);
+    statusLbl->setObjectName(QStringLiteral("voiceStatusLabel"));
+    statusLbl->setStyleSheet(QStringLiteral("color: #9bb0cf; font-size: 11px; font-weight: 600;"));
+    statusLbl->setWordWrap(true);
+    vbox->addWidget(statusLbl);
+
+    voiceUiBindings_.removeIf([](const VoiceUiBinding& b) { return b.button.isNull(); });
+    voiceUiBindings_.append({micBtn, levelBar, statusLbl});
+    return box;
+}
+
+void ControlDeckWidget::updateVoiceUi(VoiceDictator::State state, const QString& statusText)
+{
+    QString stateProp = QStringLiteral("idle");
+    QString btnText = QStringLiteral("🎤 Dictate to Remote");
+    if (state == VoiceDictator::State::Recording) {
+        stateProp = QStringLiteral("recording");
+        btnText = QStringLiteral("⏹ Stop & Send");
+    } else if (state == VoiceDictator::State::Transcribing) {
+        stateProp = QStringLiteral("transcribing");
+        btnText = QStringLiteral("⏳ Transcribing...");
+    }
+
+    voiceUiBindings_.removeIf([](const VoiceUiBinding& b) { return b.button.isNull(); });
+    for (const VoiceUiBinding& b : voiceUiBindings_) {
+        if (!b.button.isNull()) {
+            b.button->setText(btnText);
+            b.button->setProperty("voiceState", stateProp);
+            b.button->style()->unpolish(b.button);
+            b.button->style()->polish(b.button);
+            b.button->update();
+        }
+        if (!b.statusLabel.isNull()) {
+            b.statusLabel->setStyleSheet(QStringLiteral("color: #b7ccf0; font-size: 11px; font-weight: 600;"));
+            b.statusLabel->setText(statusText);
+        }
+        if (!b.levelBar.isNull() && state != VoiceDictator::State::Recording) {
+            b.levelBar->setValue(0);
+        }
+    }
+}
+
+void ControlDeckWidget::updateVoiceLevels(float level)
+{
+    const int pct = std::clamp(static_cast<int>(std::round(level * 100.0f)), 0, 100);
+    voiceUiBindings_.removeIf([](const VoiceUiBinding& b) { return b.button.isNull(); });
+    for (const VoiceUiBinding& b : voiceUiBindings_) {
+        if (!b.levelBar.isNull()) {
+            b.levelBar->setValue(pct);
+        }
+    }
+}
+
+void ControlDeckWidget::handleVoiceTranscript(const QString& text)
+{
+    const QString payload = voiceTrailingSpace_ ? (text + QLatin1Char(' ')) : text;
+    if (voicePasteViaClipboard_) {
+        session_->sendClipboardText(payload, true);
+    } else {
+        session_->typeClipboardAsKeys(payload);
+    }
+    HapticFeedback::instance().trigger(HapticStrength::Light);
+
+    const QString preview = text.size() > 44 ? (text.left(44) + QStringLiteral("...")) : text;
+    voiceUiBindings_.removeIf([](const VoiceUiBinding& b) { return b.button.isNull(); });
+    for (const VoiceUiBinding& b : voiceUiBindings_) {
+        if (!b.statusLabel.isNull()) {
+            b.statusLabel->setStyleSheet(QStringLiteral("color: #7ee2a8; font-size: 11px; font-weight: 600;"));
+            b.statusLabel->setText(QStringLiteral("Sent: \"%1\"").arg(preview));
+        }
+    }
+}
+
+void ControlDeckWidget::handleVoiceError(const QString& message)
+{
+    voiceUiBindings_.removeIf([](const VoiceUiBinding& b) { return b.button.isNull(); });
+    for (const VoiceUiBinding& b : voiceUiBindings_) {
+        if (!b.statusLabel.isNull()) {
+            b.statusLabel->setStyleSheet(QStringLiteral("color: #ff9aa2; font-size: 11px; font-weight: 600;"));
+            b.statusLabel->setText(message);
+        }
+    }
+}
+
+void ControlDeckWidget::refreshVoiceModelsUi()
+{
+    if (voiceEngineStatusLabel_ != nullptr) {
+        voiceEngineStatusLabel_->setText(voiceDictator_->statusSummary());
+        voiceEngineStatusLabel_->setStyleSheet(voiceDictator_->isReady()
+                ? QStringLiteral("color: #7ee2a8; font-size: 13px; font-weight: 700;")
+                : QStringLiteral("color: #f3b562; font-size: 13px; font-weight: 600;"));
+    }
+    if (voiceModelCombo_ == nullptr) {
+        return;
+    }
+    const QSignalBlocker blocker(voiceModelCombo_);
+    voiceModelCombo_->clear();
+    voiceModelCombo_->addItem(QStringLiteral("Auto-detect best local model"), QString());
+    const QStringList models = VoiceDictator::findAvailableModels();
+    int selectIdx = 0;
+    for (int i = 0; i < models.size(); ++i) {
+        const QString& path = models.at(i);
+        voiceModelCombo_->addItem(QFileInfo(path).fileName(), path);
+        if (!voiceSelectedModel_.isEmpty() && path == voiceSelectedModel_) {
+            selectIdx = i + 1;
+        }
+    }
+    voiceModelCombo_->setCurrentIndex(selectIdx);
 }
 
 QWidget* ControlDeckWidget::createSplitModule(SplitPaneKind kind, QWidget* parent)
@@ -582,20 +996,27 @@ QWidget* ControlDeckWidget::createSplitModule(SplitPaneKind kind, QWidget* paren
     case SplitPaneKind::Trackpad: {
         auto* pad = new TrackpadWidget(parent, true);
         wireTrackpad(pad);
+        splitTrackpads_.removeIf([](const QPointer<TrackpadWidget>& p) { return p.isNull(); });
+        splitTrackpads_.append(pad);
         return pad;
     }
     case SplitPaneKind::Macros: {
         auto* padPanel = new QWidget(parent);
-        auto* grid = new QGridLayout(padPanel);
-        grid->setContentsMargins(2, 2, 2, 2);
+        auto* vbox = new QVBoxLayout(padPanel);
+        vbox->setContentsMargins(2, 2, 2, 2);
+        vbox->setSpacing(6);
+
+        auto* grid = new QGridLayout();
+        grid->setContentsMargins(0, 0, 0, 0);
         grid->setSpacing(4);
 
         auto addKey = [&](int r, int c, const QString& label, uint32_t ks) {
             auto* btn = makeBarButton(label, padPanel);
             btn->setProperty("splitBtn", true);
             btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-            btn->setMinimumHeight(46);
+            btn->setMinimumHeight(38);
             connect(btn, &QPushButton::clicked, this, [this, ks]() {
+                HapticFeedback::instance().trigger(HapticStrength::Light);
                 session_->sendKeyEvent(true, ks);
                 session_->sendKeyEvent(false, ks);
             });
@@ -605,8 +1026,9 @@ QWidget* ControlDeckWidget::createSplitModule(SplitPaneKind kind, QWidget* paren
             auto* btn = makeBarButton(label, padPanel);
             btn->setProperty("splitBtn", true);
             btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-            btn->setMinimumHeight(46);
+            btn->setMinimumHeight(38);
             connect(btn, &QPushButton::clicked, this, [this, ctrl, alt, shift, super, ks, ch]() {
+                HapticFeedback::instance().trigger(HapticStrength::Light);
                 session_->sendKeyEvents(buildChordEvents(ctrl, alt, shift, super, ks, ch));
             });
             grid->addWidget(btn, r, c);
@@ -631,6 +1053,9 @@ QWidget* ControlDeckWidget::createSplitModule(SplitPaneKind kind, QWidget* paren
         addCombo(3, 1, QStringLiteral("Paste"), true, false, false, false, 0, U'v');
         addCombo(3, 2, QStringLiteral("Alt+Tab"), false, true, false, false, keysym::Tab);
         addCombo(3, 3, QStringLiteral("C+A+Del"), true, true, false, false, keysym::Delete);
+
+        vbox->addLayout(grid, 1);
+        vbox->addWidget(buildVoiceDictationBar(padPanel, true));
         return padPanel;
     }
     case SplitPaneKind::Clipboard: {
@@ -803,16 +1228,20 @@ QWidget* ControlDeckWidget::buildClipboardTab()
     leftCol->addLayout(clipBtns);
     layout->addLayout(leftCol, 3);
 
+    auto* rightCol = new QVBoxLayout();
+    rightCol->setSpacing(6);
+
     auto* macroBox = new QWidget(container);
     auto* macroGrid = new QGridLayout(macroBox);
     macroGrid->setContentsMargins(0, 0, 0, 0);
-    macroGrid->setSpacing(6);
+    macroGrid->setSpacing(5);
 
     auto addMacro = [&](int r, int c, const QString& label, bool ctrl, bool alt, bool shift, bool super, uint32_t ks, char32_t ch = 0) {
         auto* btn = makeBarButton(label, macroBox);
         btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-        btn->setMinimumHeight(48);
+        btn->setMinimumHeight(42);
         connect(btn, &QPushButton::clicked, this, [this, ctrl, alt, shift, super, ks, ch]() {
+            HapticFeedback::instance().trigger(HapticStrength::Light);
             session_->sendKeyEvents(buildChordEvents(ctrl, alt, shift, super, ks, ch));
         });
         macroGrid->addWidget(btn, r, c);
@@ -829,66 +1258,18 @@ QWidget* ControlDeckWidget::buildClipboardTab()
     addMacro(4, 0, QStringLiteral("Ctrl+Shift+V"), true, false, true, false, 0, U'v');
     addMacro(4, 1, QStringLiteral("Ctrl+Z"), true, false, false, false, 0, U'z');
 
-    layout->addWidget(macroBox, 2);
+    rightCol->addWidget(macroBox, 1);
+    rightCol->addWidget(buildVoiceDictationBar(container, false));
+    layout->addLayout(rightCol, 2);
     return container;
 }
 
-QWidget* ControlDeckWidget::buildServersTab()
+QWidget* ControlDeckWidget::buildDevicesTab()
 {
     auto* container = new QWidget(this);
     auto* root = new QVBoxLayout(container);
     root->setContentsMargins(8, 8, 8, 8);
-    root->setSpacing(8);
-
-    // Top bar: saved server picker + host:port entry + Connect + Forget
-    auto* bar = new QHBoxLayout();
-    bar->setSpacing(6);
-
-    savedServersCombo_ = new QComboBox(container);
-    savedServersCombo_->setObjectName(QStringLiteral("savedServersCombo"));
-    savedServersCombo_->setFocusPolicy(Qt::NoFocus);
-    savedServersCombo_->setMinimumHeight(46);
-    savedServersCombo_->setMinimumWidth(120);
-    savedServersCombo_->setMaximumWidth(185);
-    connect(savedServersCombo_, &QComboBox::activated, this, [this](int index) {
-        const QString profileId = savedServersCombo_->itemData(index).toString();
-        if (profileId.isEmpty()) {
-            return;
-        }
-        for (const ServerProfile& p : session_->profiles()) {
-            if (p.id == profileId) {
-                serverAddressEdit_->setText(p.baseUrl);
-                session_->connectToServer(p, false);
-                return;
-            }
-        }
-    });
-    bar->addWidget(savedServersCombo_);
-
-    serverAddressEdit_ = new QLineEdit(container);
-    serverAddressEdit_->setObjectName(QStringLiteral("serverAddressEdit"));
-    serverAddressEdit_->setMinimumHeight(46);
-    serverAddressEdit_->setPlaceholderText(QStringLiteral("Server host:port (e.g. 100.64.1.2:8080)"));
-    connect(serverAddressEdit_, &QLineEdit::returnPressed, this, &ControlDeckWidget::connectFromAddressBar);
-    bar->addWidget(serverAddressEdit_, 1);
-
-    serverConnectBtn_ = makeBarButton(QStringLiteral("Connect"), container);
-    serverConnectBtn_->setObjectName(QStringLiteral("serverConnectButton"));
-    serverConnectBtn_->setMinimumHeight(46);
-    serverConnectBtn_->setMinimumWidth(96);
-    serverConnectBtn_->setProperty("btnRole", QStringLiteral("accent"));
-    connect(serverConnectBtn_, &QPushButton::clicked, this, &ControlDeckWidget::connectFromAddressBar);
-    bar->addWidget(serverConnectBtn_);
-
-    forgetServerBtn_ = makeBarButton(QStringLiteral("Forget"), container);
-    forgetServerBtn_->setObjectName(QStringLiteral("forgetServerButton"));
-    forgetServerBtn_->setMinimumHeight(46);
-    forgetServerBtn_->setMinimumWidth(74);
-    forgetServerBtn_->setProperty("btnRole", QStringLiteral("danger"));
-    connect(forgetServerBtn_, &QPushButton::clicked, this, &ControlDeckWidget::forgetSelectedServer);
-    bar->addWidget(forgetServerBtn_);
-
-    root->addLayout(bar);
+    root->setSpacing(6);
 
     serverNoticeLabel_ = new QLabel(container);
     serverNoticeLabel_->setWordWrap(true);
@@ -920,6 +1301,25 @@ QWidget* ControlDeckWidget::buildDevicesPage(QWidget* parent)
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(6);
 
+    auto* bannerRow = new QHBoxLayout();
+    bannerRow->setSpacing(6);
+
+    activeServerBannerLabel_ = new QLabel(QStringLiteral("No server connected"), page);
+    activeServerBannerLabel_->setObjectName(QStringLiteral("activeServerBannerLabel"));
+    activeServerBannerLabel_->setStyleSheet(QStringLiteral(
+        "color: #a9bede; font-size: 13px; font-weight: 600; padding: 2px 4px;"));
+    bannerRow->addWidget(activeServerBannerLabel_, 1);
+
+    auto* manageServerBtn = makeBarButton(QStringLiteral("⚙ Server Settings"), page);
+    manageServerBtn->setObjectName(QStringLiteral("manageServerButton"));
+    manageServerBtn->setMinimumHeight(40);
+    manageServerBtn->setMinimumWidth(136);
+    connect(manageServerBtn, &QPushButton::clicked, this, [this]() {
+        openSettings(SettingsSection::Server);
+    });
+    bannerRow->addWidget(manageServerBtn);
+    layout->addLayout(bannerRow);
+
     auto* actionRow = new QHBoxLayout();
     actionRow->setSpacing(6);
 
@@ -939,16 +1339,11 @@ QWidget* ControlDeckWidget::buildDevicesPage(QWidget* parent)
         } else if (serverAddressEdit_ != nullptr && !serverAddressEdit_->text().trimmed().isEmpty()) {
             connectFromAddressBar();
         } else {
-            setServerNotice(QStringLiteral("Enter a server address and tap Connect first."), true);
+            openSettings(SettingsSection::Server);
+            setServerNotice(QStringLiteral("Enter a server address and tap Connect."), false);
         }
     });
     actionRow->addWidget(refreshBtn);
-
-    auto* reloginBtn = makeBarButton(QStringLiteral("Sign In"), page);
-    reloginBtn->setMinimumHeight(44);
-    reloginBtn->setMinimumWidth(86);
-    connect(reloginBtn, &QPushButton::clicked, this, &ControlDeckWidget::reloginActiveServer);
-    actionRow->addWidget(reloginBtn);
 
     auto* openDeviceBtn = makeBarButton(QStringLiteral("Open Device"), page);
     openDeviceBtn->setMinimumHeight(44);
@@ -960,7 +1355,7 @@ QWidget* ControlDeckWidget::buildDevicesPage(QWidget* parent)
     layout->addLayout(actionRow);
 
     devicesHintLabel_ = new QLabel(
-        QStringLiteral("Enter a Guacamole server host:port above and tap Connect to list your devices."),
+        QStringLiteral("Open Server Settings above to connect to a Guacamole server and load your devices."),
         page);
     devicesHintLabel_->setWordWrap(true);
     devicesHintLabel_->setStyleSheet(QStringLiteral("color: #90a4c2; font-size: 13px; padding: 4px 2px;"));
@@ -1004,6 +1399,480 @@ QWidget* ControlDeckWidget::buildDevicesPage(QWidget* parent)
     layout->addWidget(connectionTree_, 1);
 
     return page;
+}
+
+QWidget* ControlDeckWidget::buildSettingsPane()
+{
+    auto* container = new QWidget(this);
+    container->setObjectName(QStringLiteral("settingsPane"));
+    auto* root = new QVBoxLayout(container);
+    root->setContentsMargins(6, 4, 6, 6);
+    root->setSpacing(6);
+
+    auto* navRow = new QHBoxLayout();
+    navRow->setSpacing(6);
+
+    auto* backBtn = makeBarButton(QStringLiteral("← Back"), container);
+    backBtn->setObjectName(QStringLiteral("settingsBackButton"));
+    backBtn->setMinimumHeight(44);
+    backBtn->setMinimumWidth(94);
+    connect(backBtn, &QPushButton::clicked, this, [this]() {
+        HapticFeedback::instance().trigger(HapticStrength::Light);
+        closeSettings();
+    });
+    navRow->addWidget(backBtn);
+
+    settingsNavButtons_.clear();
+    const QList<QPair<QString, SettingsSection>> sections = {
+        {QStringLiteral("Server"), SettingsSection::Server},
+        {QStringLiteral("Trackpad"), SettingsSection::Trackpad},
+        {QStringLiteral("Keyboard"), SettingsSection::Keyboard},
+        {QStringLiteral("Voice STT"), SettingsSection::Voice},
+    };
+    for (const auto& entry : sections) {
+        auto* btn = makeBarButton(entry.first, container, true);
+        btn->setMinimumHeight(44);
+        btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        const SettingsSection sec = entry.second;
+        connect(btn, &QPushButton::clicked, this, [this, sec]() {
+            HapticFeedback::instance().trigger(HapticStrength::Light);
+            openSettings(sec);
+        });
+        navRow->addWidget(btn, 1);
+        settingsNavButtons_.append(btn);
+    }
+    root->addLayout(navRow);
+
+    settingsStack_ = new QStackedWidget(container);
+    settingsStack_->setObjectName(QStringLiteral("settingsStack"));
+    settingsStack_->addWidget(buildServerSettingsPage(settingsStack_));
+    settingsStack_->addWidget(buildTrackpadSettingsPage(settingsStack_));
+    settingsStack_->addWidget(buildKeyboardSettingsPage(settingsStack_));
+    settingsStack_->addWidget(buildVoiceSettingsPage(settingsStack_));
+    root->addWidget(settingsStack_, 1);
+
+    return container;
+}
+
+QWidget* ControlDeckWidget::buildServerSettingsPage(QWidget* parent)
+{
+    auto* scroll = new QScrollArea(parent);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    enableTouchScroll(scroll);
+
+    auto* page = new QWidget(scroll);
+    auto* vbox = new QVBoxLayout(page);
+    vbox->setContentsMargins(6, 4, 6, 10);
+    vbox->setSpacing(10);
+
+    vbox->addWidget(makeSectionHeader(QStringLiteral("GUACAMOLE SERVER CONNECTION"), page));
+
+    auto* connectCard = makeSettingsCard(page);
+    auto* cardLayout = new QVBoxLayout(connectCard);
+    cardLayout->setContentsMargins(12, 12, 12, 12);
+    cardLayout->setSpacing(8);
+
+    auto* descLbl = new QLabel(
+        QStringLiteral("Enter a host:port (HTTP or HTTPS is detected automatically) or pick a saved server."),
+        connectCard);
+    descLbl->setWordWrap(true);
+    descLbl->setStyleSheet(QStringLiteral("color: #9bb0cf; font-size: 13px;"));
+    cardLayout->addWidget(descLbl);
+
+    auto* row1 = new QHBoxLayout();
+    row1->setSpacing(6);
+
+    savedServersCombo_ = new QComboBox(connectCard);
+    savedServersCombo_->setObjectName(QStringLiteral("savedServersCombo"));
+    savedServersCombo_->setFocusPolicy(Qt::NoFocus);
+    savedServersCombo_->setMinimumHeight(46);
+    savedServersCombo_->setMinimumWidth(140);
+    savedServersCombo_->setMaximumWidth(210);
+    connect(savedServersCombo_, &QComboBox::activated, this, [this](int index) {
+        const QString profileId = savedServersCombo_->itemData(index).toString();
+        if (profileId.isEmpty()) {
+            return;
+        }
+        for (const ServerProfile& p : session_->profiles()) {
+            if (p.id == profileId) {
+                serverAddressEdit_->setText(p.baseUrl);
+                session_->connectToServer(p, false);
+                return;
+            }
+        }
+    });
+    row1->addWidget(savedServersCombo_);
+
+    serverAddressEdit_ = new QLineEdit(connectCard);
+    serverAddressEdit_->setObjectName(QStringLiteral("serverAddressEdit"));
+    serverAddressEdit_->setMinimumHeight(46);
+    serverAddressEdit_->setPlaceholderText(QStringLiteral("Server host:port (e.g. 100.64.1.2:8080)"));
+    connect(serverAddressEdit_, &QLineEdit::returnPressed, this, &ControlDeckWidget::connectFromAddressBar);
+    row1->addWidget(serverAddressEdit_, 1);
+    cardLayout->addLayout(row1);
+
+    auto* row2 = new QHBoxLayout();
+    row2->setSpacing(8);
+
+    serverConnectBtn_ = makeBarButton(QStringLiteral("Connect"), connectCard);
+    serverConnectBtn_->setObjectName(QStringLiteral("serverConnectButton"));
+    serverConnectBtn_->setMinimumHeight(46);
+    serverConnectBtn_->setMinimumWidth(120);
+    serverConnectBtn_->setProperty("btnRole", QStringLiteral("accent"));
+    connect(serverConnectBtn_, &QPushButton::clicked, this, &ControlDeckWidget::connectFromAddressBar);
+    row2->addWidget(serverConnectBtn_);
+
+    auto* reloginBtn = makeBarButton(QStringLiteral("Sign In / Switch User"), connectCard);
+    reloginBtn->setMinimumHeight(46);
+    connect(reloginBtn, &QPushButton::clicked, this, &ControlDeckWidget::reloginActiveServer);
+    row2->addWidget(reloginBtn);
+
+    row2->addStretch(1);
+    cardLayout->addLayout(row2);
+
+    settingsServerNoticeLabel_ = new QLabel(connectCard);
+    settingsServerNoticeLabel_->setWordWrap(true);
+    settingsServerNoticeLabel_->hide();
+    cardLayout->addWidget(settingsServerNoticeLabel_);
+
+    vbox->addWidget(connectCard);
+
+    vbox->addWidget(makeSectionHeader(QStringLiteral("SAVED SERVER MANAGEMENT"), page));
+
+    auto* dangerCard = makeSettingsCard(page);
+    auto* dangerLayout = new QHBoxLayout(dangerCard);
+    dangerLayout->setContentsMargins(12, 12, 12, 12);
+    dangerLayout->setSpacing(10);
+
+    auto* forgetDesc = new QLabel(
+        QStringLiteral("Forget the selected server and clear its stored credentials from this Duo."),
+        dangerCard);
+    forgetDesc->setWordWrap(true);
+    forgetDesc->setStyleSheet(QStringLiteral("color: #c7b0b4; font-size: 13px;"));
+    dangerLayout->addWidget(forgetDesc, 1);
+
+    forgetServerBtn_ = makeBarButton(QStringLiteral("Forget Server"), dangerCard);
+    forgetServerBtn_->setObjectName(QStringLiteral("forgetServerButton"));
+    forgetServerBtn_->setMinimumHeight(46);
+    forgetServerBtn_->setMinimumWidth(130);
+    forgetServerBtn_->setProperty("btnRole", QStringLiteral("danger"));
+    connect(forgetServerBtn_, &QPushButton::clicked, this, &ControlDeckWidget::forgetSelectedServer);
+    dangerLayout->addWidget(forgetServerBtn_);
+
+    vbox->addWidget(dangerCard);
+    vbox->addStretch(1);
+
+    scroll->setWidget(page);
+    return scroll;
+}
+
+QWidget* ControlDeckWidget::buildTrackpadSettingsPage(QWidget* parent)
+{
+    auto* scroll = new QScrollArea(parent);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    enableTouchScroll(scroll);
+
+    auto* page = new QWidget(scroll);
+    auto* vbox = new QVBoxLayout(page);
+    vbox->setContentsMargins(6, 4, 6, 10);
+    vbox->setSpacing(8);
+
+    vbox->addWidget(makeSectionHeader(QStringLiteral("GESTURES"), page));
+
+    toggleTapLeft_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::TapOneFinger,
+        QStringLiteral("1-Finger Tap to Left-Click"),
+        QStringLiteral("Tap once anywhere on the trackpad surface to click."),
+        trackpadSettings_.tapToLeftClick,
+        page);
+    toggleTapLeft_->setObjectName(QStringLiteral("toggleTapLeft"));
+    connect(toggleTapLeft_, &VisualToggleCard::toggled, this, [this](bool on) {
+        trackpadSettings_.tapToLeftClick = on;
+        applyTrackpadSettingsToAll();
+        saveTrackpadSettings();
+    });
+    vbox->addWidget(toggleTapLeft_);
+
+    toggleTwoFingerRight_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::TapTwoFingers,
+        QStringLiteral("2-Finger Tap to Right-Click"),
+        QStringLiteral("Tap with two fingers simultaneously to open context menus."),
+        trackpadSettings_.twoFingerRightClick,
+        page);
+    toggleTwoFingerRight_->setObjectName(QStringLiteral("toggleTwoFingerRight"));
+    connect(toggleTwoFingerRight_, &VisualToggleCard::toggled, this, [this](bool on) {
+        trackpadSettings_.twoFingerRightClick = on;
+        applyTrackpadSettingsToAll();
+        saveTrackpadSettings();
+    });
+    vbox->addWidget(toggleTwoFingerRight_);
+
+    toggleTwoFingerScroll_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::TwoFingerScroll,
+        QStringLiteral("2-Finger Drag to Scroll"),
+        QStringLiteral("Slide two fingers vertically to scroll pages and terminals."),
+        trackpadSettings_.twoFingerScroll,
+        page);
+    toggleTwoFingerScroll_->setObjectName(QStringLiteral("toggleTwoFingerScroll"));
+    connect(toggleTwoFingerScroll_, &VisualToggleCard::toggled, this, [this](bool on) {
+        trackpadSettings_.twoFingerScroll = on;
+        applyTrackpadSettingsToAll();
+        saveTrackpadSettings();
+    });
+    vbox->addWidget(toggleTwoFingerScroll_);
+
+    toggleNaturalScroll_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::NaturalScroll,
+        QStringLiteral("Natural Scroll Direction"),
+        QStringLiteral("Content follows your fingers like a phone touchscreen."),
+        trackpadSettings_.naturalScroll,
+        page);
+    toggleNaturalScroll_->setObjectName(QStringLiteral("toggleNaturalScroll"));
+    connect(toggleNaturalScroll_, &VisualToggleCard::toggled, this, [this](bool on) {
+        trackpadSettings_.naturalScroll = on;
+        applyTrackpadSettingsToAll();
+        saveTrackpadSettings();
+    });
+    vbox->addWidget(toggleNaturalScroll_);
+
+    vbox->addWidget(makeSectionHeader(QStringLiteral("POINTER SPEED & ACCELERATION"), page));
+
+    togglePointerAccel_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::PointerAccel,
+        QStringLiteral("Pointer Acceleration"),
+        QStringLiteral("Boost cursor travel on quick swipes while keeping slow drags precise."),
+        trackpadSettings_.pointerAcceleration,
+        page);
+    togglePointerAccel_->setObjectName(QStringLiteral("togglePointerAccel"));
+    connect(togglePointerAccel_, &VisualToggleCard::toggled, this, [this](bool on) {
+        trackpadSettings_.pointerAcceleration = on;
+        applyTrackpadSettingsToAll();
+        saveTrackpadSettings();
+    });
+    vbox->addWidget(togglePointerAccel_);
+
+    // Dedicated Pointer Speed slider card
+    auto* speedCard = makeSettingsCard(page);
+    auto* speedLayout = new QVBoxLayout(speedCard);
+    speedLayout->setContentsMargins(14, 10, 14, 12);
+    speedLayout->setSpacing(6);
+
+    auto* speedTopRow = new QHBoxLayout();
+    auto* speedTitle = new QLabel(QStringLiteral("Pointer Speed"), speedCard);
+    speedTitle->setStyleSheet(QStringLiteral("color: #f1f3f4; font-size: 15px; font-weight: 700;"));
+    speedTopRow->addWidget(speedTitle);
+    speedTopRow->addStretch(1);
+
+    settingsSpeedValueLabel_ = new QLabel(
+        QString::number(trackpadSettings_.sensitivity, 'f', 1) + QLatin1Char('x'),
+        speedCard);
+    settingsSpeedValueLabel_->setStyleSheet(QStringLiteral(
+        "color: #6cb0ff; font-size: 15px; font-weight: 700;"));
+    speedTopRow->addWidget(settingsSpeedValueLabel_);
+    speedLayout->addLayout(speedTopRow);
+
+    settingsSpeedSlider_ = new QSlider(Qt::Horizontal, speedCard);
+    settingsSpeedSlider_->setObjectName(QStringLiteral("settingsSpeedSlider"));
+    settingsSpeedSlider_->setFocusPolicy(Qt::NoFocus);
+    settingsSpeedSlider_->setMinimumHeight(40);
+    settingsSpeedSlider_->setRange(5, 30);
+    settingsSpeedSlider_->setValue(static_cast<int>(std::round(trackpadSettings_.sensitivity * 10.0)));
+    connect(settingsSpeedSlider_, &QSlider::valueChanged, this, [this](int val) {
+        trackpadSettings_.sensitivity = std::clamp(static_cast<qreal>(val) / 10.0, 0.5, 3.0);
+        if (settingsSpeedValueLabel_ != nullptr) {
+            settingsSpeedValueLabel_->setText(QString::number(trackpadSettings_.sensitivity, 'f', 1) + QLatin1Char('x'));
+        }
+        applyTrackpadSettingsToAll();
+        saveTrackpadSettings();
+    });
+    speedLayout->addWidget(settingsSpeedSlider_);
+    vbox->addWidget(speedCard);
+
+    vbox->addWidget(makeSectionHeader(QStringLiteral("ON-SCREEN TRACKPAD LAYOUT"), page));
+
+    toggleShowSpeedBar_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::SpeedBar,
+        QStringLiteral("Show Speed Bar on Trackpad"),
+        QStringLiteral("Pin the pointer speed slider directly beneath the Trackpad surface."),
+        trackpadSettings_.showSpeedBar,
+        page);
+    toggleShowSpeedBar_->setObjectName(QStringLiteral("toggleShowSpeedBar"));
+    connect(toggleShowSpeedBar_, &VisualToggleCard::toggled, this, [this](bool on) {
+        trackpadSettings_.showSpeedBar = on;
+        applyTrackpadSettingsToAll();
+        saveTrackpadSettings();
+    });
+    vbox->addWidget(toggleShowSpeedBar_);
+
+    toggleShowScrollButtons_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::ScrollButtons,
+        QStringLiteral("Show Scroll Buttons on Trackpad"),
+        QStringLiteral("Display dedicated Scr ↑ / Scr ↓ buttons alongside 2-finger scroll."),
+        trackpadSettings_.showScrollButtons,
+        page);
+    toggleShowScrollButtons_->setObjectName(QStringLiteral("toggleShowScrollButtons"));
+    connect(toggleShowScrollButtons_, &VisualToggleCard::toggled, this, [this](bool on) {
+        trackpadSettings_.showScrollButtons = on;
+        applyTrackpadSettingsToAll();
+        saveTrackpadSettings();
+    });
+    vbox->addWidget(toggleShowScrollButtons_);
+
+    vbox->addStretch(1);
+    scroll->setWidget(page);
+    return scroll;
+}
+
+QWidget* ControlDeckWidget::buildKeyboardSettingsPage(QWidget* parent)
+{
+    auto* scroll = new QScrollArea(parent);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    enableTouchScroll(scroll);
+
+    auto* page = new QWidget(scroll);
+    auto* vbox = new QVBoxLayout(page);
+    vbox->setContentsMargins(6, 4, 6, 10);
+    vbox->setSpacing(8);
+
+    vbox->addWidget(makeSectionHeader(QStringLiteral("TOUCH KEYBOARD FEEDBACK & GESTURES"), page));
+
+    toggleKbHaptics_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::Haptics,
+        QStringLiteral("Hardware LRA Haptics"),
+        QStringLiteral("Crisp vibration tick on key taps, long-presses, and trackpad clicks."),
+        kbHapticsEnabled_,
+        page);
+    toggleKbHaptics_->setObjectName(QStringLiteral("toggleKbHaptics"));
+    connect(toggleKbHaptics_, &VisualToggleCard::toggled, this, [this](bool on) {
+        kbHapticsEnabled_ = on;
+        applyKeyboardSettingsToAll();
+        saveKeyboardSettings();
+        if (on) {
+            HapticFeedback::instance().trigger(HapticStrength::Medium);
+        }
+    });
+    vbox->addWidget(toggleKbHaptics_);
+
+    toggleKbPreview_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::KeyPreview,
+        QStringLiteral("Floating Key Preview Bubble"),
+        QStringLiteral("Show an enlarged character popup above your thumb while typing."),
+        kbPreviewEnabled_,
+        page);
+    toggleKbPreview_->setObjectName(QStringLiteral("toggleKbPreview"));
+    connect(toggleKbPreview_, &VisualToggleCard::toggled, this, [this](bool on) {
+        kbPreviewEnabled_ = on;
+        applyKeyboardSettingsToAll();
+        saveKeyboardSettings();
+    });
+    vbox->addWidget(toggleKbPreview_);
+
+    toggleKbSpaceSlide_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::SpaceSlide,
+        QStringLiteral("Spacebar Cursor Slide"),
+        QStringLiteral("Slide your finger left or right across Space to move the text cursor."),
+        kbSpaceSlideEnabled_,
+        page);
+    toggleKbSpaceSlide_->setObjectName(QStringLiteral("toggleKbSpaceSlide"));
+    connect(toggleKbSpaceSlide_, &VisualToggleCard::toggled, this, [this](bool on) {
+        kbSpaceSlideEnabled_ = on;
+        applyKeyboardSettingsToAll();
+        saveKeyboardSettings();
+    });
+    vbox->addWidget(toggleKbSpaceSlide_);
+
+    vbox->addStretch(1);
+    scroll->setWidget(page);
+    return scroll;
+}
+
+QWidget* ControlDeckWidget::buildVoiceSettingsPage(QWidget* parent)
+{
+    auto* scroll = new QScrollArea(parent);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    enableTouchScroll(scroll);
+
+    auto* page = new QWidget(scroll);
+    auto* vbox = new QVBoxLayout(page);
+    vbox->setContentsMargins(6, 4, 6, 10);
+    vbox->setSpacing(8);
+
+    vbox->addWidget(makeSectionHeader(QStringLiteral("LOCAL C++ SPEECH-TO-TEXT ENGINE (WHISPER.CPP)"), page));
+
+    auto* engineCard = makeSettingsCard(page);
+    auto* engineLayout = new QVBoxLayout(engineCard);
+    engineLayout->setContentsMargins(12, 12, 12, 12);
+    engineLayout->setSpacing(8);
+
+    voiceEngineStatusLabel_ = new QLabel(voiceDictator_->statusSummary(), engineCard);
+    voiceEngineStatusLabel_->setWordWrap(true);
+    engineLayout->addWidget(voiceEngineStatusLabel_);
+
+    auto* modelRow = new QHBoxLayout();
+    modelRow->setSpacing(6);
+
+    voiceModelCombo_ = new QComboBox(engineCard);
+    voiceModelCombo_->setFocusPolicy(Qt::NoFocus);
+    voiceModelCombo_->setMinimumHeight(44);
+    connect(voiceModelCombo_, &QComboBox::activated, this, [this](int idx) {
+        voiceSelectedModel_ = voiceModelCombo_->itemData(idx).toString();
+        voiceDictator_->setModelPathOverride(voiceSelectedModel_);
+        saveVoiceSettings();
+        refreshVoiceModelsUi();
+    });
+    modelRow->addWidget(voiceModelCombo_, 1);
+
+    auto* refreshModelsBtn = makeBarButton(QStringLiteral("Scan"), engineCard);
+    refreshModelsBtn->setMinimumHeight(44);
+    refreshModelsBtn->setMinimumWidth(84);
+    connect(refreshModelsBtn, &QPushButton::clicked, this, &ControlDeckWidget::refreshVoiceModelsUi);
+    modelRow->addWidget(refreshModelsBtn);
+    engineLayout->addLayout(modelRow);
+
+    auto* tipLbl = new QLabel(
+        QStringLiteral("Tip: Pair Macros (left) with Trackpad (right) in the Split tab for one-tap dictation while navigating."),
+        engineCard);
+    tipLbl->setWordWrap(true);
+    tipLbl->setStyleSheet(QStringLiteral("color: #90a4c2; font-size: 12px;"));
+    engineLayout->addWidget(tipLbl);
+
+    vbox->addWidget(engineCard);
+
+    vbox->addWidget(makeSectionHeader(QStringLiteral("REMOTE DELIVERY"), page));
+
+    toggleVoicePaste_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::VoiceTypeKeys,
+        QStringLiteral("Paste via Remote Clipboard"),
+        QStringLiteral("OFF = Type as keystrokes (best for terminals/RDP). ON = Send & Ctrl+V."),
+        voicePasteViaClipboard_,
+        page);
+    toggleVoicePaste_->setObjectName(QStringLiteral("toggleVoicePaste"));
+    connect(toggleVoicePaste_, &VisualToggleCard::toggled, this, [this](bool on) {
+        voicePasteViaClipboard_ = on;
+        saveVoiceSettings();
+    });
+    vbox->addWidget(toggleVoicePaste_);
+
+    toggleVoiceTrailingSpace_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::VoiceTrailingSpace,
+        QStringLiteral("Append Trailing Space"),
+        QStringLiteral("Add a space after each dictated phrase so multiple phrases flow cleanly."),
+        voiceTrailingSpace_,
+        page);
+    toggleVoiceTrailingSpace_->setObjectName(QStringLiteral("toggleVoiceTrailingSpace"));
+    connect(toggleVoiceTrailingSpace_, &VisualToggleCard::toggled, this, [this](bool on) {
+        voiceTrailingSpace_ = on;
+        saveVoiceSettings();
+    });
+    vbox->addWidget(toggleVoiceTrailingSpace_);
+
+    vbox->addStretch(1);
+    scroll->setWidget(page);
+    return scroll;
 }
 
 QWidget* ControlDeckWidget::buildLoginPage(QWidget* parent)
@@ -1215,25 +2084,56 @@ QWidget* ControlDeckWidget::buildTlsPage(QWidget* parent)
 
 void ControlDeckWidget::setServerNotice(const QString& text, bool isError)
 {
-    if (serverNoticeLabel_ == nullptr) {
+    auto apply = [&](QLabel* lbl) {
+        if (lbl == nullptr) {
+            return;
+        }
+        if (text.trimmed().isEmpty()) {
+            lbl->clear();
+            lbl->hide();
+            return;
+        }
+        if (isError) {
+            lbl->setStyleSheet(QStringLiteral(
+                "background-color: #3a1f24; color: #ffd4d8; border: 1px solid #8f3b43;"
+                "border-radius: 6px; padding: 6px 10px; font-size: 13px; font-weight: 600;"));
+        } else {
+            lbl->setStyleSheet(QStringLiteral(
+                "background-color: #1c2638; color: #b9d2f7; border: 1px solid #354b70;"
+                "border-radius: 6px; padding: 6px 10px; font-size: 13px; font-weight: 600;"));
+        }
+        lbl->setText(text);
+        lbl->show();
+    };
+    apply(serverNoticeLabel_);
+    apply(settingsServerNoticeLabel_);
+}
+
+void ControlDeckWidget::updateActiveServerBanner()
+{
+    if (activeServerBannerLabel_ == nullptr) {
         return;
     }
-    if (text.trimmed().isEmpty()) {
-        serverNoticeLabel_->clear();
-        serverNoticeLabel_->hide();
+    const QString activeId = session_->activeProfileId();
+    QString serverLabel;
+    for (const ServerProfile& p : session_->profiles()) {
+        if (p.id == activeId) {
+            serverLabel = p.name.isEmpty() ? p.baseUrl : p.name;
+            break;
+        }
+    }
+    if (serverLabel.isEmpty()) {
+        activeServerBannerLabel_->setText(QStringLiteral("No server selected"));
         return;
     }
-    if (isError) {
-        serverNoticeLabel_->setStyleSheet(QStringLiteral(
-            "background-color: #3a1f24; color: #ffd4d8; border: 1px solid #8f3b43;"
-            "border-radius: 6px; padding: 6px 10px; font-size: 13px; font-weight: 600;"));
+    if (session_->isLoggedIn()) {
+        const QString user = session_->currentSession().username;
+        activeServerBannerLabel_->setText(user.isEmpty()
+                ? QStringLiteral("Server: %1").arg(serverLabel)
+                : QStringLiteral("Server: %1  •  %2").arg(serverLabel, user));
     } else {
-        serverNoticeLabel_->setStyleSheet(QStringLiteral(
-            "background-color: #1c2638; color: #b9d2f7; border: 1px solid #354b70;"
-            "border-radius: 6px; padding: 6px 10px; font-size: 13px; font-weight: 600;"));
+        activeServerBannerLabel_->setText(QStringLiteral("Server: %1 (not signed in)").arg(serverLabel));
     }
-    serverNoticeLabel_->setText(text);
-    serverNoticeLabel_->show();
 }
 
 void ControlDeckWidget::refreshServerList()
@@ -1348,6 +2248,7 @@ void ControlDeckWidget::forgetSelectedServer()
     if (serverBodyStack_ != nullptr && devicesPage_ != nullptr) {
         serverBodyStack_->setCurrentWidget(devicesPage_);
     }
+    updateActiveServerBanner();
     setServerNotice(QStringLiteral("Removed saved server and credentials."), false);
 }
 
@@ -1531,6 +2432,7 @@ void ControlDeckWidget::showInlineLogin(
     loginSaveCredsCheck_->setChecked(true);
 
     setServerNotice(QString(), false);
+    closeSettings();
     if (tabs_ != nullptr) {
         tabs_->setCurrentIndex(4);
     }
@@ -1622,6 +2524,7 @@ void ControlDeckWidget::showInlineAdditionalCredentials(
     }
 
     setServerNotice(QString(), false);
+    closeSettings();
     if (tabs_ != nullptr) {
         tabs_->setCurrentIndex(4);
     }
@@ -1662,6 +2565,7 @@ void ControlDeckWidget::showInlineTrustCertificate(
     tlsFingerprintEdit_->setText(fingerprint);
 
     setServerNotice(QString(), false);
+    closeSettings();
     if (tabs_ != nullptr) {
         tabs_->setCurrentIndex(4);
     }

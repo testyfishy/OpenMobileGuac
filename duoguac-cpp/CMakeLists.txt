@@ -107,6 +107,10 @@ add_library(duoguac_ui STATIC
     src/ui/TrackpadWidget.h
     src/ui/ViewportModel.cpp
     src/ui/ViewportModel.h
+    src/ui/VisualToggleCard.cpp
+    src/ui/VisualToggleCard.h
+    src/ui/VoiceDictator.cpp
+    src/ui/VoiceDictator.h
 )
 
 target_include_directories(duoguac_ui

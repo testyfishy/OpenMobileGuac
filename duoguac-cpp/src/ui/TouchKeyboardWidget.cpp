@@ -789,9 +789,30 @@ QVector<KeyEvent> TouchKeyboardWidget::triggerCombo(
     return events;
 }
 
+void TouchKeyboardWidget::setKeyPreviewEnabled(bool enabled)
+{
+    keyPreviewEnabled_ = enabled;
+    if (!enabled && previewBubble_ != nullptr) {
+        previewOwner_ = nullptr;
+        previewBubble_->hide();
+    }
+}
+
+void TouchKeyboardWidget::setSpacebarSlideEnabled(bool enabled)
+{
+    spacebarSlideEnabled_ = enabled;
+}
+
+void TouchKeyboardWidget::syncHapticsIndicator()
+{
+    if (auto* vibBtn = static_cast<GboardKeyButton*>(hapticsButton_)) {
+        vibBtn->setToggleActive(HapticFeedback::instance().isEnabled());
+    }
+}
+
 void TouchKeyboardWidget::showKeyPreview(QWidget* keyWidget, const QString& text, bool isAlternate)
 {
-    if (previewBubble_ == nullptr || keyWidget == nullptr || text.isEmpty()) {
+    if (!keyPreviewEnabled_ || previewBubble_ == nullptr || keyWidget == nullptr || text.isEmpty()) {
         return;
     }
     previewOwner_ = keyWidget;
@@ -1079,6 +1100,9 @@ QWidget* TouchKeyboardWidget::buildLettersPage()
     spaceBtn->setMinimumHeight(minH);
     spaceBtn->onTap = [this]() { pressNamedKey(0x20u); };
     spaceBtn->onSpaceSlide = [this](int steps) {
+        if (!spacebarSlideEnabled_) {
+            return;
+        }
         const uint32_t ks = (steps > 0) ? keysym::Right : keysym::Left;
         const int count = std::abs(steps);
         for (int i = 0; i < count; ++i) {
@@ -1230,6 +1254,9 @@ QWidget* TouchKeyboardWidget::buildSymbolsPage()
     auto* spaceBtn = makeUtilBtn(QStringLiteral("Space"), GboardKeyButton::Role::Space);
     spaceBtn->onTap = [this]() { pressNamedKey(0x20u); };
     spaceBtn->onSpaceSlide = [this](int steps) {
+        if (!spacebarSlideEnabled_) {
+            return;
+        }
         const uint32_t ks = (steps > 0) ? keysym::Right : keysym::Left;
         for (int i = 0; i < std::abs(steps); ++i) {
             pressNamedKey(ks);
@@ -1363,6 +1390,9 @@ QWidget* TouchKeyboardWidget::buildExtSymbolsPage()
     auto* spaceBtn = makeUtilBtn(QStringLiteral("Space"), GboardKeyButton::Role::Space);
     spaceBtn->onTap = [this]() { pressNamedKey(0x20u); };
     spaceBtn->onSpaceSlide = [this](int steps) {
+        if (!spacebarSlideEnabled_) {
+            return;
+        }
         const uint32_t ks = (steps > 0) ? keysym::Right : keysym::Left;
         for (int i = 0; i < std::abs(steps); ++i) {
             pressNamedKey(ks);
@@ -1477,6 +1507,9 @@ QWidget* TouchKeyboardWidget::buildFnPage()
     auto* spaceBtn = makeUtilBtn(QStringLiteral("Space"), GboardKeyButton::Role::Space);
     spaceBtn->onTap = [this]() { pressNamedKey(0x20u); };
     spaceBtn->onSpaceSlide = [this](int steps) {
+        if (!spacebarSlideEnabled_) {
+            return;
+        }
         const uint32_t ks = (steps > 0) ? keysym::Right : keysym::Left;
         for (int i = 0; i < std::abs(steps); ++i) {
             pressNamedKey(ks);
