@@ -42,6 +42,7 @@ public:
 
     void connectToServer(const QString& baseUrl, const ConnectParams& params);
     void disconnectFromServer();
+    void closeSilently();
     void sendInstruction(const QString& opcode, const QStringList& args = {});
 
     [[nodiscard]] State state() const noexcept { return state_; }

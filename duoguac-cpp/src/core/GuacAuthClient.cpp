@@ -75,7 +75,8 @@ void GuacAuthClient::attachSslHandler(
                 }
             }
 
-            const QString key = GuacTlsPinStore::hostKey(url);
+            const QUrl activeUrl = reply->url().isValid() ? reply->url() : url;
+            const QString key = GuacTlsPinStore::hostKey(activeUrl);
             const QString fp = GuacTlsPinStore::sha256Fingerprint(leaf);
             if (pinStore_ && !leaf.isNull()
                 && pinStore_->evaluate(key, fp) == GuacTlsPinStore::PinDecision::TrustedMatch) {
@@ -97,6 +98,9 @@ void GuacAuthClient::probeServer(
 {
     const QUrl url = buildRestUrl(baseUrl, QStringLiteral("api/languages"));
     QNetworkRequest req = makeRequest(url);
+    req.setAttribute(
+        QNetworkRequest::RedirectPolicyAttribute,
+        QNetworkRequest::NoLessSafeRedirectPolicy);
     auto tlsFailed = std::make_shared<bool>(false);
     QNetworkReply* reply = nam_.get(req);
     attachSslHandler(reply, url, tlsFailed);
@@ -119,6 +123,16 @@ void GuacAuthClient::probeServer(
                 const QJsonDocument doc = QJsonDocument::fromJson(payload, &jsonErr);
                 if (jsonErr.error == QJsonParseError::NoError && doc.isObject()) {
                     res.ok = true;
+                    const QUrl finalUrl = reply->url();
+                    const QString suffix = QStringLiteral("/api/languages");
+                    if (finalUrl.isValid() && finalUrl.path().endsWith(suffix)) {
+                        QUrl resolvedBase = finalUrl;
+                        const QString path = finalUrl.path();
+                        resolvedBase.setPath(path.left(path.size() - suffix.size()));
+                        resolvedBase.setQuery({});
+                        resolvedBase.setFragment({});
+                        res.baseUrl = resolvedBase.toString(QUrl::RemoveQuery | QUrl::RemoveFragment);
+                    }
                 } else {
                     res.errorMessage = QStringLiteral("Server did not return Guacamole languages JSON");
                 }

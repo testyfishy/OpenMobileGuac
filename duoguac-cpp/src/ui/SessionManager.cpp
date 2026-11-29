@@ -190,7 +190,9 @@ void SessionManager::probeNextCandidate(
             }
 
             if (res.tlsFailed) {
-                emit authFailed(QStringLiteral("Untrusted TLS certificate for %1").arg(res.baseUrl));
+                setState(
+                    ConnectionState::Disconnected,
+                    QStringLiteral("TLS verification required for %1").arg(res.baseUrl));
                 return;
             }
 
