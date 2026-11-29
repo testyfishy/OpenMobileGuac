@@ -249,6 +249,10 @@ private:
 
     void consumeHttpRequest(QTcpSocket* sock, ConnState& state)
     {
+        if (!state.rxBuf.isEmpty() && static_cast<unsigned char>(state.rxBuf.at(0)) == 0x16) {
+            sock->abort();
+            return;
+        }
         const qsizetype hdrEnd = state.rxBuf.indexOf("\r\n\r\n");
         if (hdrEnd < 0) {
             return;

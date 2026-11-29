@@ -1482,6 +1482,7 @@ void ControlDeckWidget::connectSelectedItem()
         setServerNotice(QStringLiteral("Select a device (not a folder) first."), true);
         return;
     }
+    lastConnectDeviceKey_.clear();
     connectConnectionItem(item);
 }
 
