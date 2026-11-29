@@ -214,6 +214,41 @@ protected:
             drawBadge(QRectF(48.0, 16.0, 24.0, 22.0), QStringLiteral("␣"));
             break;
         }
+        case IconKind::VoiceLiveDraft: {
+            // Live pulse dot + wavy audio bars + streaming text lines
+            p.setPen(Qt::NoPen);
+            p.setBrush(active_ ? QColor(239, 83, 80) : accent);
+            p.drawEllipse(QPointF(16.0, 17.0), 4.0, 4.0);
+            p.setPen(QPen(accent, 2.0, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(12.0, 34.0), QPointF(12.0, 38.0));
+            p.drawLine(QPointF(17.0, 29.0), QPointF(17.0, 42.0));
+            p.drawLine(QPointF(22.0, 32.0), QPointF(22.0, 39.0));
+            // Streaming draft text lines
+            p.setPen(QPen(fg, 2.0, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(32.0, 17.0), QPointF(70.0, 17.0));
+            p.drawLine(QPointF(32.0, 27.0), QPointF(64.0, 27.0));
+            p.setPen(QPen(accent, 2.0, Qt::DashLine, Qt::RoundCap));
+            p.drawLine(QPointF(32.0, 37.0), QPointF(58.0, 37.0));
+            break;
+        }
+        case IconKind::VoiceTwoPass: {
+            // Pass 1 (Fast) -> Pass 2 (Polish)
+            p.setPen(QPen(border.lighter(135), 1.3));
+            p.setBrush(QColor(34, 41, 54));
+            p.drawRoundedRect(QRectF(10.0, 16.0, 22.0, 22.0), 5.0, 5.0);
+            QFont f = font();
+            f.setPixelSize(10);
+            f.setBold(true);
+            p.setFont(f);
+            p.setPen(fg);
+            p.drawText(QRectF(10.0, 16.0, 22.0, 22.0), Qt::AlignCenter, QStringLiteral("1"));
+            p.setPen(QPen(accent, 1.8, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(36.0, 27.0), QPointF(46.0, 27.0));
+            p.drawLine(QPointF(42.0, 23.0), QPointF(46.0, 27.0));
+            p.drawLine(QPointF(42.0, 31.0), QPointF(46.0, 27.0));
+            drawBadge(QRectF(50.0, 15.0, 24.0, 24.0), QStringLiteral("2★"));
+            break;
+        }
         }
     }
 

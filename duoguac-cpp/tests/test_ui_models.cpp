@@ -12,6 +12,7 @@
 
 #include <QApplication>
 #include <QFile>
+#include <QLabel>
 #include <QLineEdit>
 #include <QPointingDevice>
 #include <QPushButton>
@@ -668,6 +669,50 @@ private slots:
         QVERIFY(passedArgs.contains(QStringLiteral("-bs 1")));
         QVERIFY(passedArgs.contains(QStringLiteral("-nf")));
         QVERIFY(passedArgs.contains(QStringLiteral("-ac 384")));
+
+        // 5) Two-pass live draft preview while speaking -> final full-context cleanup on Stop.
+        const QString twoPassWhisper = tmpDir.filePath(QStringLiteral("mock_twopass.sh"));
+        {
+            QFile wf(twoPassWhisper);
+            QVERIFY(wf.open(QIODevice::WriteOnly));
+            const QByteArray script =
+                "#!/bin/sh\n"
+                "case \"$*\" in\n"
+                "  *\"duoguac_draft_\"*) echo \"live draft hello\" ;;\n"
+                "  *) echo \"Final polished, hello world.\" ;;\n"
+                "esac\n";
+            wf.write(script);
+            wf.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+
+        SessionManager session;
+        ControlDeckWidget deck(&session, nullptr);
+        VoiceDictator* deckDict = deck.voiceDictator();
+        QVERIFY(deckDict != nullptr);
+        deckDict->setRecorderOverride(mockRec, {});
+        deckDict->setWhisperBinaryOverride(twoPassWhisper);
+        deckDict->setModelPathOverride(fakeModel);
+        deckDict->setLiveDraftEnabled(true);
+        deckDict->setDraftIntervalMs(120);
+        deckDict->setDraftMinAudioBytes(3200);
+
+        auto* previewLbl = deck.findChild<QLabel*>(QStringLiteral("voicePreviewLabel"));
+        QVERIFY(previewLbl != nullptr);
+
+        QSignalSpy partialSpy(deckDict, &VoiceDictator::partialTranscriptionReady);
+        QSignalSpy finalSpy(deckDict, &VoiceDictator::transcriptionReady);
+
+        deckDict->startRecording();
+        QCOMPARE(deckDict->state(), VoiceDictator::State::Recording);
+        QTRY_COMPARE_WITH_TIMEOUT(partialSpy.count(), 1, 4000);
+        QCOMPARE(partialSpy.at(0).at(0).toString(), QStringLiteral("live draft hello"));
+        QVERIFY(previewLbl->text().contains(QStringLiteral("live draft hello")));
+
+        deckDict->stopAndTranscribe();
+        QTRY_COMPARE_WITH_TIMEOUT(finalSpy.count(), 1, 4000);
+        QCOMPARE(finalSpy.at(0).at(0).toString(), QStringLiteral("Final polished, hello world."));
+        QVERIFY(previewLbl->text().contains(QStringLiteral("Final polished, hello world.")));
+        QCOMPARE(deckDict->state(), VoiceDictator::State::Idle);
     }
 };
 

@@ -28,6 +28,8 @@ public:
         SpaceSlide,
         VoiceTypeKeys,
         VoiceTrailingSpace,
+        VoiceLiveDraft,
+        VoiceTwoPass,
     };
 
     VisualToggleCard(
