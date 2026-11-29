@@ -196,6 +196,7 @@ private:
     bool kbSpaceSlideEnabled_ = true;
     bool voicePasteViaClipboard_ = false;
     bool voiceTrailingSpace_ = true;
+    int voiceMaxRecordSeconds_ = VoiceDictator::kDefaultMaxRecordSeconds;
     QString voiceSelectedModel_;
 
     QLabel* statusLabel_ = nullptr;
@@ -248,6 +249,7 @@ private:
     // Settings -> Voice controls
     QLabel* voiceEngineStatusLabel_ = nullptr;
     QComboBox* voiceModelCombo_ = nullptr;
+    QComboBox* voiceMaxLenCombo_ = nullptr;
     VisualToggleCard* toggleVoicePaste_ = nullptr;
     VisualToggleCard* toggleVoiceTrailingSpace_ = nullptr;
 

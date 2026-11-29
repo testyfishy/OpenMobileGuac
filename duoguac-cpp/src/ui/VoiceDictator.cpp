@@ -13,6 +13,10 @@
 #include <cmath>
 #include <cstring>
 
+#ifdef Q_OS_UNIX
+#include <sys/resource.h>
+#endif
+
 namespace duoguac {
 
 namespace {
@@ -22,9 +26,9 @@ constexpr uint16_t kChannels = 1;
 constexpr uint16_t kBitsPerSample = 16;
 constexpr qsizetype kBytesPerSecond = kSampleRate * kChannels * (kBitsPerSample / 8);
 constexpr qsizetype kMinPcmBytes = kBytesPerSecond / 10; // 100 ms
-constexpr qsizetype kMaxPcmBytes = kBytesPerSecond * 60; // 60 seconds
-constexpr int kMaxRecordMs = 60000;
-constexpr int kTranscribeTimeoutMs = 45000;
+constexpr int kMinSafeAudioCtx = 384; // Prevents Whisper repetition loops on short clips
+constexpr int kMaxAudioCtx = 1500;    // Full 30s encoder context
+constexpr int kWhisperChildNice = 10; // Lower priority so remote display & audio stay smooth
 
 void appendLe16(QByteArray& out, uint16_t value)
 {
@@ -40,26 +44,29 @@ void appendLe32(QByteArray& out, uint32_t value)
 
 int modelPriorityRank(const QString& fileName)
 {
+    // Prefer tiny.en-q5_1 first because Duo ARM64 benchmarks show 2.3x-5.9x
+    // faster-than-real-time speed across 3s-15s clips while keeping base.en-q5_1
+    // (1.3x-3.1x faster than real-time) one tap away in Settings -> Voice STT.
     const QString lower = fileName.toLower();
-    if (lower.contains(QLatin1String("base.en-q5"))) {
+    if (lower.contains(QLatin1String("tiny.en-q5"))) {
         return 0;
     }
-    if (lower.contains(QLatin1String("base.en"))) {
+    if (lower.contains(QLatin1String("tiny.en"))) {
         return 1;
     }
-    if (lower.contains(QLatin1String("tiny.en-q5"))) {
+    if (lower.contains(QLatin1String("base.en-q5"))) {
         return 2;
     }
-    if (lower.contains(QLatin1String("tiny.en"))) {
+    if (lower.contains(QLatin1String("base.en"))) {
         return 3;
     }
-    if (lower.contains(QLatin1String("small.en-q5"))) {
+    if (lower.contains(QLatin1String("tiny"))) {
         return 4;
     }
     if (lower.contains(QLatin1String("base"))) {
         return 5;
     }
-    if (lower.contains(QLatin1String("tiny"))) {
+    if (lower.contains(QLatin1String("small.en-q5"))) {
         return 6;
     }
     return 10;
@@ -70,9 +77,11 @@ int modelPriorityRank(const QString& fileName)
 VoiceDictator::VoiceDictator(QObject* parent)
     : QObject(parent)
 {
+    // Cap worker threads to half of CPU cores (max 4) so the UI, Wayland
+    // compositor, Guacamole tunnel, and audio player always retain dedicated cores.
     const int ideal = QThread::idealThreadCount();
     if (ideal >= 2) {
-        threadCount_ = std::clamp(ideal / 2, 2, 6);
+        threadCount_ = std::clamp(ideal / 2, 2, 4);
     }
 
     maxRecordTimer_.setSingleShot(true);
@@ -80,6 +89,23 @@ VoiceDictator::VoiceDictator(QObject* parent)
         if (state_ == State::Recording) {
             stopAndTranscribe();
         }
+    });
+
+    recordProgressTimer_.setSingleShot(false);
+    connect(&recordProgressTimer_, &QTimer::timeout, this, [this]() {
+        if (state_ != State::Recording) {
+            recordProgressTimer_.stop();
+            return;
+        }
+        const int elapsedSec = std::clamp(
+            static_cast<int>(recordElapsed_.elapsed() / 1000),
+            0,
+            maxRecordSeconds_);
+        emit stateChanged(
+            State::Recording,
+            QStringLiteral("Listening %1s / %2s • tap to stop & send")
+                .arg(elapsedSec)
+                .arg(maxRecordSeconds_));
     });
 
     transcribeTimeoutTimer_.setSingleShot(true);
@@ -145,19 +171,30 @@ float VoiceDictator::computeRmsLevel(const QByteArray& pcm16Chunk)
         sumSq += norm * norm;
     }
     const double rms = std::sqrt(sumSq / static_cast<double>(sampleCount));
-    // Boost perceptual microphone scale slightly so normal speech fills 0.25..0.95.
     return static_cast<float>(std::clamp(rms * 4.5, 0.0, 1.0));
+}
+
+int VoiceDictator::computeAudioContext(double durationSec) noexcept
+{
+    if (!std::isfinite(durationSec) || durationSec <= 0.0) {
+        return kMinSafeAudioCtx;
+    }
+    // Whisper encoder operates at 50 frames/sec (1500 frames = 30s).
+    // Add 64 frames (~1.28s) of trailing headroom, align to 64, and clamp to
+    // [384, 1500] so short clips skip unused padding without triggering
+    // short-context repetition loops.
+    const int needed = static_cast<int>(std::ceil(durationSec * 50.0)) + 64;
+    const int aligned = ((needed + 63) / 64) * 64;
+    return std::clamp(aligned, kMinSafeAudioCtx, kMaxAudioCtx);
 }
 
 QString VoiceDictator::sanitizeTranscript(const QString& rawOutput)
 {
     QString text = rawOutput;
-    // Remove whisper timestamp prefixes if present: [00:00:00.000 --> 00:00:02.000]
     static const QRegularExpression tsRe(
         QStringLiteral(R"(\[\d{2}:\d{2}:\d{2}\.\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}\.\d{3}\])"));
     text.remove(tsRe);
 
-    // Remove bracketed or parenthesized non-speech tags like [BLANK_AUDIO], (silence), [Music]
     static const QRegularExpression bracketTagRe(
         QStringLiteral(R"(\[(?:BLANK_AUDIO|INAUDIBLE|SILENCE|NOISE|MUSIC|APPLAUSE|LAUGHTER|[^\]]*silence[^\]]*)\])"),
         QRegularExpression::CaseInsensitiveOption);
@@ -168,7 +205,6 @@ QString VoiceDictator::sanitizeTranscript(const QString& rawOutput)
         QRegularExpression::CaseInsensitiveOption);
     text.remove(parenTagRe);
 
-    // Collapse newlines & repeated spaces into clean single-line text.
     static const QRegularExpression wsRe(QStringLiteral(R"(\s+)"));
     text.replace(wsRe, QStringLiteral(" "));
     return text.trimmed();
@@ -290,7 +326,10 @@ QString VoiceDictator::statusSummary() const
     if (model.isEmpty()) {
         return QStringLiteral("No whisper model in ~/.local/share/DuoGuac/models/");
     }
-    return QStringLiteral("Ready • %1").arg(QFileInfo(model).fileName());
+    return QStringLiteral("Ready • %1 • max %2s (%3 threads, nice +10)")
+        .arg(QFileInfo(model).fileName())
+        .arg(maxRecordSeconds_)
+        .arg(threadCount_);
 }
 
 void VoiceDictator::setWhisperBinaryOverride(const QString& path)
@@ -311,7 +350,20 @@ void VoiceDictator::setRecorderOverride(const QString& program, const QStringLis
 
 void VoiceDictator::setThreadCount(int threads)
 {
-    threadCount_ = std::clamp(threads, 1, 8);
+    threadCount_ = std::clamp(threads, 1, 6);
+}
+
+void VoiceDictator::setMaxRecordingSeconds(int seconds)
+{
+    maxRecordSeconds_ = std::clamp(seconds, kMinMaxRecordSeconds, kMaxMaxRecordSeconds);
+}
+
+double VoiceDictator::lastRealtimeFactor() const noexcept
+{
+    if (lastTranscribeMs_ <= 0 || lastAudioDurationSec_ <= 0.0) {
+        return 0.0;
+    }
+    return (lastAudioDurationSec_ * 1000.0) / static_cast<double>(lastTranscribeMs_);
 }
 
 void VoiceDictator::toggleRecording()
@@ -351,12 +403,13 @@ void VoiceDictator::startRecording()
         return;
     }
 
+    const qsizetype maxPcmBytes = kBytesPerSecond * static_cast<qsizetype>(maxRecordSeconds_);
     pcmBuffer_.clear();
-    pcmBuffer_.reserve(kBytesPerSecond * 6);
+    pcmBuffer_.reserve(std::min<qsizetype>(maxPcmBytes, kBytesPerSecond * 6));
 
     recorderProc_ = new QProcess(this);
     QProcess* proc = recorderProc_;
-    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc]() {
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc, maxPcmBytes]() {
         if (proc != recorderProc_ || state_ != State::Recording) {
             return;
         }
@@ -364,12 +417,12 @@ void VoiceDictator::startRecording()
         if (chunk.isEmpty()) {
             return;
         }
-        const qsizetype room = kMaxPcmBytes - pcmBuffer_.size();
+        const qsizetype room = maxPcmBytes - pcmBuffer_.size();
         if (room > 0) {
             pcmBuffer_.append(chunk.constData(), std::min(room, chunk.size()));
         }
         emit inputLevelChanged(computeRmsLevel(chunk));
-        if (pcmBuffer_.size() >= kMaxPcmBytes) {
+        if (pcmBuffer_.size() >= maxPcmBytes) {
             stopAndTranscribe();
         }
     });
@@ -416,8 +469,12 @@ void VoiceDictator::startRecording()
         return;
     }
 
-    maxRecordTimer_.start(kMaxRecordMs);
-    setState(State::Recording, QStringLiteral("Listening... tap to stop & send"));
+    recordElapsed_.restart();
+    maxRecordTimer_.start(maxRecordSeconds_ * 1000);
+    recordProgressTimer_.start(250);
+    setState(
+        State::Recording,
+        QStringLiteral("Listening 0s / %1s • tap to stop & send").arg(maxRecordSeconds_));
 }
 
 void VoiceDictator::stopAndTranscribe()
@@ -426,7 +483,9 @@ void VoiceDictator::stopAndTranscribe()
         return;
     }
     maxRecordTimer_.stop();
+    recordProgressTimer_.stop();
 
+    const qsizetype maxPcmBytes = kBytesPerSecond * static_cast<qsizetype>(maxRecordSeconds_);
     if (recorderProc_ != nullptr) {
         QProcess* proc = recorderProc_;
         recorderProc_ = nullptr;
@@ -439,8 +498,8 @@ void VoiceDictator::stopAndTranscribe()
             }
         }
         const QByteArray tail = proc->readAllStandardOutput();
-        if (!tail.isEmpty() && pcmBuffer_.size() < kMaxPcmBytes) {
-            const qsizetype room = kMaxPcmBytes - pcmBuffer_.size();
+        if (!tail.isEmpty() && pcmBuffer_.size() < maxPcmBytes) {
+            const qsizetype room = maxPcmBytes - pcmBuffer_.size();
             pcmBuffer_.append(tail.constData(), std::min(room, tail.size()));
         }
         proc->deleteLater();
@@ -455,6 +514,7 @@ void VoiceDictator::stopAndTranscribe()
         return;
     }
 
+    const double durationSec = static_cast<double>(pcmBuffer_.size()) / static_cast<double>(kBytesPerSecond);
     const QByteArray wavData = buildWavFromPcm16(pcmBuffer_, kSampleRate, kChannels);
     pcmBuffer_.clear();
 
@@ -475,10 +535,10 @@ void VoiceDictator::stopAndTranscribe()
     wavFile.close();
     activeWavPath_ = wavPath;
 
-    launchTranscription(wavPath);
+    launchTranscription(wavPath, durationSec);
 }
 
-void VoiceDictator::launchTranscription(const QString& wavPath)
+void VoiceDictator::launchTranscription(const QString& wavPath, double durationSec)
 {
     const QString whisperBin = resolvedWhisperBinary();
     const QString modelPath = resolvedModelPath();
@@ -489,11 +549,29 @@ void VoiceDictator::launchTranscription(const QString& wavPath)
         return;
     }
 
-    setState(State::Transcribing, QStringLiteral("Transcribing locally..."));
-    transcribeTimeoutTimer_.start(kTranscribeTimeoutMs);
+    lastAudioDurationSec_ = durationSec;
+    lastTranscribeMs_ = 0;
+    transcribeElapsed_.restart();
+
+    const int audioCtx = computeAudioContext(durationSec);
+    const int timeoutMs = std::clamp(
+        static_cast<int>(std::ceil(durationSec * 2500.0)) + 6000,
+        10000,
+        30000);
+
+    setState(
+        State::Transcribing,
+        QStringLiteral("Transcribing %1s clip locally...").arg(durationSec, 0, 'f', 1));
+    transcribeTimeoutTimer_.start(timeoutMs);
 
     whisperProc_ = new QProcess(this);
     QProcess* proc = whisperProc_;
+
+#ifdef Q_OS_UNIX
+    proc->setChildProcessModifier([]() {
+        (void)::setpriority(PRIO_PROCESS, 0, kWhisperChildNice);
+    });
+#endif
 
     connect(
         proc,
@@ -506,6 +584,7 @@ void VoiceDictator::launchTranscription(const QString& wavPath)
             }
             transcribeTimeoutTimer_.stop();
             whisperProc_ = nullptr;
+            lastTranscribeMs_ = std::max<qint64>(1, transcribeElapsed_.elapsed());
             const QString rawStdout = QString::fromUtf8(proc->readAllStandardOutput());
             const QString rawStderr = QString::fromUtf8(proc->readAllStandardError()).trimmed();
             proc->deleteLater();
@@ -550,6 +629,13 @@ void VoiceDictator::launchTranscription(const QString& wavPath)
         QStringLiteral("en"),
         QStringLiteral("-t"),
         QString::number(threadCount_),
+        QStringLiteral("-bo"),
+        QStringLiteral("1"),
+        QStringLiteral("-bs"),
+        QStringLiteral("1"),
+        QStringLiteral("-nf"),
+        QStringLiteral("-ac"),
+        QString::number(audioCtx),
         QStringLiteral("--no-timestamps"),
         QStringLiteral("--no-prints"),
     };
@@ -564,6 +650,7 @@ void VoiceDictator::cancel()
 void VoiceDictator::cancelInternal(bool emitSignals)
 {
     maxRecordTimer_.stop();
+    recordProgressTimer_.stop();
     transcribeTimeoutTimer_.stop();
 
     if (recorderProc_ != nullptr) {
