@@ -308,33 +308,35 @@ private slots:
         QVERIFY(!kb.isExtendedSymbolsActive());
 
         // Device list has kinetic touch QScroller attached and double-tap triggers connect.
-        SessionManager session;
-        ControlDeckWidget deck(&session, nullptr);
-        auto* tree = deck.findChild<QTreeWidget*>(QStringLiteral("connectionTree"));
-        QVERIFY(tree != nullptr);
-        QVERIFY(QScroller::hasScroller(tree->viewport()));
+        {
+            SessionManager session;
+            ControlDeckWidget deck(&session, nullptr);
+            auto* tree = deck.findChild<QTreeWidget*>(QStringLiteral("connectionTree"));
+            QVERIFY(tree != nullptr);
+            QVERIFY(QScroller::hasScroller(tree->viewport()));
 
-        ConnectionGroupNode root;
-        root.dataSource = QStringLiteral("postgresql");
-        root.identifier = QStringLiteral("ROOT");
-        root.name = QStringLiteral("ROOT");
-        ConnectionNode dev;
-        dev.dataSource = QStringLiteral("postgresql");
-        dev.identifier = QStringLiteral("99");
-        dev.name = QStringLiteral("TouchTap Box");
-        dev.protocol = QStringLiteral("rdp");
-        root.childConnections.append(dev);
-        emit session.connectionTreesReady({root}, {});
+            ConnectionGroupNode root;
+            root.dataSource = QStringLiteral("postgresql");
+            root.identifier = QStringLiteral("ROOT");
+            root.name = QStringLiteral("ROOT");
+            ConnectionNode dev;
+            dev.dataSource = QStringLiteral("postgresql");
+            dev.identifier = QStringLiteral("99");
+            dev.name = QStringLiteral("TouchTap Box");
+            dev.protocol = QStringLiteral("rdp");
+            root.childConnections.append(dev);
+            emit session.connectionTreesReady({root}, {});
 
-        QCOMPARE(tree->topLevelItemCount(), 1);
-        QTreeWidgetItem* item = tree->topLevelItem(0);
-        QVERIFY(item != nullptr);
+            QCOMPARE(tree->topLevelItemCount(), 1);
+            QTreeWidgetItem* item = tree->topLevelItem(0);
+            QVERIFY(item != nullptr);
 
-        QSignalSpy stateSpy(&session, &SessionManager::connectionStateChanged);
-        emit tree->itemClicked(item, 0);
-        QCOMPARE(stateSpy.count(), 0);
-        emit tree->itemClicked(item, 0);
-        QCOMPARE(stateSpy.count(), 1);
+            QSignalSpy stateSpy(&session, &SessionManager::connectionStateChanged);
+            emit tree->itemClicked(item, 0);
+            QCOMPARE(stateSpy.count(), 0);
+            emit tree->itemClicked(item, 0);
+            QCOMPARE(stateSpy.count(), 1);
+        }
 
         // Regression test: submitting/cancelling top passcode prompt must NEVER segfault.
         SessionManager promptSession;
@@ -345,29 +347,26 @@ private slots:
 
         emit promptSession.connectionParametersRequired({QStringLiteral("password")});
         QCoreApplication::processEvents();
-        auto* kbChild = manager.findChild<ControlDeckWidget*>();
-        Q_UNUSED(kbChild);
 
         const QWidgetList topLevels = QApplication::topLevelWidgets();
         QPushButton* cancelBtn = nullptr;
         TouchKeyboardWidget* mgrKb = nullptr;
         QLineEdit* promptInput = nullptr;
         for (QWidget* w : topLevels) {
-            if (auto* btn = w->findChild<QPushButton*>(QStringLiteral("topPromptCancelButton"))) {
-                cancelBtn = btn;
+            if (w->findChild<QPushButton*>(QStringLiteral("topPromptConnectButton")) == nullptr) {
+                continue;
             }
-            if (auto* k = w->findChild<TouchKeyboardWidget*>()) {
-                mgrKb = k;
+            cancelBtn = w->findChild<QPushButton*>(QStringLiteral("topPromptCancelButton"));
+            if (auto* deckWidget = w->findChild<ControlDeckWidget*>()) {
+                mgrKb = deckWidget->findChild<TouchKeyboardWidget*>();
             }
-            if (!w->findChildren<QLineEdit*>().isEmpty()
-                && w->findChild<QPushButton*>(QStringLiteral("topPromptConnectButton")) != nullptr) {
-                for (QLineEdit* le : w->findChildren<QLineEdit*>()) {
-                    if (le->minimumHeight() == 50) {
-                        promptInput = le;
-                        break;
-                    }
+            for (QLineEdit* le : w->findChildren<QLineEdit*>()) {
+                if (le->minimumHeight() == 50) {
+                    promptInput = le;
+                    break;
                 }
             }
+            break;
         }
         QVERIFY(cancelBtn != nullptr);
         QVERIFY(mgrKb != nullptr);
