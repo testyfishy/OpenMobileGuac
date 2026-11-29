@@ -537,6 +537,30 @@ private slots:
         QVERIFY(backBtn != nullptr);
         backBtn->click();
         QVERIFY(!deck.isSettingsOpen());
+
+        // Exit button requires Yes/No confirmation before emitting quitRequested().
+        QSignalSpy quitSpy(&deck, &ControlDeckWidget::quitRequested);
+        auto* exitBtn = deck.findChild<QPushButton*>(QStringLiteral("exitButton"));
+        auto* noBtn = deck.findChild<QPushButton*>(QStringLiteral("exitConfirmNoButton"));
+        auto* yesBtn = deck.findChild<QPushButton*>(QStringLiteral("exitConfirmYesButton"));
+        QVERIFY(exitBtn != nullptr);
+        QVERIFY(noBtn != nullptr);
+        QVERIFY(yesBtn != nullptr);
+        QVERIFY(!deck.isExitConfirmationOpen());
+
+        exitBtn->click();
+        QVERIFY(deck.isExitConfirmationOpen());
+        QCOMPARE(quitSpy.count(), 0);
+
+        noBtn->click();
+        QVERIFY(!deck.isExitConfirmationOpen());
+        QCOMPARE(quitSpy.count(), 0);
+
+        exitBtn->click();
+        QVERIFY(deck.isExitConfirmationOpen());
+        yesBtn->click();
+        QVERIFY(!deck.isExitConfirmationOpen());
+        QCOMPARE(quitSpy.count(), 1);
     }
 
     void localVoiceDictatorWavRmsSanitizerAndMockFlow()
