@@ -21,6 +21,7 @@
 #include <QInputMethod>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
 #include <QScreen>
@@ -213,6 +214,20 @@ DualScreenManager::DualScreenManager(
         QStringLiteral("Ready — connect to a server on the bottom screen"),
         true);
 
+    if (qApp != nullptr) {
+        connect(qApp, &QApplication::focusChanged, this, [this](QWidget*, QWidget* now) {
+            if (shuttingDown_ || controlDeck_ == nullptr || now == nullptr) {
+                return;
+            }
+            if (!controlDeck_->isAncestorOf(now)) {
+                return;
+            }
+            if (qobject_cast<QLineEdit*>(now) != nullptr || qobject_cast<QPlainTextEdit*>(now) != nullptr) {
+                lastDeckTextFocus_ = now;
+            }
+        });
+    }
+
     setupOskMonitoring();
 }
 
@@ -236,6 +251,9 @@ void DualScreenManager::swapScreens()
 {
     swapped_ = !swapped_;
     applyLayout();
+    if (session_ != nullptr && session_->connectionState() == SessionManager::ConnectionState::Connected) {
+        session_->resizeRemoteDisplay(targetRemotePixelSize());
+    }
 }
 
 int DualScreenManager::findScreenIndexByName(const QString& name) const
@@ -426,6 +444,23 @@ void DualScreenManager::activateTopWindowViaKWin()
     runKWinScript(QStringLiteral("duoguac_activate_top"), script);
 }
 
+void DualScreenManager::activateBottomWindowViaKWin()
+{
+    const QString script = QStringLiteral(
+        "(function() {"
+        "  var wins = workspace.windowList();"
+        "  for (var i = 0; i < wins.length; i++) {"
+        "    var w = wins[i];"
+        "    if (w.resourceClass === \"duoguac\" && w.caption.indexOf(\"DuoGuac Controls\") !== -1) {"
+        "      workspace.activeWindow = w;"
+        "      break;"
+        "    }"
+        "  }"
+        "})();\n");
+
+    runKWinScript(QStringLiteral("duoguac_activate_bottom"), script);
+}
+
 void DualScreenManager::setupOskMonitoring()
 {
     oskWatcher_ = new QFileSystemWatcher(this);
@@ -500,8 +535,14 @@ void DualScreenManager::setControlsRelocatedToTop(bool relocate)
 
     if (relocate) {
         QPointer<QWidget> prevFocus = QApplication::focusWidget();
-        const bool focusWasInDeck = !prevFocus.isNull()
+        bool focusWasInDeck = !prevFocus.isNull()
             && (prevFocus == controlDeck_ || controlDeck_->isAncestorOf(prevFocus));
+        if (!focusWasInDeck && !lastDeckTextFocus_.isNull()
+            && controlDeck_->isAncestorOf(lastDeckTextFocus_)
+            && lastDeckTextFocus_->isVisibleTo(controlDeck_)) {
+            prevFocus = lastDeckTextFocus_;
+            focusWasInDeck = true;
+        }
 
         bottomStack_->setCurrentWidget(oskPlaceholder_);
 
@@ -539,8 +580,18 @@ void DualScreenManager::setControlsRelocatedToTop(bool relocate)
     bottomStack_->setCurrentWidget(bottomControlHost_);
     if (hasActiveTopPrompt_ && topPromptHost_ != nullptr) {
         topStack_->setCurrentWidget(topPromptHost_);
-    } else if (displayWidget_ != nullptr) {
-        topStack_->setCurrentWidget(displayWidget_);
+    } else {
+        bottomWindow_->raise();
+        bottomWindow_->activateWindow();
+        activateBottomWindowViaKWin();
+        if (displayWidget_ != nullptr) {
+            topStack_->setCurrentWidget(displayWidget_);
+        }
+        if (!lastDeckTextFocus_.isNull()
+            && controlDeck_->isAncestorOf(lastDeckTextFocus_)
+            && lastDeckTextFocus_->isVisibleTo(controlDeck_)) {
+            lastDeckTextFocus_->setFocus(Qt::OtherFocusReason);
+        }
     }
 }
 

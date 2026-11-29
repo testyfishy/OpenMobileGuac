@@ -2,6 +2,7 @@
 
 #include "ui/HapticFeedback.h"
 
+#include <QEventPoint>
 #include <QHideEvent>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -11,6 +12,7 @@
 #include <QSizePolicy>
 #include <QStackedWidget>
 #include <QTimer>
+#include <QTouchEvent>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -54,6 +56,7 @@ public:
         , mainLabel_(mainLabel)
         , compact_(compact)
     {
+        setAttribute(Qt::WA_AcceptTouchEvents, true);
         setFocusPolicy(Qt::NoFocus);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
         setMinimumWidth(0);
@@ -130,143 +133,123 @@ public:
     std::function<void(QWidget*)> hidePreview;
 
 protected:
+    bool event(QEvent* ev) override
+    {
+        switch (ev->type()) {
+        case QEvent::TouchBegin: {
+            auto* tev = static_cast<QTouchEvent*>(ev);
+            if (!touchActive_ && !tev->points().isEmpty()) {
+                const QEventPoint& pt = tev->points().constFirst();
+                touchActive_ = true;
+                activeTouchId_ = pt.id();
+                lastTouchPos_ = pt.position();
+                handlePointerPress(lastTouchPos_);
+                ev->accept();
+                return true;
+            }
+            break;
+        }
+        case QEvent::TouchUpdate: {
+            if (touchActive_) {
+                auto* tev = static_cast<QTouchEvent*>(ev);
+                for (const QEventPoint& pt : tev->points()) {
+                    if (pt.id() == activeTouchId_) {
+                        lastTouchPos_ = pt.position();
+                        if (pt.state() == QEventPoint::Released) {
+                            touchActive_ = false;
+                            activeTouchId_ = -1;
+                            handlePointerRelease(lastTouchPos_);
+                        } else {
+                            handlePointerMove(lastTouchPos_);
+                        }
+                        break;
+                    }
+                }
+                ev->accept();
+                return true;
+            }
+            break;
+        }
+        case QEvent::TouchEnd: {
+            if (touchActive_) {
+                auto* tev = static_cast<QTouchEvent*>(ev);
+                for (const QEventPoint& pt : tev->points()) {
+                    if (pt.id() == activeTouchId_) {
+                        lastTouchPos_ = pt.position();
+                        break;
+                    }
+                }
+                touchActive_ = false;
+                activeTouchId_ = -1;
+                handlePointerRelease(lastTouchPos_);
+                ev->accept();
+                return true;
+            }
+            break;
+        }
+        case QEvent::TouchCancel:
+            if (touchActive_) {
+                touchActive_ = false;
+                activeTouchId_ = -1;
+                cancelPointerState();
+                ev->accept();
+                return true;
+            }
+            break;
+        default:
+            break;
+        }
+        return QPushButton::event(ev);
+    }
+
     void mousePressEvent(QMouseEvent* ev) override
     {
+        if (touchActive_ || ev->source() != Qt::MouseEventNotSynthesized) {
+            ev->accept();
+            return;
+        }
         if (ev->button() != Qt::LeftButton) {
             QPushButton::mousePressEvent(ev);
             return;
         }
         ev->accept();
-        pressed_ = true;
-        longPressed_ = false;
-        repeated_ = false;
-        sliding_ = false;
-        pressPos_ = ev->position();
-        slideAccumX_ = 0.0;
-
-        HapticFeedback::instance().trigger(
-            role_ == Role::Normal ? HapticStrength::Light : HapticStrength::Medium);
-
-        const bool wantPreview = (role_ == Role::Normal)
-            || (mainLabel_ == QLatin1String(",") || mainLabel_ == QLatin1String("."));
-        if (showPreview && wantPreview) {
-            const QString& bubbleText = previewLabel_.isEmpty() ? mainLabel_ : previewLabel_;
-            showPreview(this, bubbleText, false);
-        }
-
-        if (onLongPress && !hintLabel_.isEmpty()) {
-            longPressTimer_.start(kLongPressDelayMs);
-        } else if (onRepeat) {
-            repeatDelayTimer_.start(kRepeatDelayMs);
-        }
-        update();
+        handlePointerPress(ev->position());
     }
 
     void mouseMoveEvent(QMouseEvent* ev) override
     {
+        if (touchActive_ || ev->source() != Qt::MouseEventNotSynthesized) {
+            ev->accept();
+            return;
+        }
         if (!pressed_) {
             QPushButton::mouseMoveEvent(ev);
             return;
         }
-
-        if (role_ == Role::Space && onSpaceSlide) {
-            const qreal dx = ev->position().x() - pressPos_.x();
-            if (!sliding_ && std::abs(dx) >= kSpaceSlideStepPx) {
-                sliding_ = true;
-                slideAccumX_ = dx;
-            } else if (sliding_) {
-                slideAccumX_ += (ev->position().x() - lastMovePos_.x());
-            }
-            lastMovePos_ = ev->position();
-
-            if (sliding_) {
-                int steps = 0;
-                while (slideAccumX_ >= kSpaceSlideStepPx) {
-                    ++steps;
-                    slideAccumX_ -= kSpaceSlideStepPx;
-                }
-                while (slideAccumX_ <= -kSpaceSlideStepPx) {
-                    --steps;
-                    slideAccumX_ += kSpaceSlideStepPx;
-                }
-                if (steps != 0) {
-                    HapticFeedback::instance().trigger(HapticStrength::Light);
-                    const auto slideCb = onSpaceSlide;
-                    if (slideCb) {
-                        slideCb(steps);
-                    }
-                }
-            }
-            ev->accept();
-            return;
-        }
-
-        lastMovePos_ = ev->position();
         ev->accept();
+        handlePointerMove(ev->position());
     }
 
     void hideEvent(QHideEvent* ev) override
     {
-        longPressTimer_.stop();
-        repeatDelayTimer_.stop();
-        repeatTimer_.stop();
-        if (pressed_ && hidePreview) {
-            const auto hideCb = hidePreview;
-            hideCb(this);
-        }
-        pressed_ = false;
-        longPressed_ = false;
-        repeated_ = false;
-        sliding_ = false;
+        touchActive_ = false;
+        activeTouchId_ = -1;
+        cancelPointerState();
         QPushButton::hideEvent(ev);
     }
 
     void mouseReleaseEvent(QMouseEvent* ev) override
     {
+        if (touchActive_ || ev->source() != Qt::MouseEventNotSynthesized) {
+            ev->accept();
+            return;
+        }
         if (ev->button() != Qt::LeftButton || !pressed_) {
             QPushButton::mouseReleaseEvent(ev);
             return;
         }
         ev->accept();
-        longPressTimer_.stop();
-        repeatDelayTimer_.stop();
-        repeatTimer_.stop();
-
-        if (hidePreview) {
-            const auto hideCb = hidePreview;
-            hideCb(this);
-        }
-
-        const QRect hitRect = rect().adjusted(-10, -10, 10, 10);
-        const bool inside = hitRect.contains(ev->position().toPoint());
-
-        const bool wasLong = longPressed_;
-        const bool wasRepeated = repeated_;
-        const bool wasSliding = sliding_;
-
-        pressed_ = false;
-        longPressed_ = false;
-        repeated_ = false;
-        sliding_ = false;
-        update();
-
-        if (wasSliding) {
-            return;
-        }
-        if (wasLong) {
-            const auto lpCb = onLongPress;
-            if (lpCb) {
-                lpCb();
-            }
-            return;
-        }
-        if (wasRepeated) {
-            return;
-        }
-        if (inside && onTap) {
-            const auto tapCb = onTap;
-            tapCb();
-        }
+        handlePointerRelease(ev->position());
     }
 
     void paintEvent(QPaintEvent*) override
@@ -355,6 +338,132 @@ protected:
     }
 
 private:
+    void handlePointerPress(const QPointF& pos)
+    {
+        pressed_ = true;
+        longPressed_ = false;
+        repeated_ = false;
+        sliding_ = false;
+        pressPos_ = pos;
+        lastMovePos_ = pos;
+        slideAccumX_ = 0.0;
+
+        HapticFeedback::instance().trigger(
+            role_ == Role::Normal ? HapticStrength::Light : HapticStrength::Medium);
+
+        const bool wantPreview = (role_ == Role::Normal)
+            || (mainLabel_ == QLatin1String(",") || mainLabel_ == QLatin1String("."));
+        if (showPreview && wantPreview) {
+            const auto prevCb = showPreview;
+            const QString& bubbleText = previewLabel_.isEmpty() ? mainLabel_ : previewLabel_;
+            prevCb(this, bubbleText, false);
+        }
+
+        if (onLongPress && !hintLabel_.isEmpty()) {
+            longPressTimer_.start(kLongPressDelayMs);
+        } else if (onRepeat) {
+            repeatDelayTimer_.start(kRepeatDelayMs);
+        }
+        update();
+    }
+
+    void handlePointerMove(const QPointF& pos)
+    {
+        if (!pressed_) {
+            return;
+        }
+        if (role_ == Role::Space && onSpaceSlide) {
+            const qreal dx = pos.x() - pressPos_.x();
+            if (!sliding_ && std::abs(dx) >= kSpaceSlideStepPx) {
+                sliding_ = true;
+                slideAccumX_ = dx;
+            } else if (sliding_) {
+                slideAccumX_ += (pos.x() - lastMovePos_.x());
+            }
+            lastMovePos_ = pos;
+
+            if (sliding_) {
+                int steps = 0;
+                while (slideAccumX_ >= kSpaceSlideStepPx) {
+                    ++steps;
+                    slideAccumX_ -= kSpaceSlideStepPx;
+                }
+                while (slideAccumX_ <= -kSpaceSlideStepPx) {
+                    --steps;
+                    slideAccumX_ += kSpaceSlideStepPx;
+                }
+                if (steps != 0) {
+                    HapticFeedback::instance().trigger(HapticStrength::Light);
+                    const auto slideCb = onSpaceSlide;
+                    if (slideCb) {
+                        slideCb(steps);
+                    }
+                }
+            }
+            return;
+        }
+        lastMovePos_ = pos;
+    }
+
+    void handlePointerRelease(const QPointF& pos)
+    {
+        longPressTimer_.stop();
+        repeatDelayTimer_.stop();
+        repeatTimer_.stop();
+
+        if (hidePreview) {
+            const auto hideCb = hidePreview;
+            hideCb(this);
+        }
+
+        const QRect hitRect = rect().adjusted(-10, -10, 10, 10);
+        const bool inside = hitRect.contains(pos.toPoint());
+
+        const bool wasLong = longPressed_;
+        const bool wasRepeated = repeated_;
+        const bool wasSliding = sliding_;
+
+        pressed_ = false;
+        longPressed_ = false;
+        repeated_ = false;
+        sliding_ = false;
+        update();
+
+        if (wasSliding) {
+            return;
+        }
+        if (wasLong) {
+            const auto lpCb = onLongPress;
+            if (lpCb) {
+                lpCb();
+            }
+            return;
+        }
+        if (wasRepeated) {
+            return;
+        }
+        if (inside && onTap) {
+            const auto tapCb = onTap;
+            tapCb();
+        }
+    }
+
+    void cancelPointerState()
+    {
+        longPressTimer_.stop();
+        repeatDelayTimer_.stop();
+        repeatTimer_.stop();
+        if (pressed_ && hidePreview) {
+            const auto hideCb = hidePreview;
+            hideCb(this);
+        }
+        pressed_ = false;
+        longPressed_ = false;
+        repeated_ = false;
+        sliding_ = false;
+        update();
+    }
+
     TouchKeyboardWidget* owner_ = nullptr;
     Role role_ = Role::Normal;
     QString mainLabel_;
@@ -366,6 +475,9 @@ private:
     bool longPressed_ = false;
     bool repeated_ = false;
     bool sliding_ = false;
+    bool touchActive_ = false;
+    int activeTouchId_ = -1;
+    QPointF lastTouchPos_;
     QPointF pressPos_;
     QPointF lastMovePos_;
     qreal slideAccumX_ = 0.0;
@@ -561,23 +673,25 @@ void TouchKeyboardWidget::clearOneShotModifiers()
     }
 }
 
-QVector<KeyEvent> TouchKeyboardWidget::pressCharKey(char32_t unshiftedChar)
+QVector<KeyEvent> TouchKeyboardWidget::pressCharKey(char32_t unshiftedChar, bool applyShift)
 {
-    const bool shiftHeld = modifierState(Modifier::Shift) != ModState::Off;
+    const bool shiftHeld = applyShift && (modifierState(Modifier::Shift) != ModState::Off);
     const bool shiftLocked = modifierState(Modifier::Shift) == ModState::Locked;
     const bool ctrlOnce = modifierState(Modifier::Ctrl) == ModState::Once;
     const bool altOnce = modifierState(Modifier::Alt) == ModState::Once;
     const bool superOnce = modifierState(Modifier::Super) == ModState::Once;
-    const bool shiftOnce = modifierState(Modifier::Shift) == ModState::Once;
+    const bool shiftOnce = applyShift && (modifierState(Modifier::Shift) == ModState::Once);
     const bool altGrOnce = modifierState(Modifier::AltGr) == ModState::Once;
 
     char32_t resolvedChar = unshiftedChar;
-    if (unshiftedChar >= U'a' && unshiftedChar <= U'z') {
-        resolvedChar = shiftHeld
-            ? static_cast<char32_t>(unshiftedChar - (U'a' - U'A'))
-            : unshiftedChar;
-    } else if (shiftHeld) {
-        resolvedChar = shiftUsChar(unshiftedChar);
+    if (applyShift) {
+        if (unshiftedChar >= U'a' && unshiftedChar <= U'z') {
+            resolvedChar = shiftHeld
+                ? static_cast<char32_t>(unshiftedChar - (U'a' - U'A'))
+                : unshiftedChar;
+        } else if (shiftHeld) {
+            resolvedChar = shiftUsChar(unshiftedChar);
+        }
     }
 
     const uint32_t targetKs = unicodeToKeysym(resolvedChar);
@@ -775,7 +889,7 @@ void TouchKeyboardWidget::buildUi()
         addModBarBtn(QStringLiteral("Ctrl"), Modifier::Ctrl);
         addModBarBtn(QStringLiteral("Alt"), Modifier::Alt);
         addModBarBtn(QStringLiteral("Win"), Modifier::Super);
-        addNamedBarBtn(QStringLiteral("Del"), keysym::Delete);
+        addNamedBarBtn(QStringLiteral("Del"), keysym::Delete, true);
         addNamedBarBtn(QStringLiteral("←"), keysym::Left, true);
         addNamedBarBtn(QStringLiteral("↓"), keysym::Down, true);
         addNamedBarBtn(QStringLiteral("↑"), keysym::Up, true);
@@ -836,7 +950,7 @@ QWidget* TouchKeyboardWidget::buildLettersPage()
         const char32_t ch = s.ch;
         const char32_t altCh = s.altChar;
         btn->onTap = [this, ch]() { pressCharKey(ch); };
-        btn->onLongPress = [this, altCh]() { pressCharKey(altCh); };
+        btn->onLongPress = [this, altCh]() { pressCharKey(altCh, false); };
         btn->showPreview = [this](QWidget* w, const QString& text, bool isAlt) {
             showKeyPreview(w, text, isAlt);
         };
@@ -947,8 +1061,8 @@ QWidget* TouchKeyboardWidget::buildLettersPage()
         compact_,
         QStringLiteral("-"));
     commaBtn->setMinimumHeight(minH);
-    commaBtn->onTap = [this]() { pressCharKey(U','); };
-    commaBtn->onLongPress = [this]() { pressCharKey(U'-'); };
+    commaBtn->onTap = [this]() { pressCharKey(U',', false); };
+    commaBtn->onLongPress = [this]() { pressCharKey(U'-', false); };
     commaBtn->showPreview = [this](QWidget* w, const QString& text, bool isAlt) {
         showKeyPreview(w, text, isAlt);
     };
@@ -980,8 +1094,8 @@ QWidget* TouchKeyboardWidget::buildLettersPage()
         compact_,
         QStringLiteral("/"));
     dotBtn->setMinimumHeight(minH);
-    dotBtn->onTap = [this]() { pressCharKey(U'.'); };
-    dotBtn->onLongPress = [this]() { pressCharKey(U'/'); };
+    dotBtn->onTap = [this]() { pressCharKey(U'.', false); };
+    dotBtn->onLongPress = [this]() { pressCharKey(U'/', false); };
     dotBtn->showPreview = [this](QWidget* w, const QString& text, bool isAlt) {
         showKeyPreview(w, text, isAlt);
     };
@@ -1018,9 +1132,9 @@ QWidget* TouchKeyboardWidget::buildSymbolsPage()
         btn->setMinimumHeight(minH);
         const char32_t ch = s.ch;
         const char32_t altCh = s.altChar;
-        btn->onTap = [this, ch]() { pressCharKey(ch); };
+        btn->onTap = [this, ch]() { pressCharKey(ch, false); };
         if (altCh != 0) {
-            btn->onLongPress = [this, altCh]() { pressCharKey(altCh); };
+            btn->onLongPress = [this, altCh]() { pressCharKey(altCh, false); };
         }
         btn->showPreview = [this](QWidget* w, const QString& text, bool isAlt) {
             showKeyPreview(w, text, isAlt);
@@ -1153,7 +1267,7 @@ QWidget* TouchKeyboardWidget::buildExtSymbolsPage()
             s.altLabel != nullptr ? QString::fromLatin1(s.altLabel) : QString());
         btn->setMinimumHeight(minH);
         const char32_t ch = s.ch;
-        btn->onTap = [this, ch]() { pressCharKey(ch); };
+        btn->onTap = [this, ch]() { pressCharKey(ch, false); };
         btn->showPreview = [this](QWidget* w, const QString& text, bool isAlt) {
             showKeyPreview(w, text, isAlt);
         };
@@ -1357,16 +1471,22 @@ QWidget* TouchKeyboardWidget::buildFnPage()
 
     auto* commaBtn = createGboardKey(QStringLiteral(","), GboardKeyButton::Role::Utility, this, compact_);
     commaBtn->setMinimumHeight(minH);
-    commaBtn->onTap = [this]() { pressCharKey(U','); };
+    commaBtn->onTap = [this]() { pressCharKey(U',', false); };
     r4->addWidget(commaBtn, 2);
 
     auto* spaceBtn = makeUtilBtn(QStringLiteral("Space"), GboardKeyButton::Role::Space);
     spaceBtn->onTap = [this]() { pressNamedKey(0x20u); };
+    spaceBtn->onSpaceSlide = [this](int steps) {
+        const uint32_t ks = (steps > 0) ? keysym::Right : keysym::Left;
+        for (int i = 0; i < std::abs(steps); ++i) {
+            pressNamedKey(ks);
+        }
+    };
     r4->addWidget(spaceBtn, 10);
 
     auto* dotBtn = createGboardKey(QStringLiteral("."), GboardKeyButton::Role::Utility, this, compact_);
     dotBtn->setMinimumHeight(minH);
-    dotBtn->onTap = [this]() { pressCharKey(U'.'); };
+    dotBtn->onTap = [this]() { pressCharKey(U'.', false); };
     r4->addWidget(dotBtn, 2);
 
     auto* enterBtn = makeUtilBtn(QStringLiteral("↵"), GboardKeyButton::Role::Accent);

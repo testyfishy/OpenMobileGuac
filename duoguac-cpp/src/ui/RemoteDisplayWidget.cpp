@@ -213,7 +213,10 @@ void RemoteDisplayWidget::mousePressEvent(QMouseEvent* event)
         return;
     }
     const QPoint pt = mapToRemoteInt(event->position());
-    emit mouseInput(pt.x(), pt.y(), qtButtonsToGuacMask(event->buttons()));
+    const int mask = qtButtonsToGuacMask(event->buttons());
+    mouseButtonsDown_ = mask;
+    lastMouseRemotePos_ = pt;
+    emit mouseInput(pt.x(), pt.y(), mask);
     event->accept();
 }
 
@@ -223,7 +226,10 @@ void RemoteDisplayWidget::mouseMoveEvent(QMouseEvent* event)
         return;
     }
     const QPoint pt = mapToRemoteInt(event->position());
-    emit mouseInput(pt.x(), pt.y(), qtButtonsToGuacMask(event->buttons()));
+    const int mask = qtButtonsToGuacMask(event->buttons());
+    mouseButtonsDown_ = mask;
+    lastMouseRemotePos_ = pt;
+    emit mouseInput(pt.x(), pt.y(), mask);
     event->accept();
 }
 
@@ -233,7 +239,10 @@ void RemoteDisplayWidget::mouseReleaseEvent(QMouseEvent* event)
         return;
     }
     const QPoint pt = mapToRemoteInt(event->position());
-    emit mouseInput(pt.x(), pt.y(), qtButtonsToGuacMask(event->buttons()));
+    const int mask = qtButtonsToGuacMask(event->buttons());
+    mouseButtonsDown_ = mask;
+    lastMouseRemotePos_ = pt;
+    emit mouseInput(pt.x(), pt.y(), mask);
     event->accept();
 }
 
@@ -309,6 +318,10 @@ bool RemoteDisplayWidget::handleTouchEvent(QTouchEvent* touchEvent)
         const QPointF center = (p0 + p1) * 0.5;
 
         if (!pinchActive_ || touchEvent->type() == QEvent::TouchBegin) {
+            if (!pinchActive_ && mouseButtonsDown_ != 0) {
+                emit mouseInput(lastMouseRemotePos_.x(), lastMouseRemotePos_.y(), 0);
+                mouseButtonsDown_ = 0;
+            }
             pinchActive_ = true;
             lastPinchSpan_ = span;
             lastPinchCenter_ = center;

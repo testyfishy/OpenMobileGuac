@@ -30,19 +30,19 @@ void strengthParams(
 {
     switch (strength) {
     case HapticStrength::Light:
-        outDurationMs = 12;
-        outStrong = 0x3000;
-        outWeak = 0x4500;
-        break;
-    case HapticStrength::Medium:
         outDurationMs = 18;
-        outStrong = 0x5500;
+        outStrong = 0x6000;
         outWeak = 0x7000;
         break;
-    case HapticStrength::Heavy:
+    case HapticStrength::Medium:
         outDurationMs = 26;
-        outStrong = 0x8000;
-        outWeak = 0x9000;
+        outStrong = 0x9000;
+        outWeak = 0xA000;
+        break;
+    case HapticStrength::Heavy:
+        outDurationMs = 36;
+        outStrong = 0xC000;
+        outWeak = 0xD000;
         break;
     }
 }
@@ -181,6 +181,16 @@ void HapticFeedback::probeDevice()
         maxEffects_ = maxEff;
         deviceName_ = name;
 
+        struct input_event gainEv;
+        std::memset(&gainEv, 0, sizeof(gainEv));
+        gainEv.type = EV_FF;
+        gainEv.code = FF_GAIN;
+        gainEv.value = 0xFFFF;
+        const ssize_t gainWritten = ::write(fd_, &gainEv, sizeof(gainEv));
+        if (gainWritten < 0) {
+            qWarning("Haptics FF_GAIN write failed on %s: %s", qPrintable(devPath), std::strerror(errno));
+        }
+
         if (maxEffects_ >= 3) {
             effectIds_[0] = uploadRumbleOrPeriodic(-1, HapticStrength::Light);
             effectIds_[1] = uploadRumbleOrPeriodic(-1, HapticStrength::Medium);
@@ -246,7 +256,10 @@ void HapticFeedback::trigger(HapticStrength strength)
     playEv.code = static_cast<uint16_t>(effectId);
     playEv.value = 1;
     const ssize_t n = ::write(fd_, &playEv, sizeof(playEv));
-    Q_UNUSED(n);
+    if (n < 0 && !writeErrorLogged_) {
+        writeErrorLogged_ = true;
+        qWarning("Haptics playback write failed on %s: %s", qPrintable(deviceName_), std::strerror(errno));
+    }
 #else
     Q_UNUSED(strength);
 #endif

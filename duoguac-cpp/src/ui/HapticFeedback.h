@@ -46,6 +46,7 @@ private:
     bool singleSlotValid_ = false;
     QString deviceName_;
     QElapsedTimer throttleTimer_;
+    bool writeErrorLogged_ = false;
 };
 
 } // namespace duoguac

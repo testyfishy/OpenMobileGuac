@@ -703,6 +703,17 @@ void SessionManager::reconnectSession()
     startTunnelConnect();
 }
 
+void SessionManager::resizeRemoteDisplay(const QSize& displayPixelSize)
+{
+    if (displayPixelSize.isEmpty()) {
+        return;
+    }
+    targetSize_ = displayPixelSize;
+    if (!destroying_ && state_ == ConnectionState::Connected) {
+        client_.sendSize(targetSize_.width(), targetSize_.height());
+    }
+}
+
 void SessionManager::scheduleReconnect(const QString& reason)
 {
     ++reconnectAttempts_;
@@ -799,7 +810,13 @@ void SessionManager::sendClipboardText(const QString& text, bool alsoPaste)
         const bool isTerminal = (proto == QLatin1String("ssh")
             || proto == QLatin1String("telnet")
             || proto == QLatin1String("kubernetes"));
-        client_.sendKeyEvents(buildChordEvents(true, false, isTerminal, false, 0, U'v'));
+        const QVector<KeyEvent> pasteEvents = buildChordEvents(true, false, isTerminal, false, 0, U'v');
+        QPointer<SessionManager> self(this);
+        QTimer::singleShot(150, this, [self, pasteEvents]() {
+            if (self && !self->destroying_ && self->state_ == ConnectionState::Connected) {
+                self->client_.sendKeyEvents(pasteEvents);
+            }
+        });
     }
 }
 

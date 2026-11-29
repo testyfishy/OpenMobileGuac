@@ -65,6 +65,8 @@ private:
     bool pinchActive_ = false;
     qreal lastPinchSpan_ = 0.0;
     QPointF lastPinchCenter_;
+    int mouseButtonsDown_ = 0;
+    QPoint lastMouseRemotePos_;
 };
 
 } // namespace duoguac

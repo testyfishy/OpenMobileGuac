@@ -53,7 +53,7 @@ public:
     void setExtendedSymbolsActive(bool active);
     void releaseLockedModifiers();
 
-    QVector<KeyEvent> pressCharKey(char32_t unshiftedChar);
+    QVector<KeyEvent> pressCharKey(char32_t unshiftedChar, bool applyShift = true);
     QVector<KeyEvent> pressNamedKey(uint32_t keysym);
     QVector<KeyEvent> triggerCombo(
         bool ctrl,

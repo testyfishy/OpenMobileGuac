@@ -552,6 +552,32 @@ private slots:
             mockServer.hasInstruction(QStringLiteral("end"), {QStringLiteral("0")}),
             5000);
 
+        // Delayed Send & Paste transmits clipboard before Ctrl+V chord, and resizeRemoteDisplay sends size.
+        mockServer.receivedInstructions.clear();
+        session.sendClipboardText(QStringLiteral("paste-me"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            mockServer.hasInstruction(QStringLiteral("clipboard"))
+                && mockServer.hasInstruction(QStringLiteral("end")),
+            5000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            mockServer.hasInstruction(
+                QStringLiteral("key"),
+                {QString::number(keysym::ControlL), QStringLiteral("1")}),
+            5000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            mockServer.hasInstruction(
+                QStringLiteral("key"),
+                {QString::number(0x76u), QStringLiteral("1")}),
+            5000);
+
+        mockServer.receivedInstructions.clear();
+        session.resizeRemoteDisplay(QSize(1024, 768));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            mockServer.hasInstruction(
+                QStringLiteral("size"),
+                {QStringLiteral("1024"), QStringLiteral("768")}),
+            5000);
+
         // Phase G: Server protocol error keeps real error message and does NOT emit "Session ended by server"
         const qsizetype stateCountBeforeError = stateSpy.count();
         mockServer.sendTunnelInstruction(
