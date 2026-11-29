@@ -103,6 +103,7 @@ private:
     struct VoiceUiBinding {
         QPointer<QPushButton> button;
         QPointer<QProgressBar> levelBar;
+        QPointer<QLabel> previewLabel;
         QPointer<QLabel> statusLabel;
     };
 
@@ -150,6 +151,7 @@ private:
 
     void updateVoiceUi(VoiceDictator::State state, const QString& statusText);
     void updateVoiceLevels(float level);
+    void handleVoicePartialDraft(const QString& draftText);
     void handleVoiceTranscript(const QString& text);
     void handleVoiceError(const QString& message);
     void refreshVoiceModelsUi();
@@ -196,6 +198,8 @@ private:
     bool kbSpaceSlideEnabled_ = true;
     bool voicePasteViaClipboard_ = false;
     bool voiceTrailingSpace_ = true;
+    bool voiceLiveDraftEnabled_ = true;
+    bool voiceTwoPassPolishEnabled_ = true;
     int voiceMaxRecordSeconds_ = VoiceDictator::kDefaultMaxRecordSeconds;
     QString voiceSelectedModel_;
 
@@ -250,6 +254,8 @@ private:
     QLabel* voiceEngineStatusLabel_ = nullptr;
     QComboBox* voiceModelCombo_ = nullptr;
     QComboBox* voiceMaxLenCombo_ = nullptr;
+    VisualToggleCard* toggleVoiceLiveDraft_ = nullptr;
+    VisualToggleCard* toggleVoiceTwoPass_ = nullptr;
     VisualToggleCard* toggleVoicePaste_ = nullptr;
     VisualToggleCard* toggleVoiceTrailingSpace_ = nullptr;
 

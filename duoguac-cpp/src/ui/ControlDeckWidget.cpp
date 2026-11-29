@@ -218,6 +218,8 @@ ControlDeckWidget::ControlDeckWidget(
 {
     loadPreferences();
     voiceDictator_->setMaxRecordingSeconds(voiceMaxRecordSeconds_);
+    voiceDictator_->setLiveDraftEnabled(voiceLiveDraftEnabled_);
+    voiceDictator_->setTwoPassPolishEnabled(voiceTwoPassPolishEnabled_);
     if (!voiceSelectedModel_.isEmpty()) {
         voiceDictator_->setModelPathOverride(voiceSelectedModel_);
     }
@@ -231,6 +233,7 @@ ControlDeckWidget::ControlDeckWidget(
 
     connect(voiceDictator_, &VoiceDictator::stateChanged, this, &ControlDeckWidget::updateVoiceUi);
     connect(voiceDictator_, &VoiceDictator::inputLevelChanged, this, &ControlDeckWidget::updateVoiceLevels);
+    connect(voiceDictator_, &VoiceDictator::partialTranscriptionReady, this, &ControlDeckWidget::handleVoicePartialDraft);
     connect(voiceDictator_, &VoiceDictator::transcriptionReady, this, &ControlDeckWidget::handleVoiceTranscript);
     connect(voiceDictator_, &VoiceDictator::errorOccurred, this, &ControlDeckWidget::handleVoiceError);
 
@@ -614,6 +617,8 @@ void ControlDeckWidget::loadPreferences()
 
     voicePasteViaClipboard_ = settings.value(QStringLiteral("voice/pasteViaClipboard"), false).toBool();
     voiceTrailingSpace_ = settings.value(QStringLiteral("voice/trailingSpace"), true).toBool();
+    voiceLiveDraftEnabled_ = settings.value(QStringLiteral("voice/liveDraft"), true).toBool();
+    voiceTwoPassPolishEnabled_ = settings.value(QStringLiteral("voice/twoPassPolish"), true).toBool();
     voiceMaxRecordSeconds_ = std::clamp(
         settings.value(QStringLiteral("voice/maxRecordSeconds"), VoiceDictator::kDefaultMaxRecordSeconds).toInt(),
         VoiceDictator::kMinMaxRecordSeconds,
@@ -654,6 +659,8 @@ void ControlDeckWidget::saveVoiceSettings() const
     QSettings settings(QStringLiteral("DuoGuac"), QStringLiteral("DuoGuac"));
     settings.setValue(QStringLiteral("voice/pasteViaClipboard"), voicePasteViaClipboard_);
     settings.setValue(QStringLiteral("voice/trailingSpace"), voiceTrailingSpace_);
+    settings.setValue(QStringLiteral("voice/liveDraft"), voiceLiveDraftEnabled_);
+    settings.setValue(QStringLiteral("voice/twoPassPolish"), voiceTwoPassPolishEnabled_);
     settings.setValue(QStringLiteral("voice/maxRecordSeconds"), voiceMaxRecordSeconds_);
     settings.setValue(QStringLiteral("voice/modelPath"), voiceSelectedModel_);
 }
@@ -1000,10 +1007,22 @@ QWidget* ControlDeckWidget::buildVoiceDictationBar(QWidget* parent, bool compact
     vbox->setContentsMargins(6, 6, 6, 6);
     vbox->setSpacing(4);
 
+    auto* previewLbl = new QLabel(
+        QStringLiteral("Live draft appears here as you speak..."),
+        box);
+    previewLbl->setObjectName(QStringLiteral("voicePreviewLabel"));
+    previewLbl->setWordWrap(true);
+    previewLbl->setMinimumHeight(compact ? 36 : 42);
+    previewLbl->setMaximumHeight(compact ? 58 : 68);
+    previewLbl->setStyleSheet(QStringLiteral(
+        "background-color: #121722; border: 1px solid #253044; border-radius: 6px;"
+        "padding: 4px 7px; color: #7f93b2; font-size: 12px; font-style: italic;"));
+    vbox->addWidget(previewLbl);
+
     auto* micBtn = new QPushButton(QStringLiteral("🎤 Dictate to Remote"), box);
     micBtn->setObjectName(QStringLiteral("voiceDictateButton"));
     micBtn->setFocusPolicy(Qt::NoFocus);
-    micBtn->setMinimumHeight(compact ? 48 : 52);
+    micBtn->setMinimumHeight(compact ? 44 : 48);
     micBtn->setProperty("voiceState", QStringLiteral("idle"));
     connect(micBtn, &QPushButton::clicked, this, [this]() {
         HapticFeedback::instance().trigger(HapticStrength::Medium);
@@ -1015,11 +1034,11 @@ QWidget* ControlDeckWidget::buildVoiceDictationBar(QWidget* parent, bool compact
     levelBar->setRange(0, 100);
     levelBar->setValue(0);
     levelBar->setTextVisible(false);
-    levelBar->setFixedHeight(6);
+    levelBar->setFixedHeight(5);
     vbox->addWidget(levelBar);
 
     auto* statusLbl = new QLabel(voiceDictator_->isReady()
-            ? QStringLiteral("Offline C++ STT ready • Tap to speak")
+            ? QStringLiteral("Offline C++ STT ready • Live draft + full-context polish")
             : voiceDictator_->statusSummary(),
         box);
     statusLbl->setObjectName(QStringLiteral("voiceStatusLabel"));
@@ -1028,7 +1047,7 @@ QWidget* ControlDeckWidget::buildVoiceDictationBar(QWidget* parent, bool compact
     vbox->addWidget(statusLbl);
 
     voiceUiBindings_.removeIf([](const VoiceUiBinding& b) { return b.button.isNull(); });
-    voiceUiBindings_.append({micBtn, levelBar, statusLbl});
+    voiceUiBindings_.append({micBtn, levelBar, previewLbl, statusLbl});
     return box;
 }
 
@@ -1038,12 +1057,13 @@ void ControlDeckWidget::updateVoiceUi(VoiceDictator::State state, const QString&
     QString btnText = QStringLiteral("🎤 Dictate to Remote");
     if (state == VoiceDictator::State::Recording) {
         stateProp = QStringLiteral("recording");
-        btnText = QStringLiteral("⏹ Stop & Send");
+        btnText = QStringLiteral("⏹ Stop & Polish");
     } else if (state == VoiceDictator::State::Transcribing) {
         stateProp = QStringLiteral("transcribing");
-        btnText = QStringLiteral("⏳ Transcribing...");
+        btnText = QStringLiteral("✨ Refining...");
     }
 
+    const QString draft = voiceDictator_->currentDraftText();
     voiceUiBindings_.removeIf([](const VoiceUiBinding& b) { return b.button.isNull(); });
     for (const VoiceUiBinding& b : voiceUiBindings_) {
         if (!b.button.isNull()) {
@@ -1053,12 +1073,40 @@ void ControlDeckWidget::updateVoiceUi(VoiceDictator::State state, const QString&
             b.button->style()->polish(b.button);
             b.button->update();
         }
+        if (!b.previewLabel.isNull()) {
+            if (state == VoiceDictator::State::Recording && draft.isEmpty()) {
+                b.previewLabel->setStyleSheet(QStringLiteral(
+                    "background-color: #141c2b; border: 1px solid #35598a; border-radius: 6px;"
+                    "padding: 4px 7px; color: #8ec5ff; font-size: 12px; font-style: italic;"));
+                b.previewLabel->setText(QStringLiteral("● Listening... live draft updating as you speak"));
+            } else if (state == VoiceDictator::State::Transcribing) {
+                b.previewLabel->setStyleSheet(QStringLiteral(
+                    "background-color: #211c12; border: 1px solid #9c7426; border-radius: 6px;"
+                    "padding: 4px 7px; color: #f6ce7a; font-size: 12px; font-weight: 600;"));
+                b.previewLabel->setText(draft.isEmpty()
+                        ? QStringLiteral("✨ Processing full-context transcription...")
+                        : QStringLiteral("✨ Polishing: \"%1\"").arg(draft));
+            }
+        }
         if (!b.statusLabel.isNull()) {
             b.statusLabel->setStyleSheet(QStringLiteral("color: #b7ccf0; font-size: 11px; font-weight: 600;"));
             b.statusLabel->setText(statusText);
         }
         if (!b.levelBar.isNull() && state != VoiceDictator::State::Recording) {
             b.levelBar->setValue(0);
+        }
+    }
+}
+
+void ControlDeckWidget::handleVoicePartialDraft(const QString& draftText)
+{
+    voiceUiBindings_.removeIf([](const VoiceUiBinding& b) { return b.button.isNull(); });
+    for (const VoiceUiBinding& b : voiceUiBindings_) {
+        if (!b.previewLabel.isNull()) {
+            b.previewLabel->setStyleSheet(QStringLiteral(
+                "background-color: #142033; border: 1px solid #3d79c7; border-radius: 6px;"
+                "padding: 4px 7px; color: #9ad2ff; font-size: 12px; font-style: italic; font-weight: 600;"));
+            b.previewLabel->setText(QStringLiteral("● Live: \"%1\"").arg(draftText));
         }
     }
 }
@@ -1084,7 +1132,6 @@ void ControlDeckWidget::handleVoiceTranscript(const QString& text)
     }
     HapticFeedback::instance().trigger(HapticStrength::Light);
 
-    const QString preview = text.size() > 36 ? (text.left(36) + QStringLiteral("...")) : text;
     const double sec = static_cast<double>(voiceDictator_->lastTranscriptionMs()) / 1000.0;
     const double rtf = voiceDictator_->lastRealtimeFactor();
     const QString timing = (sec > 0.0 && rtf > 0.0)
@@ -1092,9 +1139,15 @@ void ControlDeckWidget::handleVoiceTranscript(const QString& text)
         : QString();
     voiceUiBindings_.removeIf([](const VoiceUiBinding& b) { return b.button.isNull(); });
     for (const VoiceUiBinding& b : voiceUiBindings_) {
+        if (!b.previewLabel.isNull()) {
+            b.previewLabel->setStyleSheet(QStringLiteral(
+                "background-color: #12241b; border: 1px solid #2e7a52; border-radius: 6px;"
+                "padding: 4px 7px; color: #8af0b6; font-size: 12px; font-weight: 600;"));
+            b.previewLabel->setText(QStringLiteral("✓ \"%1\"").arg(text));
+        }
         if (!b.statusLabel.isNull()) {
             b.statusLabel->setStyleSheet(QStringLiteral("color: #7ee2a8; font-size: 11px; font-weight: 600;"));
-            b.statusLabel->setText(QStringLiteral("Sent%1: \"%2\"").arg(timing, preview));
+            b.statusLabel->setText(QStringLiteral("Sent polished transcript%1").arg(timing));
         }
     }
 }
@@ -2025,6 +2078,38 @@ QWidget* ControlDeckWidget::buildVoiceSettingsPage(QWidget* parent)
     engineLayout->addWidget(tipLbl);
 
     vbox->addWidget(engineCard);
+
+    vbox->addWidget(makeSectionHeader(QStringLiteral("LIVE DRAFT & FULL-CONTEXT CLEANUP"), page));
+
+    toggleVoiceLiveDraft_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::VoiceLiveDraft,
+        QStringLiteral("Live Draft Preview while Speaking"),
+        QStringLiteral("Shows a fast live guesstimate on-screen as you talk (2 threads, nice +12)."),
+        voiceLiveDraftEnabled_,
+        page);
+    toggleVoiceLiveDraft_->setObjectName(QStringLiteral("toggleVoiceLiveDraft"));
+    connect(toggleVoiceLiveDraft_, &VisualToggleCard::toggled, this, [this](bool on) {
+        voiceLiveDraftEnabled_ = on;
+        voiceDictator_->setLiveDraftEnabled(on);
+        saveVoiceSettings();
+        refreshVoiceModelsUi();
+    });
+    vbox->addWidget(toggleVoiceLiveDraft_);
+
+    toggleVoiceTwoPass_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::VoiceTwoPass,
+        QStringLiteral("Two-Pass Full-Context Cleanup (Base Model)"),
+        QStringLiteral("Uses fast tiny model for live draft, then revises full context with base model on Stop."),
+        voiceTwoPassPolishEnabled_,
+        page);
+    toggleVoiceTwoPass_->setObjectName(QStringLiteral("toggleVoiceTwoPass"));
+    connect(toggleVoiceTwoPass_, &VisualToggleCard::toggled, this, [this](bool on) {
+        voiceTwoPassPolishEnabled_ = on;
+        voiceDictator_->setTwoPassPolishEnabled(on);
+        saveVoiceSettings();
+        refreshVoiceModelsUi();
+    });
+    vbox->addWidget(toggleVoiceTwoPass_);
 
     vbox->addWidget(makeSectionHeader(QStringLiteral("REMOTE DELIVERY"), page));
 
