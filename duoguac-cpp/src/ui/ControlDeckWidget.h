@@ -199,7 +199,7 @@ private:
     bool voicePasteViaClipboard_ = false;
     bool voiceTrailingSpace_ = true;
     bool voiceLiveDraftEnabled_ = true;
-    bool voiceTwoPassPolishEnabled_ = true;
+    bool voiceTwoPassPolishEnabled_ = false;
     int voiceMaxRecordSeconds_ = VoiceDictator::kDefaultMaxRecordSeconds;
     QString voiceSelectedModel_;
 

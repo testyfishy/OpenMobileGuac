@@ -47,48 +47,60 @@ void appendLe32(QByteArray& out, uint32_t value)
 
 int fastModelRank(const QString& fileName)
 {
+    // Duo ARMv8-A NEON 5-model x 12-clip benchmark winner:
+    // ggml-tiny.en-q8_0 (4.30x RT, 5.2% WER, 95.7 MB RSS) beats both q5_1
+    // (byte-aligned 8-bit NEON avoids 5-bit unpack overhead) and base models
+    // on overall speed-to-accuracy cost-performance.
     const QString lower = fileName.toLower();
-    if (lower.contains(QLatin1String("tiny.en-q5"))) {
+    if (lower.contains(QLatin1String("tiny.en-q8"))) {
         return 0;
     }
-    if (lower.contains(QLatin1String("tiny.en"))) {
+    if (lower.contains(QLatin1String("tiny.en-q5"))) {
         return 1;
     }
-    if (lower.contains(QLatin1String("base.en-q5"))) {
+    if (lower.contains(QLatin1String("tiny.en"))) {
         return 2;
     }
-    if (lower.contains(QLatin1String("base.en"))) {
+    if (lower.contains(QLatin1String("base.en-q8"))) {
         return 3;
     }
-    if (lower.contains(QLatin1String("tiny"))) {
+    if (lower.contains(QLatin1String("base.en-q5"))) {
         return 4;
     }
-    if (lower.contains(QLatin1String("base"))) {
+    if (lower.contains(QLatin1String("base.en"))) {
         return 5;
+    }
+    if (lower.contains(QLatin1String("tiny"))) {
+        return 6;
+    }
+    if (lower.contains(QLatin1String("base"))) {
+        return 7;
     }
     return 10;
 }
 
 int polishModelRank(const QString& fileName)
 {
-    // Duo qualitative multi-tier WER assessment showed ggml-base.en-q5_1
-    // achieves 0.0%–3.3% WER on long 28–30 word contextual paragraphs with
-    // natural punctuation while still running 2.4x–3.1x faster than real-time.
+    // Optional prose-polish final model: base.en-q8_0 runs 23% faster than
+    // base.en-q5_1 on Duo ARMv8 NEON (2.82x vs 2.29x RT).
     const QString lower = fileName.toLower();
-    if (lower.contains(QLatin1String("base.en-q5"))) {
+    if (lower.contains(QLatin1String("base.en-q8"))) {
         return 0;
     }
-    if (lower.contains(QLatin1String("base.en"))) {
+    if (lower.contains(QLatin1String("base.en-q5"))) {
         return 1;
     }
-    if (lower.contains(QLatin1String("base"))) {
+    if (lower.contains(QLatin1String("base.en"))) {
         return 2;
     }
-    if (lower.contains(QLatin1String("tiny.en-q5"))) {
+    if (lower.contains(QLatin1String("base"))) {
         return 3;
     }
-    if (lower.contains(QLatin1String("tiny.en"))) {
+    if (lower.contains(QLatin1String("tiny.en-q8"))) {
         return 4;
+    }
+    if (lower.contains(QLatin1String("tiny.en-q5"))) {
+        return 5;
     }
     return 10;
 }

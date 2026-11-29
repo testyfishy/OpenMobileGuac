@@ -618,7 +618,7 @@ void ControlDeckWidget::loadPreferences()
     voicePasteViaClipboard_ = settings.value(QStringLiteral("voice/pasteViaClipboard"), false).toBool();
     voiceTrailingSpace_ = settings.value(QStringLiteral("voice/trailingSpace"), true).toBool();
     voiceLiveDraftEnabled_ = settings.value(QStringLiteral("voice/liveDraft"), true).toBool();
-    voiceTwoPassPolishEnabled_ = settings.value(QStringLiteral("voice/twoPassPolish"), true).toBool();
+    voiceTwoPassPolishEnabled_ = settings.value(QStringLiteral("voice/twoPassPolish"), false).toBool();
     voiceMaxRecordSeconds_ = std::clamp(
         settings.value(QStringLiteral("voice/maxRecordSeconds"), VoiceDictator::kDefaultMaxRecordSeconds).toInt(),
         VoiceDictator::kMinMaxRecordSeconds,
@@ -1176,12 +1176,25 @@ void ControlDeckWidget::refreshVoiceModelsUi()
     }
     const QSignalBlocker blocker(voiceModelCombo_);
     voiceModelCombo_->clear();
-    voiceModelCombo_->addItem(QStringLiteral("Auto-detect best local model"), QString());
+    voiceModelCombo_->addItem(QStringLiteral("Auto — Recommended (tiny.en-q8_0 • 4.3× RT)"), QString());
     const QStringList models = VoiceDictator::findAvailableModels();
     int selectIdx = 0;
     for (int i = 0; i < models.size(); ++i) {
         const QString& path = models.at(i);
-        voiceModelCombo_->addItem(QFileInfo(path).fileName(), path);
+        const QString fname = QFileInfo(path).fileName();
+        QString label = fname;
+        if (fname.contains(QLatin1String("tiny.en-q8"), Qt::CaseInsensitive)) {
+            label = fname + QStringLiteral("  (Recommended • 4.3× RT, 96 MB)");
+        } else if (fname.contains(QLatin1String("tiny.en-q5"), Qt::CaseInsensitive)) {
+            label = fname + QStringLiteral("  (Ultra-Light • 4.2× RT, 85 MB)");
+        } else if (fname.contains(QLatin1String("base.en-q8"), Qt::CaseInsensitive)) {
+            label = fname + QStringLiteral("  (Prose Polish • 2.8× RT, 154 MB)");
+        } else if (fname.contains(QLatin1String("base.en-q5"), Qt::CaseInsensitive)) {
+            label = fname + QStringLiteral("  (Base Compact • 2.3× RT, 131 MB)");
+        } else if (fname.contains(QLatin1String("small.en"), Qt::CaseInsensitive)) {
+            label = fname + QStringLiteral("  (Max Accuracy • 0.7× RT, Slow)");
+        }
+        voiceModelCombo_->addItem(label, path);
         if (!voiceSelectedModel_.isEmpty() && path == voiceSelectedModel_) {
             selectIdx = i + 1;
         }
@@ -2098,8 +2111,8 @@ QWidget* ControlDeckWidget::buildVoiceSettingsPage(QWidget* parent)
 
     toggleVoiceTwoPass_ = new VisualToggleCard(
         VisualToggleCard::IconKind::VoiceTwoPass,
-        QStringLiteral("Two-Pass Full-Context Cleanup (Base Model)"),
-        QStringLiteral("Uses fast tiny model for live draft, then revises full context with base model on Stop."),
+        QStringLiteral("Upgrade Final Pass to Base Model (Prose Polish)"),
+        QStringLiteral("OFF = Fast full-context cleanup with tiny-q8 (4.3× RT). ON = Final cleanup with base-q8 (2.8× RT)."),
         voiceTwoPassPolishEnabled_,
         page);
     toggleVoiceTwoPass_->setObjectName(QStringLiteral("toggleVoiceTwoPass"));
