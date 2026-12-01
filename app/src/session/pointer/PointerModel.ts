@@ -45,6 +45,7 @@
  */
 
 import type { DragGesture, Gesture, PinchGesture } from '../gesture/GestureRecognizer.ts';
+import { magneticGain, type CursorClass } from '../precision/CursorClassifier.ts';
 import {
   canPan,
   clampToRemotePixel,
@@ -116,6 +117,8 @@ export interface PointerConfig {
   readonly threeFingerTap: boolean;
   /** Three-finger double tap = reset the zoom; off = ignored. */
   readonly threeFingerDoubleTap: boolean;
+  /** Magnetic 0.5x micro-precision gain over ResizeH/ResizeV/Hand cursors on sub-4px moves. */
+  readonly magneticPrecision: boolean;
 }
 
 export const DEFAULT_POINTER_CONFIG: PointerConfig = {
@@ -134,6 +137,7 @@ export const DEFAULT_POINTER_CONFIG: PointerConfig = {
   twoFingerTap: true,
   threeFingerTap: true,
   threeFingerDoubleTap: true,
+  magneticPrecision: true,
 };
 
 /** Finger speeds (screen px/ms) between which the acceleration ramps in. */
@@ -323,10 +327,17 @@ export class PointerModel {
   private ignoring: DragOwner | null = null;
   /** Direct mode: how the current one-finger pan was resolved at its start. */
   private directPanAs: 'viewport' | 'drag' = 'viewport';
+  /** Current semantic cursor class for magnetic micro-precision deceleration. */
+  private cursorClass: CursorClass = 'Unknown';
 
   constructor(config: Partial<PointerConfig> = {}) {
     this.config = { ...DEFAULT_POINTER_CONFIG, ...config };
     this.scroll = new AxisLockedScroll(this.config.scrollStepPx);
+  }
+
+  /** Update the classified remote cursor shape (for magnetic micro-precision gain). */
+  setCursorClass(cursorClass: CursorClass): void {
+    this.cursorClass = cursorClass;
   }
 
   getConfig(): PointerConfig {
@@ -652,7 +663,10 @@ export class PointerModel {
     out: PointerOutput,
   ): void {
     if (g.dx === 0 && g.dy === 0) return;
-    const gain = accelerationGain(Math.hypot(g.vx, g.vy), this.config);
+    const mag = this.config.magneticPrecision
+      ? magneticGain(this.cursorClass, Math.hypot(g.dx, g.dy))
+      : 1;
+    const gain = accelerationGain(Math.hypot(g.vx, g.vy), this.config) * mag;
     const scale = scaleOf(vp);
     const k = scale > 0 ? gain / scale : gain;
     this.pointer = clampFloat(vp, {

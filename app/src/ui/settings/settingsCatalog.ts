@@ -144,7 +144,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
       {
         id: 'picture',
         title: () => P().groups.picture,
-        items: ['fitMode', 'displayAlign', 'quality'],
+        items: ['fitMode', 'displayAlign', 'quality', 'smartDamageFollow'],
       },
       {
         id: 'remote-size',
@@ -186,7 +186,13 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
       {
         id: 'trackpad',
         title: () => P().groups.trackpad,
-        items: ['pointerSpeed', 'pointerAcceleration', 'largeCursor'],
+        items: [
+          'pointerSpeed',
+          'pointerAcceleration',
+          'largeCursor',
+          'magneticPrecision',
+          'precisionLoupe',
+        ],
       },
       { id: 'feedback', title: () => P().groups.feedback, items: ['haptics'] },
       { id: 'advanced', title: () => P().advanced, items: ['pointerLock'], advanced: true },
@@ -224,7 +230,14 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
       {
         id: 'typing',
         title: () => P().groups.typing,
-        items: ['keyboardAutocorrect', 'keyboardCapitals', 'textInputMode', 'textInputBar'],
+        items: [
+          'keyboardAutocorrect',
+          'keyboardCapitals',
+          'textInputMode',
+          'textInputBar',
+          'predictiveEcho',
+          'ibeamTypePill',
+        ],
       },
       { id: 'advanced', title: () => P().advanced, items: ['commandKey'], advanced: true },
     ],

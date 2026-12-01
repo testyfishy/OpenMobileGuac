@@ -29,6 +29,9 @@ export const sessionEs: SessionStrings = {
     resuming: 'Reconectando…',
     viewOnlyPill: 'Solo ver · toca para desactivar',
     reconnectToApply: 'Reconectar para aplicar',
+    typePill: 'Escribir',
+    predictiveEchoLabel: 'Vista previa local',
+    loupeLabel: 'Lupa de precisión',
     remoteDesktop: (title: string) => `Escritorio remoto: ${title}`,
     remoteDesktopRole: 'escritorio remoto',
     trackpadSurface: 'Trackpad para el puntero remoto',
@@ -670,6 +673,21 @@ export const sessionEs: SessionStrings = {
       'Ordenadores y tabletas: captura el ratón para el movimiento relativo (Esc lo libera)',
     largeCursor: 'Cursor grande',
     largeCursorHint: 'Puntero más grande y de alto contraste',
+    magneticPrecision: 'Precisión magnética en bordes y enlaces',
+    magneticPrecisionHint:
+      'Reduce suavemente los micro-movimientos sobre bordes de ventana y enlaces para no pasarse de largo',
+    precisionLoupe: 'Lupa de precisión',
+    precisionLoupeHint:
+      'Muestra una lupa local 3× encima del dedo al mantener pulsado para apuntar',
+    smartDamageFollow: 'Seguimiento inteligente al escribir',
+    smartDamageFollowHint:
+      'Con el zoom ampliado, sigue los cambios localizados al escribir (se pausa al mover la vista manualmente)',
+    predictiveEcho: 'Vista previa local en redes lentas',
+    predictiveEchoHint:
+      'Muestra localmente las letras sin confirmar cuando la latencia supera 60 ms (nunca en contraseñas)',
+    ibeamTypePill: 'Botón «Escribir» en campos de texto',
+    ibeamTypePillHint:
+      'Muestra un botón discreto «Escribir» al tocar un cursor de texto en lugar de abrir el teclado solo',
     scrolling: 'Desplazamiento',
     twoFingerDrag: 'Arrastrar con dos dedos',
     scrollRemote: 'Desplazar el remoto',
@@ -1035,6 +1053,15 @@ export const sessionEs: SessionStrings = {
     sent: 'Enviado',
     instructions: (n: number) => `${n} ${plural(n, 'instrucción', 'instrucciones')}`,
     frames: 'Fotogramas',
+    rtt: 'Latencia de red (RTT)',
+    jitter: 'Variación de red (jitter)',
+    linkHealth: 'Estado del enlace',
+    healthTiers: {
+      unknown: 'midiendo…',
+      good: 'bueno',
+      fair: 'regular',
+      poor: 'lento',
+    },
     processingLag: 'Retraso al procesar fotogramas',
     frameRate: 'Fotogramas por segundo (cliente / servidor)',
     desktopFrameRate: 'Fotogramas por segundo del escritorio remoto',

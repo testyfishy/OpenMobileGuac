@@ -194,6 +194,18 @@ export interface SessionSettings {
   keySetLongPress?: boolean;
   /** Holding the toolbar's Send button types the clipboard as keystrokes. */
   pasteLongPress?: boolean;
+
+  // ---- Smart-safe precision, follow & high-RTT ergonomics
+  /** Magnetic 0.5x micro-precision gain over resize borders and links (sub-4px moves). */
+  magneticPrecision?: boolean;
+  /** Follow localized typing damage when zoomed in (respects manual pans). */
+  smartDamageFollow?: boolean;
+  /** High-RTT (>60 ms) password-safe speculative local typing echo. */
+  predictiveEcho?: boolean;
+  /** Show a non-intrusive 1-tap "Type" pill when clicking a text I-beam cursor. */
+  ibeamTypePill?: boolean;
+  /** Show a 3x local optical magnifier loupe during precision touch-and-hold. */
+  precisionLoupe?: boolean;
 }
 
 export type TapDismissMode = 'off' | 'hide-click' | 'hide-only';
@@ -276,6 +288,11 @@ export const DEFAULT_SESSION_SETTINGS: ResolvedSessionSettings = {
   remoteFiles: 'ask',
   receivedFiles: 'downloads',
   microphone: false,
+  magneticPrecision: true,
+  smartDamageFollow: true,
+  predictiveEcho: true,
+  ibeamTypePill: true,
+  precisionLoupe: false,
 };
 
 export const MIN_POINTER_SPEED = 0.25;
@@ -417,6 +434,11 @@ export function normalizeSessionSettings(
     remoteFiles: oneOf(raw['remoteFiles'], REMOTE_FILES_POLICIES, d.remoteFiles),
     receivedFiles: oneOf(raw['receivedFiles'], RECEIVED_FILES_MODES, d.receivedFiles),
     microphone: bool(raw['microphone'], d.microphone),
+    magneticPrecision: bool(raw['magneticPrecision'], d.magneticPrecision),
+    smartDamageFollow: bool(raw['smartDamageFollow'], d.smartDamageFollow),
+    predictiveEcho: bool(raw['predictiveEcho'], d.predictiveEcho),
+    ibeamTypePill: bool(raw['ibeamTypePill'], d.ibeamTypePill),
+    precisionLoupe: bool(raw['precisionLoupe'], d.precisionLoupe),
   };
 }
 
@@ -479,6 +501,11 @@ export const INPUT_SETTING_KEYS = [
   'remoteFiles',
   'receivedFiles',
   'microphone',
+  'magneticPrecision',
+  'smartDamageFollow',
+  'predictiveEcho',
+  'ibeamTypePill',
+  'precisionLoupe',
 ] as const satisfies readonly (keyof SessionSettings)[];
 
 /**
@@ -520,6 +547,7 @@ export function pointerConfigFromSettings(s: SessionSettings): Partial<PointerCo
     twoFingerTap: r.gestureTwoFingerTap,
     threeFingerTap: r.gestureThreeFingerTap,
     threeFingerDoubleTap: r.gestureZoomReset,
+    magneticPrecision: r.magneticPrecision,
   };
 }
 

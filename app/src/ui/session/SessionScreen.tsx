@@ -197,6 +197,15 @@ export interface SessionScreenProps {
    * box. Absent: always ask, and the prompt offers no Remember box (Demo, joined sessions).
    */
   credentialMemory?: CredentialMemory & { readonly policy: RememberPolicy };
+  /** Multi-session canvas hibernation registration hook (returns unsubscribe). */
+  onRegisterHibernation?: (hooks: {
+    readonly isLive: () => boolean;
+    readonly hasActiveTransfer: () => boolean;
+    readonly hasActivePip: () => boolean;
+    readonly hasActiveAudio: () => boolean;
+    readonly hibernate: () => string | null;
+    readonly restore: () => void;
+  }) => () => void;
 }
 
 /**
@@ -343,6 +352,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const displayRef = useRef<HTMLDivElement>(null);
   const gestureRef = useRef<HTMLDivElement>(null);
   const cursorRef = useRef<HTMLDivElement>(null);
+  const loupeRef = useRef<HTMLCanvasElement>(null);
   const fieldRef = useRef<HTMLTextAreaElement>(null);
   const probeRef = useRef<HTMLDivElement>(null);
   const chromeRef = useRef<HTMLDivElement>(null);
@@ -428,12 +438,22 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       field,
       safeAreaProbe,
       chromeRoot,
+      loupe: loupeRef.current,
+    });
+    const unregHibernation = latest.current.onRegisterHibernation?.({
+      isLive: () => controller.isConnected(),
+      hasActiveTransfer: () => controller.hasActiveTransfer(),
+      hasActivePip: () => controller.hasActivePip(),
+      hasActiveAudio: () => controller.hasActiveAudio(),
+      hibernate: () => controller.hibernateCanvas(),
+      restore: () => controller.restoreCanvas(),
     });
     const kb = onNativeKeyboard((open, height) => {
       nativeKeyboardRef.current = open;
       controller.setNativeKeyboard(open, height);
     });
     return () => {
+      unregHibernation?.();
       kb.dispose();
       controller.detach();
     };
@@ -1073,12 +1093,26 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         <div ref={probeRef} className="omg-safe-probe" aria-hidden="true" />
         <div ref={stageRef} className="omg-stage">
           <div ref={displayRef} className="omg-display" />
+          {snap.frozenSnapshotUrl && (
+            <img
+              className="omg-frozen-frame"
+              src={snap.frozenSnapshotUrl}
+              alt=""
+              aria-hidden="true"
+            />
+          )}
           <div ref={cursorRef} className="omg-cursor" aria-hidden="true">
             <div data-cursor-image="" />
             <div data-cursor-fallback="">
               <CursorArrow />
             </div>
           </div>
+          <canvas
+            ref={loupeRef}
+            className="omg-loupe"
+            aria-label={t.screen.loupeLabel}
+            aria-hidden={!snap.loupeActive}
+          />
           <div
             ref={gestureRef}
             className="omg-gesture"
@@ -1405,12 +1439,34 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                 />
               )}
 
+              {snap.predictiveEchoText.length > 0 && (
+                <div
+                  className="omg-echo-pill"
+                  role="status"
+                  aria-label={t.screen.predictiveEchoLabel}
+                >
+                  {snap.predictiveEchoText}
+                </div>
+              )}
+
               {snap.viewOnly ||
               snap.reconnectToApply ||
               snap.quietReconnect ||
+              snap.showTypePill ||
               snap.microphone !== 'off' ||
               snap.viewers.length > 0 ? (
                 <div className="omg-pills">
+                  {snap.showTypePill && !snap.keyboardActive ? (
+                    <ChromeButton
+                      className="omg-pill omg-pill--type"
+                      onClick={() => {
+                        controller.showKeyboard();
+                        nativeShowKeyboard();
+                      }}
+                    >
+                      {t.screen.typePill}
+                    </ChromeButton>
+                  ) : null}
                   {snap.microphone !== 'off' ? (
                     <ChromeButton
                       className="omg-pill omg-pill--mic"
