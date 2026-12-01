@@ -227,6 +227,7 @@ ControlDeckWidget::ControlDeckWidget(
     buildUi();
     applyTrackpadSettingsToAll();
     applyKeyboardSettingsToAll();
+    applySmartFeatureSettings();
     refreshServerList();
     updateActiveServerBanner();
     refreshVoiceModelsUi();
@@ -327,6 +328,10 @@ ControlDeckWidget::ControlDeckWidget(
             if (state == SessionManager::ConnectionState::Disconnected) {
                 lastTappedConnIdx_ = -1;
                 lastConnectDeviceKey_.clear();
+                updateLinkQualityBadge({});
+                if (typeHintButton_ != nullptr) {
+                    typeHintButton_->hide();
+                }
                 keyboard_->releaseLockedModifiers();
                 for (const QPointer<TouchKeyboardWidget>& kb : splitKeyboards_) {
                     if (!kb.isNull()) {
@@ -337,6 +342,20 @@ ControlDeckWidget::ControlDeckWidget(
                 tabs_->setCurrentIndex(0);
             }
         });
+
+    connect(session_, &SessionManager::linkQualityChanged, this, &ControlDeckWidget::updateLinkQualityBadge);
+    connect(session_, &SessionManager::cursorClassChanged, this, [this](CursorClassifier::CursorClass cls) {
+        if (trackpad_ != nullptr) {
+            trackpad_->setCursorClass(cls);
+        }
+        splitTrackpads_.removeIf([](const QPointer<TrackpadWidget>& p) { return p.isNull(); });
+        for (const QPointer<TrackpadWidget>& pad : splitTrackpads_) {
+            if (!pad.isNull()) {
+                pad->setCursorClass(cls);
+            }
+        }
+    });
+    connect(session_, &SessionManager::ibeamClicked, this, &ControlDeckWidget::showIbeamTypePill);
 
     connect(session_, &SessionManager::remoteClipboardChanged, this, [this](const QString& text) {
         if (clipboardEdit_ != nullptr) {
@@ -603,6 +622,7 @@ void ControlDeckWidget::loadPreferences()
         0.5,
         3.0);
     trackpadSettings_.pointerAcceleration = settings.value(QStringLiteral("trackpad/acceleration"), true).toBool();
+    trackpadSettings_.magneticPrecision = settings.value(QStringLiteral("trackpad/magneticPrecision"), true).toBool();
     trackpadSettings_.tapToLeftClick = settings.value(QStringLiteral("trackpad/tapLeft"), true).toBool();
     trackpadSettings_.twoFingerRightClick = settings.value(QStringLiteral("trackpad/twoFingerRight"), true).toBool();
     trackpadSettings_.twoFingerScroll = settings.value(QStringLiteral("trackpad/twoFingerScroll"), true).toBool();
@@ -613,6 +633,9 @@ void ControlDeckWidget::loadPreferences()
     kbHapticsEnabled_ = settings.value(QStringLiteral("keyboard/haptics"), true).toBool();
     kbPreviewEnabled_ = settings.value(QStringLiteral("keyboard/keyPreview"), true).toBool();
     kbSpaceSlideEnabled_ = settings.value(QStringLiteral("keyboard/spacebarSlide"), true).toBool();
+    smartFollowEnabled_ = settings.value(QStringLiteral("display/smartFollow"), true).toBool();
+    predictiveEchoEnabled_ = settings.value(QStringLiteral("keyboard/predictiveEcho"), true).toBool();
+    precisionLoupeEnabled_ = settings.value(QStringLiteral("display/precisionLoupe"), false).toBool();
     HapticFeedback::instance().setEnabled(kbHapticsEnabled_);
 
     voicePasteViaClipboard_ = settings.value(QStringLiteral("voice/pasteViaClipboard"), false).toBool();
@@ -638,12 +661,14 @@ void ControlDeckWidget::saveTrackpadSettings() const
     QSettings settings(QStringLiteral("DuoGuac"), QStringLiteral("DuoGuac"));
     settings.setValue(QStringLiteral("trackpad/sensitivity"), trackpadSettings_.sensitivity);
     settings.setValue(QStringLiteral("trackpad/acceleration"), trackpadSettings_.pointerAcceleration);
+    settings.setValue(QStringLiteral("trackpad/magneticPrecision"), trackpadSettings_.magneticPrecision);
     settings.setValue(QStringLiteral("trackpad/tapLeft"), trackpadSettings_.tapToLeftClick);
     settings.setValue(QStringLiteral("trackpad/twoFingerRight"), trackpadSettings_.twoFingerRightClick);
     settings.setValue(QStringLiteral("trackpad/twoFingerScroll"), trackpadSettings_.twoFingerScroll);
     settings.setValue(QStringLiteral("trackpad/naturalScroll"), trackpadSettings_.naturalScroll);
     settings.setValue(QStringLiteral("trackpad/showSpeedBar"), trackpadSettings_.showSpeedBar);
     settings.setValue(QStringLiteral("trackpad/showScrollButtons"), trackpadSettings_.showScrollButtons);
+    settings.setValue(QStringLiteral("display/precisionLoupe"), precisionLoupeEnabled_);
 }
 
 void ControlDeckWidget::saveKeyboardSettings() const
@@ -652,6 +677,8 @@ void ControlDeckWidget::saveKeyboardSettings() const
     settings.setValue(QStringLiteral("keyboard/haptics"), kbHapticsEnabled_);
     settings.setValue(QStringLiteral("keyboard/keyPreview"), kbPreviewEnabled_);
     settings.setValue(QStringLiteral("keyboard/spacebarSlide"), kbSpaceSlideEnabled_);
+    settings.setValue(QStringLiteral("display/smartFollow"), smartFollowEnabled_);
+    settings.setValue(QStringLiteral("keyboard/predictiveEcho"), predictiveEchoEnabled_);
 }
 
 void ControlDeckWidget::saveVoiceSettings() const
@@ -696,6 +723,88 @@ void ControlDeckWidget::applyKeyboardSettingsToAll()
     }
 }
 
+void ControlDeckWidget::applySmartFeatureSettings()
+{
+    if (session_ != nullptr) {
+        session_->setSmartFollowEnabled(smartFollowEnabled_);
+        session_->setPredictiveEchoEnabled(predictiveEchoEnabled_);
+    }
+    if (display_ != nullptr) {
+        display_->setSmartFollowEnabled(smartFollowEnabled_);
+        display_->setLoupeEnabled(precisionLoupeEnabled_);
+    }
+    if (trackpad_ != nullptr) {
+        trackpad_->setLoupeActive(precisionLoupeEnabled_);
+    }
+    splitTrackpads_.removeIf([](const QPointer<TrackpadWidget>& p) { return p.isNull(); });
+    for (const QPointer<TrackpadWidget>& pad : splitTrackpads_) {
+        if (!pad.isNull()) {
+            pad->setLoupeActive(precisionLoupeEnabled_);
+        }
+    }
+}
+
+void ControlDeckWidget::setLoupeEnabled(bool enabled)
+{
+    if (precisionLoupeEnabled_ == enabled) {
+        return;
+    }
+    precisionLoupeEnabled_ = enabled;
+    applySmartFeatureSettings();
+    if (togglePrecisionLoupe_ != nullptr) {
+        const QSignalBlocker blocker(togglePrecisionLoupe_);
+        togglePrecisionLoupe_->setChecked(enabled);
+    }
+    saveTrackpadSettings();
+}
+
+void ControlDeckWidget::updateLinkQualityBadge(SyncGovernor::LinkQuality quality)
+{
+    if (linkStatusLabel_ == nullptr) {
+        return;
+    }
+    if (quality.sampleCount <= 0 || quality.health == SyncGovernor::LinkHealth::Unknown) {
+        linkStatusLabel_->hide();
+        linkStatusLabel_->clear();
+        return;
+    }
+
+    QString color = QStringLiteral("#7ee2a8");
+    QString tier = QStringLiteral("Good");
+    if (quality.health == SyncGovernor::LinkHealth::Fair) {
+        color = QStringLiteral("#f5b953");
+        tier = QStringLiteral("Fair");
+    } else if (quality.health == SyncGovernor::LinkHealth::Poor) {
+        color = QStringLiteral("#ff8a93");
+        tier = QStringLiteral("Poor");
+    }
+
+    linkStatusLabel_->setText(
+        QStringLiteral("%1ms ±%2 %3")
+            .arg(static_cast<int>(std::round(quality.srttMs)))
+            .arg(static_cast<int>(std::round(quality.jitterMs)))
+            .arg(tier));
+    linkStatusLabel_->setStyleSheet(QStringLiteral(
+        "color: %1; background-color: #1b2230; border: 1px solid #2f3b52; border-radius: 5px;"
+        "padding: 2px 6px; font-size: 11px; font-weight: 700;").arg(color));
+    linkStatusLabel_->show();
+}
+
+void ControlDeckWidget::showIbeamTypePill()
+{
+    if (typeHintButton_ == nullptr || tabs_ == nullptr) {
+        return;
+    }
+    // Non-intrusive 1-tap Type pill (only when not already on Keyboard tab; never auto-pops keyboard).
+    if (!isSettingsOpen() && tabs_->currentIndex() == 0) {
+        return;
+    }
+    typeHintButton_->show();
+    if (typeHintHideTimer_ != nullptr) {
+        typeHintHideTimer_->start(6000);
+    }
+}
+
 void ControlDeckWidget::syncTrackpadSettingsControls()
 {
     if (settingsSpeedSlider_ != nullptr) {
@@ -716,6 +825,8 @@ void ControlDeckWidget::syncTrackpadSettingsControls()
     syncCard(toggleTwoFingerScroll_, trackpadSettings_.twoFingerScroll);
     syncCard(toggleNaturalScroll_, trackpadSettings_.naturalScroll);
     syncCard(togglePointerAccel_, trackpadSettings_.pointerAcceleration);
+    syncCard(toggleMagneticPrecision_, trackpadSettings_.magneticPrecision);
+    syncCard(togglePrecisionLoupe_, precisionLoupeEnabled_);
     syncCard(toggleShowSpeedBar_, trackpadSettings_.showSpeedBar);
     syncCard(toggleShowScrollButtons_, trackpadSettings_.showScrollButtons);
 }
@@ -737,10 +848,13 @@ void ControlDeckWidget::wireKeyboard(TouchKeyboardWidget* kb)
 void ControlDeckWidget::wireTrackpad(TrackpadWidget* pad)
 {
     pad->applySettings(trackpadSettings_);
+    pad->setCursorClass(session_->cursorClass());
+    pad->setLoupeActive(precisionLoupeEnabled_);
     connect(pad, &TrackpadWidget::relativeMove, session_, &SessionManager::sendPointerDelta);
     connect(pad, &TrackpadWidget::mouseButtonChanged, session_, &SessionManager::sendMouseButton);
     connect(pad, &TrackpadWidget::mouseClick, session_, &SessionManager::sendMouseClick);
     connect(pad, &TrackpadWidget::wheelScroll, session_, &SessionManager::sendWheel);
+    connect(pad, &TrackpadWidget::loupeToggled, this, &ControlDeckWidget::setLoupeEnabled);
     connect(pad, &TrackpadWidget::sensitivityChanged, this, [this](qreal nextSens) {
         trackpadSettings_.sensitivity = std::clamp(nextSens, 0.5, 3.0);
         applyTrackpadSettingsToAll();
@@ -938,6 +1052,33 @@ QWidget* ControlDeckWidget::buildTopBar()
     statusLabel_->setMinimumWidth(72);
     statusLabel_->setStyleSheet(QStringLiteral("color: #9bb0cf; font-weight: 600; font-size: 13px; padding-left: 4px;"));
     layout->addWidget(statusLabel_, 1);
+
+    linkStatusLabel_ = new QLabel(bar);
+    linkStatusLabel_->setObjectName(QStringLiteral("linkStatusLabel"));
+    linkStatusLabel_->hide();
+    layout->addWidget(linkStatusLabel_);
+
+    typeHintButton_ = makeTopBarButton(QStringLiteral("⌨ Type"), bar, 64);
+    typeHintButton_->setObjectName(QStringLiteral("ibeamTypePillButton"));
+    typeHintButton_->setProperty("btnRole", QStringLiteral("accent"));
+    typeHintButton_->hide();
+    typeHintHideTimer_ = new QTimer(this);
+    typeHintHideTimer_->setSingleShot(true);
+    connect(typeHintHideTimer_, &QTimer::timeout, this, [this]() {
+        if (typeHintButton_ != nullptr) {
+            typeHintButton_->hide();
+        }
+    });
+    connect(typeHintButton_, &QPushButton::clicked, this, [this]() {
+        HapticFeedback::instance().trigger(HapticStrength::Light);
+        typeHintHideTimer_->stop();
+        typeHintButton_->hide();
+        closeSettings();
+        if (tabs_ != nullptr) {
+            tabs_->setCurrentIndex(0);
+        }
+    });
+    layout->addWidget(typeHintButton_);
 
     fitModeButton_ = makeTopBarButton(QStringLiteral("Fit"), bar, 54);
     connect(fitModeButton_, &QPushButton::clicked, this, &ControlDeckWidget::cycleFitMode);
@@ -1872,6 +2013,32 @@ QWidget* ControlDeckWidget::buildTrackpadSettingsPage(QWidget* parent)
     });
     vbox->addWidget(togglePointerAccel_);
 
+    toggleMagneticPrecision_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::MagneticPrecision,
+        QStringLiteral("Magnetic Micro-Precision"),
+        QStringLiteral("Automatically halves sub-4px pointer speed over resize handles and links."),
+        trackpadSettings_.magneticPrecision,
+        page);
+    toggleMagneticPrecision_->setObjectName(QStringLiteral("toggleMagneticPrecision"));
+    connect(toggleMagneticPrecision_, &VisualToggleCard::toggled, this, [this](bool on) {
+        trackpadSettings_.magneticPrecision = on;
+        applyTrackpadSettingsToAll();
+        saveTrackpadSettings();
+    });
+    vbox->addWidget(toggleMagneticPrecision_);
+
+    togglePrecisionLoupe_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::PrecisionLoupe,
+        QStringLiteral("3x Precision Optical Loupe"),
+        QStringLiteral("Show an edge-clamped 3x magnifier around the cursor (zero extra bandwidth)."),
+        precisionLoupeEnabled_,
+        page);
+    togglePrecisionLoupe_->setObjectName(QStringLiteral("togglePrecisionLoupe"));
+    connect(togglePrecisionLoupe_, &VisualToggleCard::toggled, this, [this](bool on) {
+        setLoupeEnabled(on);
+    });
+    vbox->addWidget(togglePrecisionLoupe_);
+
     // Dedicated Pointer Speed slider card
     auto* speedCard = makeSettingsCard(page);
     auto* speedLayout = new QVBoxLayout(speedCard);
@@ -2002,6 +2169,36 @@ QWidget* ControlDeckWidget::buildKeyboardSettingsPage(QWidget* parent)
         saveKeyboardSettings();
     });
     vbox->addWidget(toggleKbSpaceSlide_);
+
+    vbox->addWidget(makeSectionHeader(QStringLiteral("SMART TYPING & HIGH-LATENCY ASSIST"), page));
+
+    toggleSmartFollow_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::SmartFollow,
+        QStringLiteral("Damage-Guided Smart Follow"),
+        QStringLiteral("Follow localized typing updates while zoomed in; cancels instantly on pan."),
+        smartFollowEnabled_,
+        page);
+    toggleSmartFollow_->setObjectName(QStringLiteral("toggleSmartFollow"));
+    connect(toggleSmartFollow_, &VisualToggleCard::toggled, this, [this](bool on) {
+        smartFollowEnabled_ = on;
+        applySmartFeatureSettings();
+        saveKeyboardSettings();
+    });
+    vbox->addWidget(toggleSmartFollow_);
+
+    togglePredictiveEcho_ = new VisualToggleCard(
+        VisualToggleCard::IconKind::PredictiveEcho,
+        QStringLiteral("High-RTT Speculative Local Echo"),
+        QStringLiteral("Preview typed characters when RTT > 60 ms; hard-suppressed on passwords & shortcuts."),
+        predictiveEchoEnabled_,
+        page);
+    togglePredictiveEcho_->setObjectName(QStringLiteral("togglePredictiveEcho"));
+    connect(togglePredictiveEcho_, &VisualToggleCard::toggled, this, [this](bool on) {
+        predictiveEchoEnabled_ = on;
+        applySmartFeatureSettings();
+        saveKeyboardSettings();
+    });
+    vbox->addWidget(togglePredictiveEcho_);
 
     vbox->addStretch(1);
     scroll->setWidget(page);

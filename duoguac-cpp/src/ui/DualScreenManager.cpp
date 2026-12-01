@@ -168,6 +168,12 @@ DualScreenManager::DualScreenManager(
 
     connect(displayWidget_, &RemoteDisplayWidget::mouseInput, session_, &SessionManager::sendPointerAbsolute);
     connect(displayWidget_, &RemoteDisplayWidget::keyInput, session_, &SessionManager::sendKeyEvent);
+    connect(displayWidget_, &RemoteDisplayWidget::framePresented, session_, &SessionManager::notifyFramePresented);
+    connect(displayWidget_, &RemoteDisplayWidget::gestureActiveChanged, session_, &SessionManager::setGestureActive);
+    connect(displayWidget_, &RemoteDisplayWidget::userPanned, session_, &SessionManager::notifyUserPan);
+    connect(session_, &SessionManager::smartFollowTarget, displayWidget_, &RemoteDisplayWidget::followDamagePoint);
+    connect(session_, &SessionManager::predictiveEchoChanged, displayWidget_, &RemoteDisplayWidget::setPredictiveEchoText);
+    session_->client().setPresentationGatedSync(true);
     connect(controlDeck_, &ControlDeckWidget::swapScreensRequested, this, &DualScreenManager::swapScreens);
     connect(controlDeck_, &ControlDeckWidget::quitRequested, this, &DualScreenManager::requestQuit);
 
@@ -196,10 +202,12 @@ DualScreenManager::DualScreenManager(
             if (shuttingDown_ || displayWidget_ == nullptr) {
                 return;
             }
-            const bool showOverlay = (state != SessionManager::ConnectionState::Connected);
+            const bool isReconnecting = (state == SessionManager::ConnectionState::Reconnecting);
+            const bool showOverlay = (state != SessionManager::ConnectionState::Connected) && !isReconnecting;
             const QString msg = text.isEmpty()
                 ? QStringLiteral("Ready — connect to a server on the bottom screen")
                 : text;
+            displayWidget_->setReconnectBanner(msg, isReconnecting);
             displayWidget_->setStatusOverlay(msg, showOverlay);
 
             if (hasActiveTopPrompt_

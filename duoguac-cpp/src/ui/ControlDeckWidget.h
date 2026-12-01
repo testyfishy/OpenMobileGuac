@@ -138,7 +138,11 @@ private:
     void saveVoiceSettings() const;
     void applyTrackpadSettingsToAll();
     void applyKeyboardSettingsToAll();
+    void applySmartFeatureSettings();
     void syncTrackpadSettingsControls();
+    void setLoupeEnabled(bool enabled);
+    void updateLinkQualityBadge(SyncGovernor::LinkQuality quality);
+    void showIbeamTypePill();
 
     void wireKeyboard(TouchKeyboardWidget* kb);
     void wireTrackpad(TrackpadWidget* pad);
@@ -196,6 +200,9 @@ private:
     bool kbHapticsEnabled_ = true;
     bool kbPreviewEnabled_ = true;
     bool kbSpaceSlideEnabled_ = true;
+    bool smartFollowEnabled_ = true;
+    bool predictiveEchoEnabled_ = true;
+    bool precisionLoupeEnabled_ = false;
     bool voicePasteViaClipboard_ = false;
     bool voiceTrailingSpace_ = true;
     bool voiceLiveDraftEnabled_ = true;
@@ -204,6 +211,9 @@ private:
     QString voiceSelectedModel_;
 
     QLabel* statusLabel_ = nullptr;
+    QLabel* linkStatusLabel_ = nullptr;
+    QPushButton* typeHintButton_ = nullptr;
+    QTimer* typeHintHideTimer_ = nullptr;
     QPushButton* fitModeButton_ = nullptr;
     int fitModeIndex_ = 0;
     QPushButton* muteButton_ = nullptr;
@@ -242,6 +252,8 @@ private:
     VisualToggleCard* toggleTwoFingerScroll_ = nullptr;
     VisualToggleCard* toggleNaturalScroll_ = nullptr;
     VisualToggleCard* togglePointerAccel_ = nullptr;
+    VisualToggleCard* toggleMagneticPrecision_ = nullptr;
+    VisualToggleCard* togglePrecisionLoupe_ = nullptr;
     VisualToggleCard* toggleShowSpeedBar_ = nullptr;
     VisualToggleCard* toggleShowScrollButtons_ = nullptr;
 
@@ -249,6 +261,8 @@ private:
     VisualToggleCard* toggleKbHaptics_ = nullptr;
     VisualToggleCard* toggleKbPreview_ = nullptr;
     VisualToggleCard* toggleKbSpaceSlide_ = nullptr;
+    VisualToggleCard* toggleSmartFollow_ = nullptr;
+    VisualToggleCard* togglePredictiveEcho_ = nullptr;
 
     // Settings -> Voice controls
     QLabel* voiceEngineStatusLabel_ = nullptr;

@@ -35,6 +35,8 @@ add_library(duoguac_core STATIC
     src/core/GuacUrl.h
     src/core/ProfileStore.cpp
     src/core/ProfileStore.h
+    src/session/SyncGovernor.cpp
+    src/session/SyncGovernor.h
 )
 
 target_include_directories(duoguac_core
@@ -60,6 +62,10 @@ if(DUOGUAC_ENABLE_SANITIZERS AND NOT MSVC)
 endif()
 
 add_library(duoguac_session STATIC
+    src/session/CursorClassifier.cpp
+    src/session/CursorClassifier.h
+    src/session/DamageTracker.cpp
+    src/session/DamageTracker.h
     src/session/GuacAudioPlayer.cpp
     src/session/GuacAudioPlayer.h
     src/session/GuacClient.cpp
@@ -68,6 +74,10 @@ add_library(duoguac_session STATIC
     src/session/GuacDisplay.h
     src/session/GuacLayer.cpp
     src/session/GuacLayer.h
+    src/session/InputCoalescer.cpp
+    src/session/InputCoalescer.h
+    src/session/PredictiveEcho.cpp
+    src/session/PredictiveEcho.h
     src/session/RawAudioFormat.h
 )
 

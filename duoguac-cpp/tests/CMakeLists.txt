@@ -23,3 +23,7 @@ duoguac_add_test(test_audio_and_client test_audio_and_client.cpp duoguac_session
 duoguac_add_test(test_ui_models test_ui_models.cpp duoguac_ui)
 duoguac_add_test(test_e2e_session test_e2e_session.cpp duoguac_ui)
 duoguac_add_test(test_multi_server_stress test_multi_server_stress.cpp duoguac_ui)
+duoguac_add_test(test_conformance test_conformance.cpp duoguac_ui)
+target_compile_definitions(test_conformance PRIVATE
+    DUOGUAC_CONFORMANCE_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../protocol-conformance"
+)

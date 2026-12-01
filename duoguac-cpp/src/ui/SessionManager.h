@@ -7,8 +7,15 @@
 #include "core/GuacStatus.h"
 #include "core/GuacTlsPinStore.h"
 #include "core/GuacTunnel.h"
+#include "session/CursorClassifier.h"
+#include "session/DamageTracker.h"
 #include "session/GuacClient.h"
+#include "session/InputCoalescer.h"
+#include "session/PredictiveEcho.h"
+#include "session/SyncGovernor.h"
 
+#include <QElapsedTimer>
+#include <QHash>
 #include <QMap>
 #include <QObject>
 #include <QPointF>
@@ -26,7 +33,9 @@ namespace duoguac {
 
 /**
  * Coordinates saved profiles, TLS certificate pins, REST auth, WebSocket tunnel,
- * GuacClient protocol state, OS clipboard bridging, and reconnect backoff.
+ * GuacClient protocol state, InputCoalescer, SyncGovernor telemetry,
+ * CursorClassifier, DamageTracker, PredictiveEcho, OS clipboard bridging,
+ * and reconnect backoff.
  */
 class SessionManager : public QObject {
     Q_OBJECT
@@ -46,6 +55,8 @@ public:
 
     [[nodiscard]] GuacClient& client() noexcept { return client_; }
     [[nodiscard]] const GuacClient& client() const noexcept { return client_; }
+    [[nodiscard]] GuacTunnel& tunnel() noexcept { return tunnel_; }
+    [[nodiscard]] const GuacTunnel& tunnel() const noexcept { return tunnel_; }
     [[nodiscard]] GuacDisplay* display() noexcept { return &client_.display(); }
 
     [[nodiscard]] const QVector<ServerProfile>& profiles() const noexcept { return profiles_; }
@@ -55,6 +66,22 @@ public:
     [[nodiscard]] const QString& activeProfileId() const noexcept { return activeProfileId_; }
     [[nodiscard]] const ConnectionNode& activeConnection() const noexcept { return activeConnection_; }
     [[nodiscard]] QPointF remoteCursorPos() const noexcept { return remoteCursor_; }
+    [[nodiscard]] SyncGovernor::LinkQuality linkQuality() const noexcept { return tunnel_.linkQuality(); }
+    [[nodiscard]] CursorClassifier::CursorClass cursorClass() const noexcept { return cursorClass_; }
+
+    // Smart-safe defaults (all ON by default, toggleable in Settings)
+    void setSmartFollowEnabled(bool enabled);
+    [[nodiscard]] bool isSmartFollowEnabled() const noexcept { return smartFollowEnabled_; }
+
+    void setPredictiveEchoEnabled(bool enabled);
+    [[nodiscard]] bool isPredictiveEchoEnabled() const noexcept { return predictiveEchoEnabled_; }
+    void setEchoPasswordMode(bool enabled);
+    [[nodiscard]] QString predictiveEchoText() const;
+
+    void notifyUserPan();
+    void notifyFramePresented(qint64 timestamp);
+    void setGestureActive(bool active);
+    void flushPendingInput();
 
     void addOrUpdateProfile(const ServerProfile& profile);
     void removeProfile(const QString& profileId);
@@ -122,6 +149,11 @@ signals:
         bool isMismatch);
 
     void connectionStateChanged(duoguac::SessionManager::ConnectionState state, const QString& statusText);
+    void linkQualityChanged(duoguac::SyncGovernor::LinkQuality quality);
+    void cursorClassChanged(duoguac::CursorClassifier::CursorClass cursorClass);
+    void ibeamClicked();
+    void smartFollowTarget(const QPointF& remotePos);
+    void predictiveEchoChanged(const QString& text);
     void pointerPositionChanged(const QPointF& remotePos);
     void remoteClipboardChanged(const QString& text);
     void connectionParametersRequired(const QStringList& names);
@@ -137,6 +169,11 @@ private:
     std::optional<ServerProfile> findProfileById(const QString& profileId) const;
 
     void setState(ConnectionState state, const QString& statusText = {});
+    void dispatchCoalescedEvents(const QVector<InputCoalescer::EmittedEvent>& events);
+    void emitPredictiveEchoIfChanged();
+    void feedPredictiveEchoForKeysym(bool pressed, uint32_t keysym);
+    [[nodiscard]] int64_t nowMonotonicMs() const noexcept;
+
     void probeNextCandidate(
         uint64_t opGen,
         const QString& profileId,
@@ -153,7 +190,7 @@ private:
         const QString& baseUrl,
         const QMap<QString, QString>& fields,
         bool usedSavedCreds);
-    void startTunnelConnect();
+    void startTunnelConnect(bool preserveDisplayFrame = false);
     void scheduleReconnect(const QString& reason);
 
     GuacTlsPinStore pinStore_;
@@ -161,6 +198,13 @@ private:
     GuacAuthClient authClient_;
     GuacTunnel tunnel_;
     GuacClient client_;
+
+    InputCoalescer inputCoalescer_;
+    DamageTracker damageTracker_;
+    PredictiveEcho predictiveEcho_;
+    QElapsedTimer monoClock_;
+    QTimer inputTickTimer_;
+    QTimer echoTickTimer_;
 
     QVector<ServerProfile> profiles_;
     QString activeProfileId_;
@@ -185,6 +229,16 @@ private:
     QPointF remoteCursor_{0.0, 0.0};
     int buttonMask_ = 0;
     QString lastRemoteClipboard_;
+    QHash<int, QVector<KeyEvent>> pendingPasteStreams_;
+
+    CursorClassifier::CursorClass cursorClass_ = CursorClassifier::CursorClass::Unknown;
+    bool smartFollowEnabled_ = true;
+    bool predictiveEchoEnabled_ = true;
+    QString lastEmittedEchoText_;
+    bool ctrlDown_ = false;
+    bool altDown_ = false;
+    bool metaDown_ = false;
+
     uint64_t authOpGen_ = 0;
     bool destroying_ = false;
 };

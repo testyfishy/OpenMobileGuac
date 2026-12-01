@@ -1,5 +1,7 @@
 #pragma once
 
+#include "session/CursorClassifier.h"
+
 #include <QPointF>
 #include <QPushButton>
 #include <QSlider>
@@ -12,6 +14,7 @@ namespace duoguac {
 struct TrackpadSettings {
     qreal sensitivity = 1.4;
     bool pointerAcceleration = true;
+    bool magneticPrecision = true;
     bool tapToLeftClick = true;
     bool twoFingerRightClick = true;
     bool twoFingerScroll = true;
@@ -48,6 +51,12 @@ public:
     void setDragLocked(bool locked);
     [[nodiscard]] bool isDragLocked() const noexcept { return dragLocked_; }
 
+    void setCursorClass(CursorClassifier::CursorClass cursorClass) noexcept;
+    [[nodiscard]] CursorClassifier::CursorClass cursorClass() const noexcept { return cursorClass_; }
+
+    void setLoupeActive(bool active);
+    [[nodiscard]] bool isLoupeActive() const noexcept { return loupeActive_; }
+
     [[nodiscard]] bool isSpeedBarVisible() const noexcept;
     [[nodiscard]] bool areScrollButtonsVisible() const noexcept;
 
@@ -63,6 +72,7 @@ signals:
     void mouseClick(int buttonBit);
     void wheelScroll(int steps);
     void sensitivityChanged(qreal sensitivity);
+    void loupeToggled(bool active);
 
 private:
     class PadSurface;
@@ -73,11 +83,14 @@ private:
     void syncAuxBarVisibility();
 
     TrackpadSettings settings_;
+    CursorClassifier::CursorClass cursorClass_ = CursorClassifier::CursorClass::Unknown;
     bool dragLocked_ = false;
+    bool loupeActive_ = false;
     qreal scrollAccum_ = 0.0;
 
     PadSurface* surface_ = nullptr;
     QPushButton* dragLockButton_ = nullptr;
+    QPushButton* loupeButton_ = nullptr;
     QWidget* auxRowWidget_ = nullptr;
     QPushButton* scrUpButton_ = nullptr;
     QPushButton* scrDnButton_ = nullptr;
