@@ -1,0 +1,470 @@
+{
+  "schemaVersion": 1,
+  "module": "DamageTracker",
+  "defaults": {
+    "maxLocalizedWidthPx": 200,
+    "maxLocalizedHeightPx": 200,
+    "maxClusterSpreadPx": 200,
+    "keyCorrelationWindowMs": 350,
+    "userPanCooldownMs": 3000
+  },
+  "vectors": [
+    {
+      "id": "single_char_damage_within_window",
+      "description": "Localized 12x18 glyph rect 80 ms after keystroke produces exact caret centroid",
+      "events": [
+        {
+          "op": "keyInput",
+          "timeMs": 1000
+        },
+        {
+          "op": "frameDamage",
+          "timeMs": 1080,
+          "rects": [
+            {
+              "x": 420,
+              "y": 310,
+              "w": 12,
+              "h": 18
+            }
+          ]
+        }
+      ],
+      "expectedDamageResults": [
+        {
+          "timeMs": 1080,
+          "expected": {
+            "shouldFollow": true,
+            "targetX": 426.0,
+            "targetY": 319.0,
+            "reason": "LOCALIZED_KEY_DAMAGE"
+          }
+        }
+      ]
+    },
+    {
+      "id": "exact_350ms_window_boundary_accepted",
+      "description": "Localized damage at exactly 350 ms post-keystroke is accepted",
+      "events": [
+        {
+          "op": "keyInput",
+          "timeMs": 1000
+        },
+        {
+          "op": "frameDamage",
+          "timeMs": 1350,
+          "rects": [
+            {
+              "x": 100,
+              "y": 200,
+              "w": 20,
+              "h": 20
+            }
+          ]
+        }
+      ],
+      "expectedDamageResults": [
+        {
+          "timeMs": 1350,
+          "expected": {
+            "shouldFollow": true,
+            "targetX": 110.0,
+            "targetY": 210.0,
+            "reason": "LOCALIZED_KEY_DAMAGE"
+          }
+        }
+      ]
+    },
+    {
+      "id": "past_350ms_window_ignored",
+      "description": "Localized damage at 351 ms post-keystroke is ignored (expired key correlation window)",
+      "events": [
+        {
+          "op": "keyInput",
+          "timeMs": 1000
+        },
+        {
+          "op": "frameDamage",
+          "timeMs": 1351,
+          "rects": [
+            {
+              "x": 100,
+              "y": 200,
+              "w": 20,
+              "h": 20
+            }
+          ]
+        }
+      ],
+      "expectedDamageResults": [
+        {
+          "timeMs": 1351,
+          "expected": {
+            "shouldFollow": false,
+            "targetX": null,
+            "targetY": null,
+            "reason": "NO_RECENT_KEY"
+          }
+        }
+      ]
+    },
+    {
+      "id": "damage_without_key_ignored",
+      "description": "Localized blinking caret or clock tick with no prior keystroke never pans the viewport",
+      "events": [
+        {
+          "op": "frameDamage",
+          "timeMs": 500,
+          "rects": [
+            {
+              "x": 1840,
+              "y": 10,
+              "w": 60,
+              "h": 20
+            }
+          ]
+        }
+      ],
+      "expectedDamageResults": [
+        {
+          "timeMs": 500,
+          "expected": {
+            "shouldFollow": false,
+            "targetX": null,
+            "targetY": null,
+            "reason": "NO_RECENT_KEY"
+          }
+        }
+      ]
+    },
+    {
+      "id": "multi_rect_tight_cluster_centroid",
+      "description": "Adjacent glyph + caret rects in same frame produce union bounding-box centroid",
+      "events": [
+        {
+          "op": "keyInput",
+          "timeMs": 1000
+        },
+        {
+          "op": "frameDamage",
+          "timeMs": 1045,
+          "rects": [
+            {
+              "x": 500,
+              "y": 300,
+              "w": 14,
+              "h": 20
+            },
+            {
+              "x": 514,
+              "y": 300,
+              "w": 2,
+              "h": 20
+            }
+          ]
+        }
+      ],
+      "expectedDamageResults": [
+        {
+          "timeMs": 1045,
+          "expected": {
+            "shouldFollow": true,
+            "targetX": 508.0,
+            "targetY": 310.0,
+            "reason": "LOCALIZED_KEY_DAMAGE"
+          }
+        }
+      ]
+    },
+    {
+      "id": "boundary_199x199_accepted",
+      "description": "Damage rect of 199x199 (strictly < 200) is accepted",
+      "events": [
+        {
+          "op": "keyInput",
+          "timeMs": 1000
+        },
+        {
+          "op": "frameDamage",
+          "timeMs": 1050,
+          "rects": [
+            {
+              "x": 100,
+              "y": 100,
+              "w": 199,
+              "h": 199
+            }
+          ]
+        }
+      ],
+      "expectedDamageResults": [
+        {
+          "timeMs": 1050,
+          "expected": {
+            "shouldFollow": true,
+            "targetX": 199.5,
+            "targetY": 199.5,
+            "reason": "LOCALIZED_KEY_DAMAGE"
+          }
+        }
+      ]
+    },
+    {
+      "id": "boundary_200px_width_ignored",
+      "description": "Damage rect of width 200 (>= 200 threshold) is ignored",
+      "events": [
+        {
+          "op": "keyInput",
+          "timeMs": 1000
+        },
+        {
+          "op": "frameDamage",
+          "timeMs": 1050,
+          "rects": [
+            {
+              "x": 100,
+              "y": 100,
+              "w": 200,
+              "h": 24
+            }
+          ]
+        }
+      ],
+      "expectedDamageResults": [
+        {
+          "timeMs": 1050,
+          "expected": {
+            "shouldFollow": false,
+            "targetX": null,
+            "targetY": null,
+            "reason": "DAMAGE_TOO_LARGE"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fullscreen_video_damage_ignored",
+      "description": "Full-screen 1920x1080 video playback frame immediately after keystroke is ignored",
+      "events": [
+        {
+          "op": "keyInput",
+          "timeMs": 1000
+        },
+        {
+          "op": "frameDamage",
+          "timeMs": 1016,
+          "rects": [
+            {
+              "x": 0,
+              "y": 0,
+              "w": 1920,
+              "h": 1080
+            }
+          ]
+        }
+      ],
+      "expectedDamageResults": [
+        {
+          "timeMs": 1016,
+          "expected": {
+            "shouldFollow": false,
+            "targetX": null,
+            "targetY": null,
+            "reason": "DAMAGE_TOO_LARGE"
+          }
+        }
+      ]
+    },
+    {
+      "id": "scroll_scattered_small_rects_ignored",
+      "description": "Multiple small rects scattered across >= 200px span (e.g. terminal scroll or status bar + editor) are ignored",
+      "events": [
+        {
+          "op": "keyInput",
+          "timeMs": 1000
+        },
+        {
+          "op": "frameDamage",
+          "timeMs": 1030,
+          "rects": [
+            {
+              "x": 100,
+              "y": 50,
+              "w": 40,
+              "h": 18
+            },
+            {
+              "x": 100,
+              "y": 200,
+              "w": 40,
+              "h": 18
+            },
+            {
+              "x": 100,
+              "y": 400,
+              "w": 40,
+              "h": 18
+            }
+          ]
+        }
+      ],
+      "expectedDamageResults": [
+        {
+          "timeMs": 1030,
+          "expected": {
+            "shouldFollow": false,
+            "targetX": null,
+            "targetY": null,
+            "reason": "DAMAGE_SCATTERED"
+          }
+        }
+      ]
+    },
+    {
+      "id": "user_pan_override_suppresses_during_cooldown",
+      "description": "Manual user pan suppresses Smart Viewport Follow for the entire 3000 ms cooldown window",
+      "events": [
+        {
+          "op": "userPan",
+          "timeMs": 2000
+        },
+        {
+          "op": "keyInput",
+          "timeMs": 2500
+        },
+        {
+          "op": "frameDamage",
+          "timeMs": 2560,
+          "rects": [
+            {
+              "x": 300,
+              "y": 400,
+              "w": 12,
+              "h": 18
+            }
+          ]
+        },
+        {
+          "op": "keyInput",
+          "timeMs": 4950
+        },
+        {
+          "op": "frameDamage",
+          "timeMs": 4999,
+          "rects": [
+            {
+              "x": 312,
+              "y": 400,
+              "w": 12,
+              "h": 18
+            }
+          ]
+        }
+      ],
+      "expectedDamageResults": [
+        {
+          "timeMs": 2560,
+          "expected": {
+            "shouldFollow": false,
+            "targetX": null,
+            "targetY": null,
+            "reason": "USER_PAN_COOLDOWN"
+          }
+        },
+        {
+          "timeMs": 4999,
+          "expected": {
+            "shouldFollow": false,
+            "targetX": null,
+            "targetY": null,
+            "reason": "USER_PAN_COOLDOWN"
+          }
+        }
+      ]
+    },
+    {
+      "id": "user_pan_cooldown_expires_and_resumes",
+      "description": "At exactly 3000 ms after userPan, localized key damage resumes Smart Viewport Follow",
+      "events": [
+        {
+          "op": "userPan",
+          "timeMs": 2000
+        },
+        {
+          "op": "keyInput",
+          "timeMs": 4940
+        },
+        {
+          "op": "frameDamage",
+          "timeMs": 5000,
+          "rects": [
+            {
+              "x": 324,
+              "y": 400,
+              "w": 12,
+              "h": 18
+            }
+          ]
+        }
+      ],
+      "expectedDamageResults": [
+        {
+          "timeMs": 5000,
+          "expected": {
+            "shouldFollow": true,
+            "targetX": 330.0,
+            "targetY": 409.0,
+            "reason": "LOCALIZED_KEY_DAMAGE"
+          }
+        }
+      ]
+    },
+    {
+      "id": "empty_and_zero_area_rects_ignored",
+      "description": "Empty rect arrays and zero-width/zero-height rects are ignored with NO_DAMAGE",
+      "events": [
+        {
+          "op": "keyInput",
+          "timeMs": 1000
+        },
+        {
+          "op": "frameDamage",
+          "timeMs": 1020,
+          "rects": []
+        },
+        {
+          "op": "frameDamage",
+          "timeMs": 1040,
+          "rects": [
+            {
+              "x": 10,
+              "y": 10,
+              "w": 0,
+              "h": 16
+            }
+          ]
+        }
+      ],
+      "expectedDamageResults": [
+        {
+          "timeMs": 1020,
+          "expected": {
+            "shouldFollow": false,
+            "targetX": null,
+            "targetY": null,
+            "reason": "NO_DAMAGE"
+          }
+        },
+        {
+          "timeMs": 1040,
+          "expected": {
+            "shouldFollow": false,
+            "targetX": null,
+            "targetY": null,
+            "reason": "NO_DAMAGE"
+          }
+        }
+      ]
+    }
+  ]
+}
