@@ -18,11 +18,19 @@ fi
 
 docker volume create "${BUILD_VOLUME}" >/dev/null
 
+CONFORMANCE_DIR="$(cd "${REPO_DIR}/.." && pwd)/protocol-conformance"
+EXTRA_MOUNTS=()
+if [[ -d "${CONFORMANCE_DIR}" ]]; then
+  EXTRA_MOUNTS+=(-v "${CONFORMANCE_DIR}:/protocol-conformance:ro")
+fi
+
 docker run --rm \
   -v "${REPO_DIR}:/src:ro" \
+  "${EXTRA_MOUNTS[@]}" \
   -v "${BUILD_VOLUME}:/build" \
   -v "${OUT_DIR}:/out" \
   -e QT_QPA_PLATFORM=offscreen \
+  -e DUOGUAC_CONFORMANCE_DIR=/protocol-conformance \
   "${IMAGE_NAME}" \
   bash -lc '
     set -euo pipefail

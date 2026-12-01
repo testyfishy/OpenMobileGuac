@@ -177,6 +177,18 @@ QImage GuacLayer::toImage() const
     return image_.copy(0, 0, width_, height_);
 }
 
+QRect GuacLayer::currentPathBoundingRect(qreal pad) const
+{
+    if (currentPath_.isEmpty()) {
+        return {};
+    }
+    QRectF bounds = currentState_.transform.mapRect(currentPath_.boundingRect());
+    if (pad > 0.0) {
+        bounds.adjust(-pad, -pad, pad, pad);
+    }
+    return bounds.toAlignedRect();
+}
+
 void GuacLayer::resize(int newWidth, int newHeight)
 {
     const int targetW = std::clamp(newWidth, 0, kMaxLayerDimension);

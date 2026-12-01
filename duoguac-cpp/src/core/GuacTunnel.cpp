@@ -16,8 +16,28 @@ namespace duoguac {
 
 namespace {
 
-constexpr int kPingIntervalMs = 500;
-constexpr int kKeepAliveIntervalMs = 5000;
+constexpr int kWatchdogIntervalMs = 250;
+constexpr int64_t kPingIntervalMs = 500;
+constexpr int64_t kKeepAliveIntervalMs = 5000;
+constexpr int kMaxBulkFramesPerDrain = 2;
+
+GuacTunnel::OutboundPriority classifyPriority(const QString& opcode, GuacTunnel::OutboundPriority requested)
+{
+    if (requested != GuacTunnel::OutboundPriority::Normal) {
+        return requested;
+    }
+    if (opcode == QLatin1String("key")
+        || opcode == QLatin1String("mouse")
+        || opcode == QLatin1String("sync")
+        || opcode == QLatin1String("ack")
+        || opcode == QLatin1String("disconnect")) {
+        return GuacTunnel::OutboundPriority::HighInput;
+    }
+    if (opcode == QLatin1String("blob") || opcode == QLatin1String("end")) {
+        return GuacTunnel::OutboundPriority::BulkBlob;
+    }
+    return GuacTunnel::OutboundPriority::Normal;
+}
 
 } // namespace
 
@@ -25,10 +45,15 @@ GuacTunnel::GuacTunnel(GuacTlsPinStore* pinStore, QObject* parent)
     : QObject(parent)
     , pinStore_(pinStore)
 {
-    receiveTimeoutTimer_.setSingleShot(true);
-    unstableTimer_.setSingleShot(true);
-    pingTimer_.setSingleShot(true);
-    keepAliveTimer_.setSingleShot(true);
+    monoClock_.start();
+
+    watchdogTimer_.setSingleShot(false);
+    watchdogTimer_.setInterval(kWatchdogIntervalMs);
+    connect(&watchdogTimer_, &QTimer::timeout, this, &GuacTunnel::onWatchdogTick);
+
+    outboundDrainTimer_.setSingleShot(true);
+    outboundDrainTimer_.setInterval(0);
+    connect(&outboundDrainTimer_, &QTimer::timeout, this, &GuacTunnel::drainOutboundQueue);
 
     parser_.onInstruction = [this](GuacInstruction instr) {
         handleInstruction(std::move(instr));
@@ -37,32 +62,21 @@ GuacTunnel::GuacTunnel(GuacTlsPinStore* pinStore, QObject* parent)
         disposeSocket(false);
         finalizeClose(GuacStatusCode::ServerError, errMsg);
     };
-
-    connect(&receiveTimeoutTimer_, &QTimer::timeout, this, [this]() {
-        disposeSocket(false);
-        finalizeClose(
-            GuacStatusCode::UpstreamTimeout,
-            guacStatusMessage(GuacStatusCode::UpstreamTimeout));
-    });
-
-    connect(&unstableTimer_, &QTimer::timeout, this, [this]() {
-        if (state_ == State::Open) {
-            setState(State::Unstable);
-        }
-    });
-
-    connect(&pingTimer_, &QTimer::timeout, this, &GuacTunnel::sendInternalPing);
-    connect(&keepAliveTimer_, &QTimer::timeout, this, &GuacTunnel::sendKeepAliveNop);
 }
 
 GuacTunnel::~GuacTunnel()
 {
-    stopAllTimers();
+    stopWatchdog();
     if (socket_) {
         socket_->disconnect(this);
         socket_->abort();
         socket_.reset();
     }
+}
+
+int64_t GuacTunnel::monotonicNowMs() const noexcept
+{
+    return static_cast<int64_t>(monoClock_.elapsed());
 }
 
 void GuacTunnel::createFreshSocket()
@@ -143,9 +157,17 @@ void GuacTunnel::setUnstableThresholdMs(int ms)
     unstableThresholdMs_ = std::max(250, ms);
 }
 
+void GuacTunnel::setProbeThresholdsMs(int idleThresholdMs, int responseTimeoutMs)
+{
+    SyncGovernor::Config cfg = syncGovernor_.config();
+    cfg.probeIdleThresholdMs = std::max(250, idleThresholdMs);
+    cfg.probeResponseTimeoutMs = std::max(250, responseTimeoutMs);
+    syncGovernor_ = SyncGovernor(cfg);
+}
+
 void GuacTunnel::connectToServer(const QString& baseUrl, const ConnectParams& params)
 {
-    stopAllTimers();
+    stopWatchdog();
     disposeSocket(false);
     setState(State::Closed);
 
@@ -160,12 +182,22 @@ void GuacTunnel::connectToServer(const QString& baseUrl, const ConnectParams& pa
     wsUrl.setQuery(buildConnectQuery(params), QUrl::TolerantMode);
     currentUrl_ = wsUrl;
     uuid_.clear();
-    lastSentPingMs_ = 0;
+    lastSentPingEpochMs_ = 0;
+    lastSentPingMonoMs_ = 0;
+    lastKeepAliveMonoMs_ = 0;
+    zombieEmitted_ = false;
+    highOutboundQueue_.clear();
+    normalOutboundQueue_.clear();
+    bulkOutboundQueue_.clear();
     parser_.reset();
+    syncGovernor_.reset();
 
     createFreshSocket();
     setState(State::Connecting);
-    resetReceiveTimers();
+    const int64_t now = monotonicNowMs();
+    lastInboundMonoMs_ = now;
+    lastKeepAliveMonoMs_ = now;
+    watchdogTimer_.start();
 
     QNetworkRequest request(wsUrl);
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("DuoGuac/0.3"));
@@ -182,7 +214,7 @@ void GuacTunnel::connectToServer(const QString& baseUrl, const ConnectParams& pa
 
 void GuacTunnel::disconnectFromServer()
 {
-    stopAllTimers();
+    stopWatchdog();
     if (state_ == State::Closed) {
         disposeSocket(false);
         return;
@@ -199,7 +231,7 @@ void GuacTunnel::disconnectFromServer()
 
 void GuacTunnel::closeSilently()
 {
-    stopAllTimers();
+    stopWatchdog();
     if (state_ == State::Closed) {
         disposeSocket(false);
         return;
@@ -209,12 +241,74 @@ void GuacTunnel::closeSilently()
     disposeSocket(true);
 }
 
-void GuacTunnel::sendInstruction(const QString& opcode, const QStringList& args)
+void GuacTunnel::sendInstruction(
+    const QString& opcode,
+    const QStringList& args,
+    OutboundPriority priority)
 {
     if (!socket_ || !isConnected()) {
         return;
     }
-    socket_->sendTextMessage(serializeInstruction(opcode, args));
+
+    const OutboundPriority effective = classifyPriority(opcode, priority);
+    QString wire = serializeInstruction(opcode, args);
+
+    if (effective == OutboundPriority::HighInput && highOutboundQueue_.empty()) {
+        socket_->sendTextMessage(wire);
+        return;
+    }
+
+    enqueueWireFrame(std::move(wire), effective);
+}
+
+void GuacTunnel::enqueueWireFrame(QString wire, OutboundPriority priority)
+{
+    switch (priority) {
+    case OutboundPriority::HighInput:
+        highOutboundQueue_.push_back(std::move(wire));
+        break;
+    case OutboundPriority::Normal:
+        normalOutboundQueue_.push_back(std::move(wire));
+        break;
+    case OutboundPriority::BulkBlob:
+        bulkOutboundQueue_.push_back(std::move(wire));
+        break;
+    }
+
+    drainOutboundQueue();
+}
+
+void GuacTunnel::drainOutboundQueue()
+{
+    if (!socket_ || !isConnected()) {
+        highOutboundQueue_.clear();
+        normalOutboundQueue_.clear();
+        bulkOutboundQueue_.clear();
+        return;
+    }
+
+    while (!highOutboundQueue_.empty()) {
+        socket_->sendTextMessage(highOutboundQueue_.front());
+        highOutboundQueue_.pop_front();
+    }
+
+    while (!normalOutboundQueue_.empty()) {
+        socket_->sendTextMessage(normalOutboundQueue_.front());
+        normalOutboundQueue_.pop_front();
+    }
+
+    int bulkSent = 0;
+    while (!bulkOutboundQueue_.empty() && bulkSent < kMaxBulkFramesPerDrain) {
+        socket_->sendTextMessage(bulkOutboundQueue_.front());
+        bulkOutboundQueue_.pop_front();
+        ++bulkSent;
+    }
+
+    if (!highOutboundQueue_.empty() || !normalOutboundQueue_.empty() || !bulkOutboundQueue_.empty()) {
+        if (!outboundDrainTimer_.isActive()) {
+            outboundDrainTimer_.start();
+        }
+    }
 }
 
 void GuacTunnel::setState(State next)
@@ -225,39 +319,75 @@ void GuacTunnel::setState(State next)
     }
 }
 
-void GuacTunnel::stopAllTimers()
+void GuacTunnel::stopWatchdog()
 {
-    receiveTimeoutTimer_.stop();
-    unstableTimer_.stop();
-    pingTimer_.stop();
-    keepAliveTimer_.stop();
+    watchdogTimer_.stop();
+    outboundDrainTimer_.stop();
+    highOutboundQueue_.clear();
+    normalOutboundQueue_.clear();
+    bulkOutboundQueue_.clear();
 }
 
-void GuacTunnel::resetReceiveTimers()
+void GuacTunnel::recordInboundActivity()
 {
     if (state_ == State::Closed) {
         return;
     }
+    const int64_t now = monotonicNowMs();
+    lastInboundMonoMs_ = now;
+    zombieEmitted_ = false;
+    syncGovernor_.onInboundActivity(now);
+
     if (state_ == State::Unstable) {
         setState(State::Open);
     }
 
-    receiveTimeoutTimer_.start(receiveTimeoutMs_);
-    unstableTimer_.start(unstableThresholdMs_);
-
-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-    const qint64 delayMs = std::max<qint64>(lastSentPingMs_ + kPingIntervalMs - nowMs, 0);
-    if (delayMs > 0) {
-        pingTimer_.start(static_cast<int>(delayMs));
-    } else {
+    if (isConnected() && (now - lastSentPingMonoMs_) >= kPingIntervalMs) {
         sendInternalPing();
     }
 }
 
-void GuacTunnel::resetKeepAliveTimer()
+void GuacTunnel::onWatchdogTick()
 {
-    if (socket_ && isConnected()) {
-        keepAliveTimer_.start(kKeepAliveIntervalMs);
+    if (state_ == State::Closed) {
+        watchdogTimer_.stop();
+        return;
+    }
+
+    const int64_t now = monotonicNowMs();
+    const int64_t idleMs = now - lastInboundMonoMs_;
+
+    if (idleMs >= receiveTimeoutMs_) {
+        disposeSocket(false);
+        finalizeClose(
+            GuacStatusCode::UpstreamTimeout,
+            guacStatusMessage(GuacStatusCode::UpstreamTimeout));
+        return;
+    }
+
+    if (state_ == State::Open && idleMs >= unstableThresholdMs_) {
+        setState(State::Unstable);
+    }
+
+    const SyncGovernor::PollResult poll = syncGovernor_.poll(now);
+    if (poll.ackTimestamp.has_value()) {
+        emit syncAckReady(static_cast<qint64>(*poll.ackTimestamp));
+    }
+
+    if (isConnected()) {
+        if (poll.shouldProbe) {
+            sendKeepAliveNop();
+        }
+        if (poll.liveness == SyncGovernor::Liveness::Zombie && !zombieEmitted_) {
+            zombieEmitted_ = true;
+            emit zombieDetected();
+        }
+        if ((now - lastSentPingMonoMs_) >= kPingIntervalMs) {
+            sendInternalPing();
+        }
+        if ((now - lastKeepAliveMonoMs_) >= kKeepAliveIntervalMs) {
+            sendKeepAliveNop();
+        }
     }
 }
 
@@ -266,11 +396,11 @@ void GuacTunnel::sendInternalPing()
     if (!socket_ || !isConnected()) {
         return;
     }
-    lastSentPingMs_ = QDateTime::currentMSecsSinceEpoch();
+    lastSentPingMonoMs_ = monotonicNowMs();
+    lastSentPingEpochMs_ = QDateTime::currentMSecsSinceEpoch();
     socket_->sendTextMessage(serializeInstruction(
         QString(),
-        {QStringLiteral("ping"), QString::number(lastSentPingMs_)}));
-    pingTimer_.start(kPingIntervalMs);
+        {QStringLiteral("ping"), QString::number(lastSentPingEpochMs_)}));
 }
 
 void GuacTunnel::sendKeepAliveNop()
@@ -278,8 +408,8 @@ void GuacTunnel::sendKeepAliveNop()
     if (!socket_ || !isConnected()) {
         return;
     }
+    lastKeepAliveMonoMs_ = monotonicNowMs();
     socket_->sendTextMessage(serializeInstruction(QStringLiteral("nop")));
-    keepAliveTimer_.start(kKeepAliveIntervalMs);
 }
 
 void GuacTunnel::handleInstruction(GuacInstruction instruction)
@@ -290,19 +420,34 @@ void GuacTunnel::handleInstruction(GuacInstruction instruction)
             emit uuidReceived(uuid_);
         }
         setState(State::Open);
-        resetKeepAliveTimer();
+        lastKeepAliveMonoMs_ = monotonicNowMs();
         sendInternalPing();
     }
 
+    // Parse echoed internal ping ("", ["ping", "<epochMs>"]) for live EWMA RTT & jitter
+    if (instruction.opcode.isEmpty()
+        && instruction.args.size() >= 2
+        && instruction.args.at(0) == QLatin1String("ping")) {
+        bool ok = false;
+        const qint64 echoedEpochMs = instruction.args.at(1).toLongLong(&ok);
+        if (ok && echoedEpochMs > 0) {
+            const qint64 nowEpochMs = QDateTime::currentMSecsSinceEpoch();
+            const double rttMs = static_cast<double>(std::max<qint64>(0, nowEpochMs - echoedEpochMs));
+            const SyncGovernor::LinkQuality q = syncGovernor_.onRttSample(rttMs);
+            emit linkQualityChanged(q);
+        }
+        return;
+    }
+
     if (!instruction.opcode.isEmpty()) {
-        resetKeepAliveTimer();
+        lastKeepAliveMonoMs_ = monotonicNowMs();
         emit instructionReceived(instruction);
     }
 }
 
 void GuacTunnel::finalizeClose(GuacStatusCode code, const QString& message)
 {
-    stopAllTimers();
+    stopWatchdog();
     if (state_ == State::Closed) {
         return;
     }
@@ -320,7 +465,7 @@ void GuacTunnel::onSocketConnected()
     if (!socket_ || (sender() != nullptr && sender() != socket_.get())) {
         return;
     }
-    resetReceiveTimers();
+    recordInboundActivity();
 }
 
 void GuacTunnel::onSocketDisconnected()
@@ -352,7 +497,7 @@ void GuacTunnel::onTextMessageReceived(const QString& message)
     if (!socket_ || (sender() != nullptr && sender() != socket_.get())) {
         return;
     }
-    resetReceiveTimers();
+    recordInboundActivity();
     parser_.receive(message);
 }
 
@@ -361,8 +506,8 @@ void GuacTunnel::onBinaryMessageReceived(const QByteArray& message)
     if (!socket_ || (sender() != nullptr && sender() != socket_.get())) {
         return;
     }
-    resetReceiveTimers();
-    parser_.receive(QString::fromUtf8(message));
+    recordInboundActivity();
+    parser_.receiveUtf8(message);
 }
 
 void GuacTunnel::onSocketError(QAbstractSocket::SocketError socketError)

@@ -19,6 +19,10 @@ namespace duoguac {
 
 namespace {
 
+constexpr int kLoupeDiameterPx = 148;
+constexpr qreal kLoupeZoomFactor = 3.0;
+constexpr int kLoupeMarginPx = 12;
+
 qreal distanceBetween(const QPointF& a, const QPointF& b)
 {
     const qreal dx = a.x() - b.x();
@@ -62,18 +66,78 @@ void RemoteDisplayWidget::setDisplay(GuacDisplay* display)
         disconnect(display_, nullptr, this, nullptr);
     }
     display_ = display;
+    cachedFrame_ = QImage();
+    cachedRevision_ = 0;
+    pendingPresentTimestamp_.reset();
+    lastDrawnCursorPos_ = QPoint(-1, -1);
+
     if (display_ != nullptr) {
         viewport_.setRemoteSize(display_->size());
-        connect(display_, &GuacDisplay::frameReady, this, [this](qint64) { update(); });
+        connect(
+            display_,
+            &GuacDisplay::frameReadyWithDamage,
+            this,
+            [this](qint64 timestamp, const QVector<QRect>& damageRects) {
+                pendingPresentTimestamp_ = timestamp;
+                if (display_ == nullptr) {
+                    return;
+                }
+                const uint64_t rev = display_->compositeRevision();
+                if (rev != cachedRevision_ || cachedFrame_.isNull()) {
+                    cachedFrame_ = display_->renderComposite();
+                    cachedRevision_ = rev;
+                    if (!cachedFrame_.isNull()) {
+                        frozenFrame_ = cachedFrame_;
+                    }
+                }
+                if (damageRects.isEmpty() || loupeEnabled_ || statusVisible_ || reconnectBannerVisible_) {
+                    update();
+                    return;
+                }
+                QRegion dirtyScreen;
+                for (const QRect& r : damageRects) {
+                    const QPointF tl = viewport_.remoteToScreen(QPointF(r.topLeft()));
+                    const QPointF br = viewport_.remoteToScreen(QPointF(r.bottomRight() + QPoint(1, 1)));
+                    dirtyScreen += QRectF(tl, br).toAlignedRect().adjusted(-2, -2, 2, 2);
+                }
+                if (dirtyScreen.isEmpty()) {
+                    update();
+                } else {
+                    update(dirtyScreen.intersected(rect()));
+                }
+            });
         connect(display_, &GuacDisplay::resized, this, [this](const QSize& s) {
             viewport_.setRemoteSize(s);
+            cachedFrame_ = QImage();
+            cachedRevision_ = 0;
             update();
         });
         connect(display_, &GuacDisplay::cursorChanged, this, [this](const QImage&, const QPoint&) {
-            update();
+            if (display_ != nullptr) {
+                update(cursorScreenRect(display_->cursorPos()).adjusted(-8, -8, 8, 8));
+            } else {
+                update();
+            }
         });
-        connect(display_, &GuacDisplay::cursorMoved, this, [this](const QPoint&) {
-            update();
+        connect(display_, &GuacDisplay::cursorMoved, this, [this](const QPoint& pos) {
+            QRegion dirty;
+            if (lastDrawnCursorPos_.x() >= 0) {
+                dirty += cursorScreenRect(lastDrawnCursorPos_);
+                if (loupeEnabled_) {
+                    dirty += loupeScreenRect(lastDrawnCursorPos_);
+                }
+            }
+            dirty += cursorScreenRect(pos);
+            if (loupeEnabled_) {
+                dirty += loupeScreenRect(pos);
+            }
+            lastDrawnCursorPos_ = pos;
+            const QRegion clipped = dirty.intersected(rect());
+            if (clipped.isEmpty()) {
+                update();
+            } else {
+                update(clipped);
+            }
         });
     }
     update();
@@ -83,6 +147,13 @@ void RemoteDisplayWidget::setStatusOverlay(const QString& text, bool visible)
 {
     statusText_ = text;
     statusVisible_ = visible;
+    update();
+}
+
+void RemoteDisplayWidget::setReconnectBanner(const QString& text, bool visible)
+{
+    reconnectBannerText_ = text;
+    reconnectBannerVisible_ = visible;
     update();
 }
 
@@ -111,6 +182,48 @@ void RemoteDisplayWidget::followRemotePoint(const QPointF& remotePos)
     update();
 }
 
+void RemoteDisplayWidget::followDamagePoint(const QPointF& remotePos)
+{
+    if (!smartFollowEnabled_) {
+        return;
+    }
+    const QRectF content = viewport_.contentRect();
+    const bool isZoomedIn = viewport_.zoom() > 1.01
+        || content.width() > static_cast<qreal>(width()) + 1.0
+        || content.height() > static_cast<qreal>(height()) + 1.0;
+    if (!isZoomedIn) {
+        return;
+    }
+    const QPointF before = viewport_.panOffset();
+    viewport_.ensureVisible(remotePos, 56.0);
+    if (viewport_.panOffset() != before) {
+        update();
+    }
+}
+
+void RemoteDisplayWidget::setSmartFollowEnabled(bool enabled)
+{
+    smartFollowEnabled_ = enabled;
+}
+
+void RemoteDisplayWidget::setLoupeEnabled(bool enabled)
+{
+    if (loupeEnabled_ == enabled) {
+        return;
+    }
+    loupeEnabled_ = enabled;
+    update();
+}
+
+void RemoteDisplayWidget::setPredictiveEchoText(const QString& text)
+{
+    if (predictiveEchoText_ == text) {
+        return;
+    }
+    predictiveEchoText_ = text;
+    update();
+}
+
 QPoint RemoteDisplayWidget::mapToRemoteInt(const QPointF& screenPos) const
 {
     const QSize rSize = viewport_.remoteSize();
@@ -121,6 +234,170 @@ QPoint RemoteDisplayWidget::mapToRemoteInt(const QPointF& screenPos) const
     const int rx = std::clamp(static_cast<int>(std::floor(pt.x())), 0, rSize.width() - 1);
     const int ry = std::clamp(static_cast<int>(std::floor(pt.y())), 0, rSize.height() - 1);
     return {rx, ry};
+}
+
+QRect RemoteDisplayWidget::cursorScreenRect(const QPoint& remoteCursorPos) const
+{
+    if (display_ == nullptr || display_->size().isEmpty()) {
+        return {};
+    }
+    const QImage cursorImg = display_->cursorImage();
+    const QPoint hotspot = display_->cursorHotspot();
+    const qreal scale = viewport_.effectiveScale();
+    if (!cursorImg.isNull()) {
+        const QPointF topLeft = viewport_.remoteToScreen(
+            QPointF(remoteCursorPos.x() - hotspot.x(), remoteCursorPos.y() - hotspot.y()));
+        return QRectF(
+            topLeft.x() - 2.0,
+            topLeft.y() - 2.0,
+            static_cast<qreal>(cursorImg.width()) * scale + 4.0,
+            static_cast<qreal>(cursorImg.height()) * scale + 4.0)
+            .toAlignedRect();
+    }
+    const QPointF tip = viewport_.remoteToScreen(QPointF(remoteCursorPos));
+    return QRectF(tip.x() - 4.0, tip.y() - 4.0, 22.0, 26.0).toAlignedRect();
+}
+
+QRect RemoteDisplayWidget::loupeScreenRect(const QPoint& remoteCursorPos) const
+{
+    const int diameter = std::min(kLoupeDiameterPx, std::max(64, std::min(width(), height()) - 16));
+    const int radius = diameter / 2;
+    const QPointF screenCursor = viewport_.remoteToScreen(QPointF(remoteCursorPos));
+
+    // Place loupe above the cursor when room exists, otherwise below, and strictly clamp inside widget bounds.
+    int cx = static_cast<int>(std::round(screenCursor.x()));
+    int cy = static_cast<int>(std::round(screenCursor.y())) - radius - 26;
+    if (cy - radius < kLoupeMarginPx) {
+        cy = static_cast<int>(std::round(screenCursor.y())) + radius + 26;
+    }
+
+    const int minCx = radius + kLoupeMarginPx;
+    const int maxCx = std::max(minCx, width() - radius - kLoupeMarginPx);
+    const int minCy = radius + kLoupeMarginPx;
+    const int maxCy = std::max(minCy, height() - radius - kLoupeMarginPx);
+
+    cx = std::clamp(cx, minCx, maxCx);
+    cy = std::clamp(cy, minCy, maxCy);
+
+    return QRect(cx - radius - 4, cy - radius - 4, diameter + 8, diameter + 8);
+}
+
+void RemoteDisplayWidget::drawPrecisionLoupe(
+    QPainter& painter,
+    const QImage& frame,
+    const QPoint& remoteCursorPos) const
+{
+    if (frame.isNull() || width() < 80 || height() < 80) {
+        return;
+    }
+
+    const QRect outer = loupeScreenRect(remoteCursorPos);
+    const QRectF circleRect = QRectF(outer).adjusted(4.0, 4.0, -4.0, -4.0);
+    const qreal diameter = circleRect.width();
+    const qreal srcSpan = std::max<qreal>(12.0, diameter / kLoupeZoomFactor);
+
+    QRectF srcRect(
+        static_cast<qreal>(remoteCursorPos.x()) - srcSpan * 0.5,
+        static_cast<qreal>(remoteCursorPos.y()) - srcSpan * 0.5,
+        srcSpan,
+        srcSpan);
+
+    // Clamp source crop cleanly within frame bounds
+    const qreal maxSrcX = std::max<qreal>(0.0, static_cast<qreal>(frame.width()) - srcRect.width());
+    const qreal maxSrcY = std::max<qreal>(0.0, static_cast<qreal>(frame.height()) - srcRect.height());
+    srcRect.moveLeft(std::clamp(srcRect.left(), 0.0, maxSrcX));
+    srcRect.moveTop(std::clamp(srcRect.top(), 0.0, maxSrcY));
+
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing, true);
+
+    QPainterPath clipCircle;
+    clipCircle.addEllipse(circleRect);
+    painter.setClipPath(clipCircle);
+    painter.fillRect(circleRect, QColor(12, 16, 22));
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+    painter.drawImage(circleRect, frame, srcRect);
+
+    // Pixel-accurate crosshair at the mapped cursor location inside the loupe
+    const qreal relX = (static_cast<qreal>(remoteCursorPos.x()) - srcRect.left()) / std::max<qreal>(1.0, srcRect.width());
+    const qreal relY = (static_cast<qreal>(remoteCursorPos.y()) - srcRect.top()) / std::max<qreal>(1.0, srcRect.height());
+    const QPointF crossPt(
+        circleRect.left() + relX * circleRect.width(),
+        circleRect.top() + relY * circleRect.height());
+
+    painter.setPen(QPen(QColor(0, 0, 0, 170), 2.5));
+    painter.drawLine(QPointF(crossPt.x() - 10.0, crossPt.y()), QPointF(crossPt.x() + 10.0, crossPt.y()));
+    painter.drawLine(QPointF(crossPt.x(), crossPt.y() - 10.0), QPointF(crossPt.x(), crossPt.y() + 10.0));
+    painter.setPen(QPen(QColor(96, 178, 255, 240), 1.3));
+    painter.drawLine(QPointF(crossPt.x() - 10.0, crossPt.y()), QPointF(crossPt.x() + 10.0, crossPt.y()));
+    painter.drawLine(QPointF(crossPt.x(), crossPt.y() - 10.0), QPointF(crossPt.x(), crossPt.y() + 10.0));
+
+    painter.setClipping(false);
+    painter.setPen(QPen(QColor(74, 152, 255, 225), 2.4));
+    painter.setBrush(Qt::NoBrush);
+    painter.drawEllipse(circleRect);
+    painter.restore();
+}
+
+void RemoteDisplayWidget::drawPredictiveEchoPill(QPainter& painter) const
+{
+    if (predictiveEchoText_.isEmpty()) {
+        return;
+    }
+
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    QFont f = font();
+    f.setPointSize(11);
+    f.setWeight(QFont::DemiBold);
+    painter.setFont(f);
+
+    const QString shown = predictiveEchoText_.size() > 36
+        ? (QStringLiteral("…") + predictiveEchoText_.right(35))
+        : predictiveEchoText_;
+    const QFontMetrics fm(f);
+    const int textW = fm.horizontalAdvance(shown);
+    const int pillW = std::clamp(textW + 28, 48, std::max(64, width() - 32));
+    const int pillH = fm.height() + 14;
+    const QRectF pillRect(
+        (width() - pillW) * 0.5,
+        std::max(10, height() - pillH - 16),
+        pillW,
+        pillH);
+
+    painter.setPen(QPen(QColor(96, 165, 250, 170), 1.1));
+    painter.setBrush(QColor(15, 22, 34, 195));
+    painter.drawRoundedRect(pillRect, 10.0, 10.0);
+    painter.setPen(QColor(226, 238, 255, 235));
+    painter.drawText(pillRect.adjusted(10, 0, -10, 0), Qt::AlignCenter, shown);
+    painter.restore();
+}
+
+void RemoteDisplayWidget::drawReconnectBanner(QPainter& painter) const
+{
+    if (!reconnectBannerVisible_ || reconnectBannerText_.isEmpty()) {
+        return;
+    }
+
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    QFont f = font();
+    f.setPointSize(10);
+    f.setWeight(QFont::DemiBold);
+    painter.setFont(f);
+
+    const QFontMetrics fm(f);
+    const int textW = fm.horizontalAdvance(reconnectBannerText_);
+    const int pillW = std::clamp(textW + 32, 160, std::max(180, width() - 24));
+    const int pillH = fm.height() + 14;
+    const QRectF pillRect((width() - pillW) * 0.5, 12.0, pillW, pillH);
+
+    painter.setPen(QPen(QColor(245, 185, 83, 210), 1.2));
+    painter.setBrush(QColor(33, 26, 15, 215));
+    painter.drawRoundedRect(pillRect, 10.0, 10.0);
+    painter.setPen(QColor(253, 230, 178));
+    painter.drawText(pillRect.adjusted(10, 0, -10, 0), Qt::AlignCenter, reconnectBannerText_);
+    painter.restore();
 }
 
 int RemoteDisplayWidget::qtButtonsToGuacMask(Qt::MouseButtons buttons)
@@ -141,39 +418,67 @@ int RemoteDisplayWidget::qtButtonsToGuacMask(Qt::MouseButtons buttons)
 void RemoteDisplayWidget::paintEvent(QPaintEvent*)
 {
     QPainter painter(this);
-    painter.fillRect(rect(), QColor(0, 0, 0));
 
+    QImage activeFrame;
     if (display_ != nullptr) {
         viewport_.setRemoteSize(display_->size());
-        const QImage frame = display_->renderComposite();
-        if (!frame.isNull()) {
-            const qreal scale = viewport_.effectiveScale();
-            painter.setRenderHint(QPainter::SmoothPixmapTransform, std::abs(scale - 1.0) > 0.001);
-            painter.drawImage(viewport_.contentRect(), frame);
+        const uint64_t rev = display_->compositeRevision();
+        if (rev != cachedRevision_ || cachedFrame_.isNull()) {
+            cachedFrame_ = display_->renderComposite();
+            cachedRevision_ = rev;
+            if (!cachedFrame_.isNull()) {
+                frozenFrame_ = cachedFrame_;
+            }
+        }
+        activeFrame = cachedFrame_;
+    }
+
+    // Hold frozen last frame during zombie-tunnel / transient reconnect recovery.
+    if (activeFrame.isNull() && reconnectBannerVisible_ && !frozenFrame_.isNull()) {
+        viewport_.setRemoteSize(frozenFrame_.size());
+        activeFrame = frozenFrame_;
+    }
+
+    const QRectF content = viewport_.contentRect();
+    if (activeFrame.isNull() || !content.contains(QRectF(rect()))) {
+        painter.fillRect(rect(), QColor(0, 0, 0));
+    }
+
+    if (!activeFrame.isNull()) {
+        const qreal scale = viewport_.effectiveScale();
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, std::abs(scale - 1.0) > 0.001);
+        painter.drawImage(content, activeFrame);
+    }
+
+    if (display_ != nullptr && !display_->size().isEmpty() && display_->isCursorVisible()) {
+        const QImage cursorImg = display_->cursorImage();
+        const QPoint cPos = display_->cursorPos();
+        const QPoint hotspot = display_->cursorHotspot();
+        const qreal scale = viewport_.effectiveScale();
+
+        if (!cursorImg.isNull()) {
+            const QPointF topLeft = viewport_.remoteToScreen(
+                QPointF(cPos.x() - hotspot.x(), cPos.y() - hotspot.y()));
+            const QRectF target(
+                topLeft.x(),
+                topLeft.y(),
+                static_cast<qreal>(cursorImg.width()) * scale,
+                static_cast<qreal>(cursorImg.height()) * scale);
+            painter.drawImage(target, cursorImg);
+        } else {
+            drawFallbackCursor(painter, viewport_.remoteToScreen(QPointF(cPos)));
         }
 
-        if (!display_->size().isEmpty() && display_->isCursorVisible()) {
-            const QImage cursorImg = display_->cursorImage();
-            const QPoint cPos = display_->cursorPos();
-            const QPoint hotspot = display_->cursorHotspot();
-            const qreal scale = viewport_.effectiveScale();
-
-            if (!cursorImg.isNull()) {
-                const QPointF topLeft = viewport_.remoteToScreen(
-                    QPointF(cPos.x() - hotspot.x(), cPos.y() - hotspot.y()));
-                const QRectF target(
-                    topLeft.x(),
-                    topLeft.y(),
-                    static_cast<qreal>(cursorImg.width()) * scale,
-                    static_cast<qreal>(cursorImg.height()) * scale);
-                painter.drawImage(target, cursorImg);
-            } else {
-                drawFallbackCursor(painter, viewport_.remoteToScreen(QPointF(cPos)));
-            }
+        if (loupeEnabled_ && !activeFrame.isNull()) {
+            drawPrecisionLoupe(painter, activeFrame, cPos);
         }
     }
 
-    if (statusVisible_ && !statusText_.isEmpty()) {
+    drawPredictiveEchoPill(painter);
+
+    if (reconnectBannerVisible_ && !activeFrame.isNull()) {
+        drawReconnectBanner(painter);
+    } else if (statusVisible_ && !statusText_.isEmpty()) {
         painter.save();
         painter.setRenderHint(QPainter::Antialiasing, true);
         QFont f = font();
@@ -197,6 +502,12 @@ void RemoteDisplayWidget::paintEvent(QPaintEvent*)
         painter.setPen(QColor(235, 240, 248));
         painter.drawText(pillRect, Qt::AlignCenter | Qt::TextWordWrap, statusText_);
         painter.restore();
+    }
+
+    if (pendingPresentTimestamp_.has_value()) {
+        const qint64 ts = *pendingPresentTimestamp_;
+        pendingPresentTimestamp_.reset();
+        emit framePresented(ts);
     }
 }
 
@@ -227,6 +538,10 @@ void RemoteDisplayWidget::mouseMoveEvent(QMouseEvent* event)
     }
     const QPoint pt = mapToRemoteInt(event->position());
     const int mask = qtButtonsToGuacMask(event->buttons());
+    if (pt == lastMouseRemotePos_ && mask == mouseButtonsDown_) {
+        event->accept();
+        return;
+    }
     mouseButtonsDown_ = mask;
     lastMouseRemotePos_ = pt;
     emit mouseInput(pt.x(), pt.y(), mask);
@@ -322,9 +637,13 @@ bool RemoteDisplayWidget::handleTouchEvent(QTouchEvent* touchEvent)
                 emit mouseInput(lastMouseRemotePos_.x(), lastMouseRemotePos_.y(), 0);
                 mouseButtonsDown_ = 0;
             }
+            const bool wasActive = pinchActive_;
             pinchActive_ = true;
             lastPinchSpan_ = span;
             lastPinchCenter_ = center;
+            if (!wasActive) {
+                emit gestureActiveChanged(true);
+            }
         } else if (touchEvent->type() == QEvent::TouchUpdate) {
             if (lastPinchSpan_ > 8.0 && span > 8.0) {
                 const qreal factor = span / lastPinchSpan_;
@@ -333,9 +652,13 @@ bool RemoteDisplayWidget::handleTouchEvent(QTouchEvent* touchEvent)
             viewport_.panBy(center - lastPinchCenter_);
             lastPinchSpan_ = span;
             lastPinchCenter_ = center;
+            emit userPanned();
             update();
         } else {
-            pinchActive_ = false;
+            if (pinchActive_) {
+                pinchActive_ = false;
+                emit gestureActiveChanged(false);
+            }
         }
         touchEvent->accept();
         return true;
@@ -343,11 +666,11 @@ bool RemoteDisplayWidget::handleTouchEvent(QTouchEvent* touchEvent)
 
     if (pinchActive_ && (touchEvent->type() == QEvent::TouchEnd || touchEvent->type() == QEvent::TouchCancel)) {
         pinchActive_ = false;
+        emit gestureActiveChanged(false);
         touchEvent->accept();
         return true;
     }
 
-    // Let Qt synthesize single-finger touch into mouse press/move/release when not pinching.
     return false;
 }
 
