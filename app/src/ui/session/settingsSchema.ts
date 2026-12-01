@@ -227,6 +227,18 @@ export const SETTING_DESCRIPTORS: readonly SettingDescriptor[] = [
     () => S().input.largeCursorHint,
   ),
   sw(
+    'magneticPrecision',
+    'pointer',
+    () => S().input.magneticPrecision,
+    () => S().input.magneticPrecisionHint,
+  ),
+  sw(
+    'precisionLoupe',
+    'pointer',
+    () => S().input.precisionLoupe,
+    () => S().input.precisionLoupeHint,
+  ),
+  sw(
     'haptics',
     'pointer',
     () => S().options.haptics,
@@ -406,6 +418,18 @@ export const SETTING_DESCRIPTORS: readonly SettingDescriptor[] = [
     () => S().input.textInputBar,
     () => S().input.textInputBarHint,
   ),
+  sw(
+    'predictiveEcho',
+    'keyboard',
+    () => S().input.predictiveEcho,
+    () => S().input.predictiveEchoHint,
+  ),
+  sw(
+    'ibeamTypePill',
+    'keyboard',
+    () => S().input.ibeamTypePill,
+    () => S().input.ibeamTypePillHint,
+  ),
   {
     key: 'keySet',
     section: 'keyboard',
@@ -480,6 +504,12 @@ export const SETTING_DESCRIPTORS: readonly SettingDescriptor[] = [
     hint: () => S().options.displayAlignHint,
     optionLabel: (v) => S().options.displayAlignOptions[v as 'left' | 'center' | 'right'] ?? v,
   },
+  sw(
+    'smartDamageFollow',
+    'display',
+    () => S().input.smartDamageFollow,
+    () => S().input.smartDamageFollowHint,
+  ),
   {
     ...sw(
       'matchDeviceSize',

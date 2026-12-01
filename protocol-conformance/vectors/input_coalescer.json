@@ -1,0 +1,877 @@
+{
+  "schemaVersion": 1,
+  "module": "InputCoalescer",
+  "buttonMaskBits": {
+    "left": 1,
+    "middle": 2,
+    "right": 4,
+    "wheelUp": 8,
+    "wheelDown": 16
+  },
+  "vectors": [
+    {
+      "id": "coalesce_120hz_pure_moves",
+      "description": "120 Hz hover stream (2 moves per frame tick) coalesced to 1 packet per tick with latest coordinates",
+      "events": [
+        {
+          "type": "mouse",
+          "x": 100,
+          "y": 100,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 104,
+          "y": 102,
+          "buttonMask": 0
+        },
+        {
+          "type": "tick"
+        },
+        {
+          "type": "mouse",
+          "x": 108,
+          "y": 105,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 115,
+          "y": 110,
+          "buttonMask": 0
+        },
+        {
+          "type": "tick"
+        }
+      ],
+      "expected": [
+        {
+          "opcode": "mouse",
+          "x": 104,
+          "y": 102,
+          "buttonMask": 0
+        },
+        {
+          "opcode": "mouse",
+          "x": 115,
+          "y": 110,
+          "buttonMask": 0
+        }
+      ]
+    },
+    {
+      "id": "coalesce_240hz_burst_16_to_4",
+      "description": "240 Hz hover burst (16 moves over 4 frame ticks) coalesced strictly to 4 packets (75% reduction)",
+      "events": [
+        {
+          "type": "mouse",
+          "x": 203,
+          "y": 302,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 206,
+          "y": 304,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 209,
+          "y": 306,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 212,
+          "y": 308,
+          "buttonMask": 0
+        },
+        {
+          "type": "tick"
+        },
+        {
+          "type": "mouse",
+          "x": 215,
+          "y": 310,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 218,
+          "y": 312,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 221,
+          "y": 314,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 224,
+          "y": 316,
+          "buttonMask": 0
+        },
+        {
+          "type": "tick"
+        },
+        {
+          "type": "mouse",
+          "x": 227,
+          "y": 318,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 230,
+          "y": 320,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 233,
+          "y": 322,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 236,
+          "y": 324,
+          "buttonMask": 0
+        },
+        {
+          "type": "tick"
+        },
+        {
+          "type": "mouse",
+          "x": 239,
+          "y": 326,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 242,
+          "y": 328,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 245,
+          "y": 330,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 248,
+          "y": 332,
+          "buttonMask": 0
+        },
+        {
+          "type": "tick"
+        }
+      ],
+      "expected": [
+        {
+          "opcode": "mouse",
+          "x": 212,
+          "y": 308,
+          "buttonMask": 0
+        },
+        {
+          "opcode": "mouse",
+          "x": 224,
+          "y": 316,
+          "buttonMask": 0
+        },
+        {
+          "opcode": "mouse",
+          "x": 236,
+          "y": 324,
+          "buttonMask": 0
+        },
+        {
+          "opcode": "mouse",
+          "x": 248,
+          "y": 332,
+          "buttonMask": 0
+        }
+      ]
+    },
+    {
+      "id": "suppress_duplicate_mouse_state",
+      "description": "Repeated identical (x, y, buttonMask) moves are suppressed after initial emission",
+      "events": [
+        {
+          "type": "mouse",
+          "x": 50,
+          "y": 60,
+          "buttonMask": 0
+        },
+        {
+          "type": "tick"
+        },
+        {
+          "type": "mouse",
+          "x": 50,
+          "y": 60,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 50,
+          "y": 60,
+          "buttonMask": 0
+        },
+        {
+          "type": "tick"
+        }
+      ],
+      "expected": [
+        {
+          "opcode": "mouse",
+          "x": 50,
+          "y": 60,
+          "buttonMask": 0
+        }
+      ]
+    },
+    {
+      "id": "suppress_jitter_return_to_last_sent",
+      "description": "Pointer moves away and returns to lastSent within a single tick -> tick emits nothing",
+      "events": [
+        {
+          "type": "mouse",
+          "x": 100,
+          "y": 100,
+          "buttonMask": 0
+        },
+        {
+          "type": "tick"
+        },
+        {
+          "type": "mouse",
+          "x": 102,
+          "y": 100,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 100,
+          "y": 100,
+          "buttonMask": 0
+        },
+        {
+          "type": "tick"
+        }
+      ],
+      "expected": [
+        {
+          "opcode": "mouse",
+          "x": 100,
+          "y": 100,
+          "buttonMask": 0
+        }
+      ]
+    },
+    {
+      "id": "button_press_flushes_pending_move_first",
+      "description": "Pending hover moves coalesce and flush immediately before a left button press so clicks never miss targets",
+      "events": [
+        {
+          "type": "mouse",
+          "x": 10,
+          "y": 10,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 250,
+          "y": 180,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 250,
+          "y": 180,
+          "buttonMask": 1
+        },
+        {
+          "type": "mouse",
+          "x": 250,
+          "y": 180,
+          "buttonMask": 0
+        }
+      ],
+      "expected": [
+        {
+          "opcode": "mouse",
+          "x": 250,
+          "y": 180,
+          "buttonMask": 0
+        },
+        {
+          "opcode": "mouse",
+          "x": 250,
+          "y": 180,
+          "buttonMask": 1
+        },
+        {
+          "opcode": "mouse",
+          "x": 250,
+          "y": 180,
+          "buttonMask": 0
+        }
+      ]
+    },
+    {
+      "id": "button_press_no_duplicate_after_tick",
+      "description": "When pointer is already at click coordinates from prior tick, press emits only the button-down packet",
+      "events": [
+        {
+          "type": "mouse",
+          "x": 400,
+          "y": 300,
+          "buttonMask": 0
+        },
+        {
+          "type": "tick"
+        },
+        {
+          "type": "mouse",
+          "x": 400,
+          "y": 300,
+          "buttonMask": 1
+        },
+        {
+          "type": "mouse",
+          "x": 400,
+          "y": 300,
+          "buttonMask": 0
+        }
+      ],
+      "expected": [
+        {
+          "opcode": "mouse",
+          "x": 400,
+          "y": 300,
+          "buttonMask": 0
+        },
+        {
+          "opcode": "mouse",
+          "x": 400,
+          "y": 300,
+          "buttonMask": 1
+        },
+        {
+          "opcode": "mouse",
+          "x": 400,
+          "y": 300,
+          "buttonMask": 0
+        }
+      ]
+    },
+    {
+      "id": "drag_moves_coalesced_and_flushed_before_release",
+      "description": "High-rate drag moves (mask=1) coalesce to 1 per tick and flush final drag coord before button release",
+      "events": [
+        {
+          "type": "mouse",
+          "x": 100,
+          "y": 100,
+          "buttonMask": 1
+        },
+        {
+          "type": "mouse",
+          "x": 110,
+          "y": 100,
+          "buttonMask": 1
+        },
+        {
+          "type": "mouse",
+          "x": 120,
+          "y": 100,
+          "buttonMask": 1
+        },
+        {
+          "type": "tick"
+        },
+        {
+          "type": "mouse",
+          "x": 130,
+          "y": 105,
+          "buttonMask": 1
+        },
+        {
+          "type": "mouse",
+          "x": 140,
+          "y": 110,
+          "buttonMask": 1
+        },
+        {
+          "type": "mouse",
+          "x": 140,
+          "y": 110,
+          "buttonMask": 0
+        }
+      ],
+      "expected": [
+        {
+          "opcode": "mouse",
+          "x": 100,
+          "y": 100,
+          "buttonMask": 1
+        },
+        {
+          "opcode": "mouse",
+          "x": 120,
+          "y": 100,
+          "buttonMask": 1
+        },
+        {
+          "opcode": "mouse",
+          "x": 140,
+          "y": 110,
+          "buttonMask": 1
+        },
+        {
+          "opcode": "mouse",
+          "x": 140,
+          "y": 110,
+          "buttonMask": 0
+        }
+      ]
+    },
+    {
+      "id": "rapid_drag_click_drag_sequence",
+      "description": "Rapid drag -> release -> move -> click -> drag -> release emits every edge in exact order with coalesced moves",
+      "events": [
+        {
+          "type": "mouse",
+          "x": 10,
+          "y": 10,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 50,
+          "y": 50,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 50,
+          "y": 50,
+          "buttonMask": 1
+        },
+        {
+          "type": "mouse",
+          "x": 60,
+          "y": 60,
+          "buttonMask": 1
+        },
+        {
+          "type": "mouse",
+          "x": 70,
+          "y": 70,
+          "buttonMask": 1
+        },
+        {
+          "type": "mouse",
+          "x": 70,
+          "y": 70,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 80,
+          "y": 80,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 85,
+          "y": 85,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 85,
+          "y": 85,
+          "buttonMask": 1
+        },
+        {
+          "type": "mouse",
+          "x": 85,
+          "y": 85,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 90,
+          "y": 90,
+          "buttonMask": 1
+        },
+        {
+          "type": "mouse",
+          "x": 100,
+          "y": 100,
+          "buttonMask": 1
+        },
+        {
+          "type": "mouse",
+          "x": 110,
+          "y": 110,
+          "buttonMask": 1
+        },
+        {
+          "type": "mouse",
+          "x": 110,
+          "y": 110,
+          "buttonMask": 0
+        }
+      ],
+      "expected": [
+        {
+          "opcode": "mouse",
+          "x": 50,
+          "y": 50,
+          "buttonMask": 0
+        },
+        {
+          "opcode": "mouse",
+          "x": 50,
+          "y": 50,
+          "buttonMask": 1
+        },
+        {
+          "opcode": "mouse",
+          "x": 70,
+          "y": 70,
+          "buttonMask": 1
+        },
+        {
+          "opcode": "mouse",
+          "x": 70,
+          "y": 70,
+          "buttonMask": 0
+        },
+        {
+          "opcode": "mouse",
+          "x": 85,
+          "y": 85,
+          "buttonMask": 0
+        },
+        {
+          "opcode": "mouse",
+          "x": 85,
+          "y": 85,
+          "buttonMask": 1
+        },
+        {
+          "opcode": "mouse",
+          "x": 85,
+          "y": 85,
+          "buttonMask": 0
+        },
+        {
+          "opcode": "mouse",
+          "x": 90,
+          "y": 90,
+          "buttonMask": 1
+        },
+        {
+          "opcode": "mouse",
+          "x": 110,
+          "y": 110,
+          "buttonMask": 1
+        },
+        {
+          "opcode": "mouse",
+          "x": 110,
+          "y": 110,
+          "buttonMask": 0
+        }
+      ]
+    },
+    {
+      "id": "wheel_scroll_flushed_immediately",
+      "description": "Scroll wheel press/release pulses (bit 3=8 up, bit 4=16 down) flush immediately preceded by pending move",
+      "events": [
+        {
+          "type": "mouse",
+          "x": 300,
+          "y": 200,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 320,
+          "y": 220,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 320,
+          "y": 220,
+          "buttonMask": 8
+        },
+        {
+          "type": "mouse",
+          "x": 320,
+          "y": 220,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 320,
+          "y": 220,
+          "buttonMask": 16
+        },
+        {
+          "type": "mouse",
+          "x": 320,
+          "y": 220,
+          "buttonMask": 0
+        }
+      ],
+      "expected": [
+        {
+          "opcode": "mouse",
+          "x": 320,
+          "y": 220,
+          "buttonMask": 0
+        },
+        {
+          "opcode": "mouse",
+          "x": 320,
+          "y": 220,
+          "buttonMask": 8
+        },
+        {
+          "opcode": "mouse",
+          "x": 320,
+          "y": 220,
+          "buttonMask": 0
+        },
+        {
+          "opcode": "mouse",
+          "x": 320,
+          "y": 220,
+          "buttonMask": 16
+        },
+        {
+          "opcode": "mouse",
+          "x": 320,
+          "y": 220,
+          "buttonMask": 0
+        }
+      ]
+    },
+    {
+      "id": "chorded_right_and_left_buttons",
+      "description": "Chorded button mask transitions (0 -> 1 -> 5 -> 4 -> 0) each flush immediately in exact order",
+      "events": [
+        {
+          "type": "mouse",
+          "x": 500,
+          "y": 400,
+          "buttonMask": 1
+        },
+        {
+          "type": "mouse",
+          "x": 500,
+          "y": 400,
+          "buttonMask": 5
+        },
+        {
+          "type": "mouse",
+          "x": 500,
+          "y": 400,
+          "buttonMask": 4
+        },
+        {
+          "type": "mouse",
+          "x": 500,
+          "y": 400,
+          "buttonMask": 0
+        }
+      ],
+      "expected": [
+        {
+          "opcode": "mouse",
+          "x": 500,
+          "y": 400,
+          "buttonMask": 1
+        },
+        {
+          "opcode": "mouse",
+          "x": 500,
+          "y": 400,
+          "buttonMask": 5
+        },
+        {
+          "opcode": "mouse",
+          "x": 500,
+          "y": 400,
+          "buttonMask": 4
+        },
+        {
+          "opcode": "mouse",
+          "x": 500,
+          "y": 400,
+          "buttonMask": 0
+        }
+      ]
+    },
+    {
+      "id": "key_event_flushes_pending_move",
+      "description": "Key press/release flushes pending hover move first so focus/hover targets match keyboard input",
+      "events": [
+        {
+          "type": "mouse",
+          "x": 600,
+          "y": 400,
+          "buttonMask": 0
+        },
+        {
+          "type": "mouse",
+          "x": 620,
+          "y": 410,
+          "buttonMask": 0
+        },
+        {
+          "type": "key",
+          "keysym": 97,
+          "pressed": true
+        },
+        {
+          "type": "key",
+          "keysym": 97,
+          "pressed": false
+        }
+      ],
+      "expected": [
+        {
+          "opcode": "mouse",
+          "x": 620,
+          "y": 410,
+          "buttonMask": 0
+        },
+        {
+          "opcode": "key",
+          "keysym": 97,
+          "pressed": true
+        },
+        {
+          "opcode": "key",
+          "keysym": 97,
+          "pressed": false
+        }
+      ]
+    },
+    {
+      "id": "key_repeat_never_suppressed",
+      "description": "Repeated identical key-down events (key repeat) are never deduplicated",
+      "events": [
+        {
+          "type": "key",
+          "keysym": 65288,
+          "pressed": true
+        },
+        {
+          "type": "key",
+          "keysym": 65288,
+          "pressed": true
+        },
+        {
+          "type": "key",
+          "keysym": 65288,
+          "pressed": true
+        },
+        {
+          "type": "key",
+          "keysym": 65288,
+          "pressed": false
+        }
+      ],
+      "expected": [
+        {
+          "opcode": "key",
+          "keysym": 65288,
+          "pressed": true
+        },
+        {
+          "opcode": "key",
+          "keysym": 65288,
+          "pressed": true
+        },
+        {
+          "opcode": "key",
+          "keysym": 65288,
+          "pressed": true
+        },
+        {
+          "opcode": "key",
+          "keysym": 65288,
+          "pressed": false
+        }
+      ]
+    },
+    {
+      "id": "empty_ticks_emit_nothing",
+      "description": "Calling flushTick with no pending move produces zero instructions",
+      "events": [
+        {
+          "type": "tick"
+        },
+        {
+          "type": "tick"
+        }
+      ],
+      "expected": []
+    },
+    {
+      "id": "reset_clears_dedup_state",
+      "description": "reset() clears lastSentMouse and pendingMove so identical coordinates after reconnect are sent",
+      "events": [
+        {
+          "type": "mouse",
+          "x": 100,
+          "y": 200,
+          "buttonMask": 0
+        },
+        {
+          "type": "tick"
+        },
+        {
+          "type": "reset"
+        },
+        {
+          "type": "mouse",
+          "x": 100,
+          "y": 200,
+          "buttonMask": 0
+        },
+        {
+          "type": "tick"
+        }
+      ],
+      "expected": [
+        {
+          "opcode": "mouse",
+          "x": 100,
+          "y": 200,
+          "buttonMask": 0
+        },
+        {
+          "opcode": "mouse",
+          "x": 100,
+          "y": 200,
+          "buttonMask": 0
+        }
+      ]
+    }
+  ]
+}

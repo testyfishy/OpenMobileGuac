@@ -110,6 +110,7 @@ describe('input settings (PTR-7)', () => {
       twoFingerTap: true,
       threeFingerTap: true,
       threeFingerDoubleTap: true,
+      magneticPrecision: true,
     });
     expect(gestureConfigFromSettings({ ...BASE, longPressMs: 400, tapSlopPx: 20 })).toEqual({
       longPressMs: 400,

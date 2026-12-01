@@ -1,6 +1,7 @@
 import type { PluginListenerHandle } from '@capacitor/core';
 import { logNativeSocketClose } from '../diagnostics/webSocketDiagnostics.ts';
 import type { NativeSocketEvent, PinnedTlsPlugin } from '../tls/plugin.ts';
+import { createFastGuacParser, fastToInstruction } from './FastGuacParser.ts';
 import {
   INTERNAL_DATA_OPCODE,
   TunnelState,
@@ -10,15 +11,14 @@ import {
 
 /**
  * Pieces of guacamole-common-js the tunnel reuses, injected so core does not import the
- * vendored library (the UI passes `Guacamole.Parser`, `Guacamole.Parser.toInstruction`,
- * `Guacamole.Status.Code.fromWebSocketCode` and `new Guacamole.Status`).
+ * vendored library (`createParser` and `toInstruction` default to `FastGuacParser`).
  */
 export interface GuacamoleProtocolDeps {
-  readonly createParser: () => {
+  readonly createParser?: () => {
     oninstruction: ((opcode: string, args: string[]) => void) | null;
     receive(data: string): void;
   };
-  readonly toInstruction: (elements: readonly unknown[]) => string;
+  readonly toInstruction?: (elements: readonly unknown[]) => string;
   readonly fromWebSocketCode: (code: number) => number;
   readonly makeStatus: (code: number, message?: string) => StatusLike;
 }
@@ -169,7 +169,8 @@ export class NativeBridgeTunnel implements TunnelLike {
 
   sendMessage(...elements: unknown[]): void {
     if (!this.isConnected() || elements.length === 0 || this.socketId === undefined) return;
-    this.outbox.push(this.deps.toInstruction(elements));
+    const encode = this.deps.toInstruction ?? fastToInstruction;
+    this.outbox.push(encode(elements));
     this.flushOutbox();
   }
 
@@ -180,7 +181,7 @@ export class NativeBridgeTunnel implements TunnelLike {
     this.outbox = [];
     this.sending = false;
 
-    const parser = this.deps.createParser();
+    const parser = this.deps.createParser ? this.deps.createParser() : createFastGuacParser();
     parser.oninstruction = (opcode, args) => {
       if (this.uuid === null) {
         if (opcode === INTERNAL_DATA_OPCODE && args.length === 1) this.setUUID(args[0] ?? '');

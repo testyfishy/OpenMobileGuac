@@ -22,6 +22,8 @@ namespace duoguac {
 namespace {
 
 constexpr int kMaxReconnectAttempts = 5;
+constexpr int kInputCoalesceIntervalMs = 16;
+constexpr int kEchoTickIntervalMs = 250;
 
 QString hostPortKey(const QString& urlOrAddress)
 {
@@ -39,6 +41,63 @@ QString hostPortKey(const QString& urlOrAddress)
     return urlOrAddress.trimmed().toLower();
 }
 
+bool hasSensitiveParam(const QStringList& names)
+{
+    for (const QString& name : names) {
+        if (name.contains(QLatin1String("password"), Qt::CaseInsensitive)
+            || name.contains(QLatin1String("passphrase"), Qt::CaseInsensitive)
+            || name.contains(QLatin1String("passcode"), Qt::CaseInsensitive)
+            || name.contains(QLatin1String("pin"), Qt::CaseInsensitive)
+            || name.contains(QLatin1String("secret"), Qt::CaseInsensitive)
+            || name.contains(QLatin1String("token"), Qt::CaseInsensitive)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QString keysymToEchoKeyName(uint32_t keysym)
+{
+    switch (keysym) {
+    case keysym::BackSpace:
+        return QStringLiteral("Backspace");
+    case keysym::Tab:
+        return QStringLiteral("Tab");
+    case keysym::Return:
+        return QStringLiteral("Enter");
+    case keysym::Escape:
+        return QStringLiteral("Escape");
+    case keysym::ControlL:
+    case keysym::ControlR:
+        return QStringLiteral("Control");
+    case keysym::AltL:
+    case keysym::AltR:
+    case keysym::IsoLevel3Shift:
+        return QStringLiteral("Alt");
+    case keysym::SuperL:
+    case keysym::SuperR:
+    case keysym::MetaL:
+    case keysym::MetaR:
+        return QStringLiteral("Meta");
+    default:
+        break;
+    }
+
+    if (keysym >= 0x20u && keysym <= 0x7Eu) {
+        return QString(QChar(static_cast<char16_t>(keysym)));
+    }
+    if (keysym >= 0xA0u && keysym <= 0xFFu) {
+        return QString(QChar(static_cast<char16_t>(keysym)));
+    }
+    if ((keysym & 0xFF000000u) == 0x01000000u) {
+        const uint32_t cp = keysym & 0x00FFFFFFu;
+        if (cp >= 0x20u && cp != 0x7Fu && cp <= 0x10FFFFu) {
+            return QString::fromUcs4(reinterpret_cast<const char32_t*>(&cp), 1);
+        }
+    }
+    return {};
+}
+
 } // namespace
 
 SessionManager::SessionManager(QObject* parent)
@@ -46,6 +105,8 @@ SessionManager::SessionManager(QObject* parent)
     , authClient_(&pinStore_)
     , tunnel_(&pinStore_)
 {
+    monoClock_.start();
+
     pinStore_.load(tlsPinsFilePath());
     credentialStore_.load(CredentialStore::defaultFilePath());
     ProfileStore::load(ProfileStore::defaultFilePath(), profiles_);
@@ -55,12 +116,48 @@ SessionManager::SessionManager(QObject* parent)
     reconnectTimer_.setSingleShot(true);
     connect(&reconnectTimer_, &QTimer::timeout, this, &SessionManager::reconnectSession);
 
+    inputTickTimer_.setSingleShot(true);
+    inputTickTimer_.setInterval(kInputCoalesceIntervalMs);
+    connect(&inputTickTimer_, &QTimer::timeout, this, &SessionManager::flushPendingInput);
+
+    echoTickTimer_.setSingleShot(false);
+    echoTickTimer_.setInterval(kEchoTickIntervalMs);
+    connect(&echoTickTimer_, &QTimer::timeout, this, [this]() {
+        predictiveEcho_.tick(nowMonotonicMs());
+        emitPredictiveEchoIfChanged();
+    });
+
     connect(&authClient_, &GuacAuthClient::tlsUntrusted, this, &SessionManager::tlsCertificateUntrusted);
     connect(&tunnel_, &GuacTunnel::tlsUntrusted, this, &SessionManager::tlsCertificateUntrusted);
 
+    connect(&tunnel_, &GuacTunnel::linkQualityChanged, this, [this](SyncGovernor::LinkQuality quality) {
+        if (destroying_) {
+            return;
+        }
+        predictiveEcho_.setRtt(quality.srttMs);
+        emit linkQualityChanged(quality);
+    });
+
+    connect(&tunnel_, &GuacTunnel::zombieDetected, this, [this]() {
+        if (destroying_ || userInitiatedDisconnect_) {
+            return;
+        }
+        qWarning("Zombie tunnel detected (<3s liveness probe timed out) — proactively recovering");
+        buttonMask_ = 0;
+        inputCoalescer_.reset();
+        tunnel_.closeSilently();
+        if (reconnectAttempts_ < kMaxReconnectAttempts) {
+            scheduleReconnect(QStringLiteral("Connection stalled"));
+        } else {
+            setState(ConnectionState::Error, QStringLiteral("Connection timed out"));
+        }
+    });
+
     connect(&tunnel_, &GuacTunnel::stateChanged, this, [this](GuacTunnel::State st) {
         if (st == GuacTunnel::State::Connecting) {
-            setState(ConnectionState::Connecting, QStringLiteral("Connecting to %1...").arg(activeConnection_.name));
+            if (state_ != ConnectionState::Reconnecting) {
+                setState(ConnectionState::Connecting, QStringLiteral("Connecting to %1...").arg(activeConnection_.name));
+            }
         } else if (st == GuacTunnel::State::Unstable) {
             setState(ConnectionState::Connected, QStringLiteral("Connection unstable..."));
         } else if (st == GuacTunnel::State::Open && state_ == ConnectionState::Connected) {
@@ -71,6 +168,7 @@ SessionManager::SessionManager(QObject* parent)
     connect(&tunnel_, &GuacTunnel::closedCleanly, this, [this]() {
         reconnectTimer_.stop();
         buttonMask_ = 0;
+        inputCoalescer_.reset();
         if (destroying_) {
             return;
         }
@@ -83,6 +181,7 @@ SessionManager::SessionManager(QObject* parent)
 
     connect(&tunnel_, &GuacTunnel::errorOccurred, this, [this](GuacStatusCode code, const QString& msg) {
         buttonMask_ = 0;
+        inputCoalescer_.reset();
         if (destroying_) {
             return;
         }
@@ -103,9 +202,66 @@ SessionManager::SessionManager(QObject* parent)
         }
     });
 
+    connect(
+        &client_.display(),
+        &GuacDisplay::cursorClassified,
+        this,
+        [this](CursorClassifier::CursorClass cls, double) {
+            if (destroying_) {
+                return;
+            }
+            if (cursorClass_ != cls) {
+                cursorClass_ = cls;
+                emit cursorClassChanged(cursorClass_);
+            }
+        });
+
+    connect(
+        &client_.display(),
+        &GuacDisplay::frameReadyWithDamage,
+        this,
+        [this](qint64, const QVector<QRect>& rects) {
+            if (destroying_) {
+                return;
+            }
+            const int64_t now = nowMonotonicMs();
+            const DamageTracker::FollowResult follow = damageTracker_.onFrameDamage(now, rects);
+            const bool localized = follow.shouldFollow
+                || follow.reason == DamageTracker::Reason::UserPanCooldown;
+
+            if (predictiveEchoEnabled_) {
+                predictiveEcho_.onSync(now, localized);
+                emitPredictiveEchoIfChanged();
+            }
+
+            if (smartFollowEnabled_ && follow.shouldFollow
+                && follow.targetX.has_value() && follow.targetY.has_value()) {
+                emit smartFollowTarget(QPointF(*follow.targetX, *follow.targetY));
+            }
+        });
+
+    connect(
+        &client_,
+        &GuacClient::clipboardStreamFinished,
+        this,
+        [this](int streamIndex, bool) {
+            const auto it = pendingPasteStreams_.find(streamIndex);
+            if (it == pendingPasteStreams_.end()) {
+                return;
+            }
+            const QVector<KeyEvent> pasteEvents = it.value();
+            pendingPasteStreams_.erase(it);
+            if (!destroying_ && state_ == ConnectionState::Connected) {
+                client_.sendKeyEvents(pasteEvents);
+            }
+        });
+
     connect(&client_, &GuacClient::parametersRequired, this, [this](const QStringList& names) {
         if (destroying_) {
             return;
+        }
+        if (hasSensitiveParam(names)) {
+            setEchoPasswordMode(true);
         }
         qInfo("Device parameters required: %s", qPrintable(names.join(QStringLiteral(", "))));
         emit connectionParametersRequired(names);
@@ -140,8 +296,120 @@ SessionManager::~SessionManager()
     ++authOpGen_;
     authClient_.abortAllRequests();
     reconnectTimer_.stop();
+    inputTickTimer_.stop();
+    echoTickTimer_.stop();
     userInitiatedDisconnect_ = true;
     tunnel_.disconnectFromServer();
+}
+
+int64_t SessionManager::nowMonotonicMs() const noexcept
+{
+    return static_cast<int64_t>(monoClock_.elapsed());
+}
+
+void SessionManager::setSmartFollowEnabled(bool enabled)
+{
+    smartFollowEnabled_ = enabled;
+}
+
+void SessionManager::setPredictiveEchoEnabled(bool enabled)
+{
+    predictiveEchoEnabled_ = enabled;
+    if (!enabled) {
+        predictiveEcho_.reset();
+        predictiveEcho_.setRtt(tunnel_.linkQuality().srttMs);
+        echoTickTimer_.stop();
+        emitPredictiveEchoIfChanged();
+    }
+}
+
+void SessionManager::setEchoPasswordMode(bool enabled)
+{
+    predictiveEcho_.setPasswordMode(enabled);
+    emitPredictiveEchoIfChanged();
+}
+
+QString SessionManager::predictiveEchoText() const
+{
+    return predictiveEchoEnabled_ ? predictiveEcho_.predictedText() : QString();
+}
+
+void SessionManager::notifyUserPan()
+{
+    damageTracker_.onUserPan(nowMonotonicMs());
+}
+
+void SessionManager::notifyFramePresented(qint64 timestamp)
+{
+    client_.notifyFramePresented(timestamp);
+}
+
+void SessionManager::setGestureActive(bool active)
+{
+    client_.setGestureActive(active);
+}
+
+void SessionManager::emitPredictiveEchoIfChanged()
+{
+    const QString next = predictiveEchoEnabled_ ? predictiveEcho_.predictedText() : QString();
+    if (next.isEmpty()) {
+        echoTickTimer_.stop();
+    } else if (!echoTickTimer_.isActive()) {
+        echoTickTimer_.start();
+    }
+    if (next != lastEmittedEchoText_) {
+        lastEmittedEchoText_ = next;
+        if (!destroying_) {
+            emit predictiveEchoChanged(next);
+        }
+    }
+}
+
+void SessionManager::feedPredictiveEchoForKeysym(bool pressed, uint32_t keysym)
+{
+    if (keysym == keysym::ControlL || keysym == keysym::ControlR) {
+        ctrlDown_ = pressed;
+    } else if (keysym == keysym::AltL || keysym == keysym::AltR || keysym == keysym::IsoLevel3Shift) {
+        altDown_ = pressed;
+    } else if (keysym == keysym::SuperL || keysym == keysym::SuperR
+        || keysym == keysym::MetaL || keysym == keysym::MetaR) {
+        metaDown_ = pressed;
+    }
+
+    if (!pressed || !predictiveEchoEnabled_) {
+        return;
+    }
+
+    const QString keyName = keysymToEchoKeyName(keysym);
+    if (keyName.isEmpty()) {
+        return;
+    }
+
+    predictiveEcho_.onKey(
+        nowMonotonicMs(),
+        keyName,
+        PredictiveEcho::Modifiers{ctrlDown_, altDown_, metaDown_});
+    emitPredictiveEchoIfChanged();
+}
+
+void SessionManager::dispatchCoalescedEvents(const QVector<InputCoalescer::EmittedEvent>& events)
+{
+    for (const InputCoalescer::EmittedEvent& ev : events) {
+        if (ev.kind == InputCoalescer::EmittedEvent::Kind::Mouse) {
+            client_.sendMouseState(ev.x, ev.y, ev.buttonMask);
+        } else {
+            client_.sendKeyEvent(ev.pressed, ev.keysym);
+        }
+    }
+}
+
+void SessionManager::flushPendingInput()
+{
+    QVector<InputCoalescer::EmittedEvent> emitted;
+    inputCoalescer_.flushTick(emitted);
+    if (!emitted.isEmpty()) {
+        dispatchCoalescedEvents(emitted);
+    }
 }
 
 QString SessionManager::tlsPinsFilePath()
@@ -228,8 +496,6 @@ ServerProfile SessionManager::findOrCreateProfileForAddress(const QString& rawAd
 
     for (ServerProfile& existing : profiles_) {
         if (hostPortKey(existing.baseUrl) == targetKey) {
-            // Update stored address only when the user specified a concrete custom non-root path
-            // (or explicit scheme) that differs from an unprobed entry.
             if (!typedPath.isEmpty() && typedPath != QLatin1String("/") && !existing.baseUrl.contains(typedPath)) {
                 existing.baseUrl = trimmed;
                 ProfileStore::save(ProfileStore::defaultFilePath(), profiles_);
@@ -658,14 +924,27 @@ void SessionManager::connectToConnection(
     userInitiatedDisconnect_ = false;
     reconnectTimer_.stop();
 
-    startTunnelConnect();
+    startTunnelConnect(false);
 }
 
-void SessionManager::startTunnelConnect()
+void SessionManager::startTunnelConnect(bool preserveDisplayFrame)
 {
     buttonMask_ = 0;
     remoteCursor_ = QPointF(0.0, 0.0);
-    client_.reset();
+    inputCoalescer_.reset();
+    damageTracker_.reset();
+    predictiveEcho_.reset();
+    pendingPasteStreams_.clear();
+    ctrlDown_ = false;
+    altDown_ = false;
+    metaDown_ = false;
+    emitPredictiveEchoIfChanged();
+
+    if (!preserveDisplayFrame) {
+        client_.reset();
+    } else {
+        client_.display().cancelPending();
+    }
 
     ConnectParams params;
     params.authToken = currentSession_.token;
@@ -679,7 +958,9 @@ void SessionManager::startTunnelConnect()
     params.audioMimetypes = GuacAudioPlayer::supportedBaseMimetypes();
     params.imageMimetypes = GuacClient::supportedImageMimetypes();
 
-    setState(ConnectionState::Connecting, QStringLiteral("Connecting to %1...").arg(activeConnection_.name));
+    if (!preserveDisplayFrame) {
+        setState(ConnectionState::Connecting, QStringLiteral("Connecting to %1...").arg(activeConnection_.name));
+    }
     tunnel_.connectToServer(currentSession_.baseUrl, params);
 }
 
@@ -687,8 +968,18 @@ void SessionManager::disconnectSession()
 {
     qInfo("Disconnecting active session (%s)", qPrintable(activeConnection_.name));
     reconnectTimer_.stop();
+    inputTickTimer_.stop();
+    echoTickTimer_.stop();
     userInitiatedDisconnect_ = true;
     buttonMask_ = 0;
+    inputCoalescer_.reset();
+    damageTracker_.reset();
+    predictiveEcho_.reset();
+    pendingPasteStreams_.clear();
+    ctrlDown_ = false;
+    altDown_ = false;
+    metaDown_ = false;
+    emitPredictiveEchoIfChanged();
     tunnel_.disconnectFromServer();
     client_.reset();
     setState(ConnectionState::Disconnected, QStringLiteral("Disconnected"));
@@ -700,7 +991,7 @@ void SessionManager::reconnectSession()
         return;
     }
     userInitiatedDisconnect_ = false;
-    startTunnelConnect();
+    startTunnelConnect(true);
 }
 
 void SessionManager::resizeRemoteDisplay(const QSize& displayPixelSize)
@@ -741,30 +1032,67 @@ void SessionManager::sendPointerDelta(qreal dx, qreal dy)
     const int ry = static_cast<int>(std::round(remoteCursor_.y()));
     client_.display().showCursor(true);
     client_.display().moveCursor(rx, ry);
-    client_.sendMouseState(rx, ry, buttonMask_);
+
+    QVector<InputCoalescer::EmittedEvent> emitted;
+    inputCoalescer_.enqueueMouse(rx, ry, buttonMask_, emitted);
+    if (!emitted.isEmpty()) {
+        dispatchCoalescedEvents(emitted);
+    } else if (inputCoalescer_.hasPendingMove() && !inputTickTimer_.isActive()) {
+        inputTickTimer_.start();
+    }
     emit pointerPositionChanged(remoteCursor_);
 }
 
 void SessionManager::sendPointerAbsolute(int remoteX, int remoteY, int buttonMask)
 {
+    const bool leftPressedEdge = ((buttonMask & 1) != 0) && ((buttonMask_ & 1) == 0);
+    const bool anyPressedEdge = (buttonMask != buttonMask_) && (buttonMask != 0);
+
     remoteCursor_ = QPointF(remoteX, remoteY);
     buttonMask_ = buttonMask;
     client_.display().showCursor(true);
     client_.display().moveCursor(remoteX, remoteY);
-    client_.sendMouseState(remoteX, remoteY, buttonMask_);
+
+    if (anyPressedEdge && predictiveEchoEnabled_) {
+        predictiveEcho_.onClick(nowMonotonicMs());
+        emitPredictiveEchoIfChanged();
+    }
+    if (leftPressedEdge && cursorClass_ == CursorClassifier::CursorClass::IBeam) {
+        emit ibeamClicked();
+    }
+
+    QVector<InputCoalescer::EmittedEvent> emitted;
+    inputCoalescer_.enqueueMouse(remoteX, remoteY, buttonMask_, emitted);
+    if (!emitted.isEmpty()) {
+        dispatchCoalescedEvents(emitted);
+    } else if (inputCoalescer_.hasPendingMove() && !inputTickTimer_.isActive()) {
+        inputTickTimer_.start();
+    }
     emit pointerPositionChanged(remoteCursor_);
 }
 
 void SessionManager::sendMouseButton(int buttonBit, bool pressed)
 {
+    const bool leftPressedEdge = pressed && ((buttonBit & 1) != 0) && ((buttonMask_ & 1) == 0);
     if (pressed) {
         buttonMask_ |= buttonBit;
+        if (predictiveEchoEnabled_) {
+            predictiveEcho_.onClick(nowMonotonicMs());
+            emitPredictiveEchoIfChanged();
+        }
     } else {
         buttonMask_ &= ~buttonBit;
     }
+
+    if (leftPressedEdge && cursorClass_ == CursorClassifier::CursorClass::IBeam) {
+        emit ibeamClicked();
+    }
+
     const int rx = static_cast<int>(std::round(remoteCursor_.x()));
     const int ry = static_cast<int>(std::round(remoteCursor_.y()));
-    client_.sendMouseState(rx, ry, buttonMask_);
+    QVector<InputCoalescer::EmittedEvent> emitted;
+    inputCoalescer_.enqueueMouse(rx, ry, buttonMask_, emitted);
+    dispatchCoalescedEvents(emitted);
 }
 
 void SessionManager::sendMouseClick(int buttonBit)
@@ -783,20 +1111,39 @@ void SessionManager::sendWheel(int steps)
     const int rx = static_cast<int>(std::round(remoteCursor_.x()));
     const int ry = static_cast<int>(std::round(remoteCursor_.y()));
 
+    QVector<InputCoalescer::EmittedEvent> emitted;
     for (int i = 0; i < count; ++i) {
-        client_.sendMouseState(rx, ry, buttonMask_ | bit);
-        client_.sendMouseState(rx, ry, buttonMask_);
+        inputCoalescer_.enqueueMouse(rx, ry, buttonMask_ | bit, emitted);
+        inputCoalescer_.enqueueMouse(rx, ry, buttonMask_, emitted);
     }
+    dispatchCoalescedEvents(emitted);
 }
 
 void SessionManager::sendKeyEvent(bool pressed, uint32_t keysym)
 {
-    client_.sendKeyEvent(pressed, keysym);
+    if (pressed) {
+        damageTracker_.onKeyInput(nowMonotonicMs());
+    }
+    feedPredictiveEchoForKeysym(pressed, keysym);
+
+    QVector<InputCoalescer::EmittedEvent> emitted;
+    inputCoalescer_.enqueueKey(keysym, pressed, emitted);
+    dispatchCoalescedEvents(emitted);
 }
 
 void SessionManager::sendKeyEvents(const QVector<KeyEvent>& events)
 {
-    client_.sendKeyEvents(events);
+    QVector<InputCoalescer::EmittedEvent> emitted;
+    emitted.reserve(events.size() + 1);
+    const int64_t now = nowMonotonicMs();
+    for (const KeyEvent& ev : events) {
+        if (ev.pressed) {
+            damageTracker_.onKeyInput(now);
+        }
+        feedPredictiveEchoForKeysym(ev.pressed, ev.keysym);
+        inputCoalescer_.enqueueKey(ev.keysym, ev.pressed, emitted);
+    }
+    dispatchCoalescedEvents(emitted);
 }
 
 void SessionManager::sendClipboardText(const QString& text, bool alsoPaste)
@@ -804,29 +1151,35 @@ void SessionManager::sendClipboardText(const QString& text, bool alsoPaste)
     if (text == lastRemoteClipboard_ && !alsoPaste) {
         return;
     }
-    client_.sendClipboardText(text);
+
+    QVector<KeyEvent> pasteEvents;
     if (alsoPaste) {
         const QString proto = activeConnection_.protocol.toLower();
         const bool isTerminal = (proto == QLatin1String("ssh")
             || proto == QLatin1String("telnet")
             || proto == QLatin1String("kubernetes"));
-        const QVector<KeyEvent> pasteEvents = buildChordEvents(true, false, isTerminal, false, 0, U'v');
-        QPointer<SessionManager> self(this);
-        QTimer::singleShot(150, this, [self, pasteEvents]() {
-            if (self && !self->destroying_ && self->state_ == ConnectionState::Connected) {
-                self->client_.sendKeyEvents(pasteEvents);
-            }
-        });
+        pasteEvents = buildChordEvents(true, false, isTerminal, false, 0, U'v');
+    }
+
+    const int streamIdx = client_.sendClipboardText(text);
+    if (alsoPaste) {
+        if (client_.isOutboundAckPacingEnabled()) {
+            // Trigger Ctrl+V on final clipboard stream ACK (or watchdog completion) instead of blind 150 ms timer.
+            pendingPasteStreams_.insert(streamIdx, pasteEvents);
+        } else if (!destroying_ && state_ == ConnectionState::Connected) {
+            client_.sendKeyEvents(pasteEvents);
+        }
     }
 }
 
 void SessionManager::typeClipboardAsKeys(const QString& text)
 {
-    client_.sendKeyEvents(buildTextEvents(text));
+    sendKeyEvents(buildTextEvents(text));
 }
 
 void SessionManager::sendRequiredParameters(const QMap<QString, QString>& values)
 {
+    setEchoPasswordMode(false);
     for (auto it = values.cbegin(); it != values.cend(); ++it) {
         client_.sendArgumentValue(it.key(), it.value());
     }

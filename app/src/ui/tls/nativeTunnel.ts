@@ -2,6 +2,7 @@ import {
   NativeSocketHub,
   type GuacamoleProtocolDeps,
 } from '../../core/transport/NativeBridgeTunnel.ts';
+import { createFastGuacParser, fastToInstruction } from '../../core/transport/FastGuacParser.ts';
 import {
   createPinAwareTransport,
   type SessionTransport,
@@ -9,10 +10,10 @@ import {
 import type { TlsTrustService } from '../../core/tls/TlsTrustService.ts';
 import Guacamole from '../../vendor/guacamole-common-js/index.js';
 
-/** The parts of the vendored library the native tunnel reuses (unmodified). */
+/** Protocol helpers for `NativeBridgeTunnel`: zero-regex `FastGuacParser` + upstream status codes. */
 export const guacamoleProtocolDeps: GuacamoleProtocolDeps = {
-  createParser: () => new Guacamole.Parser(),
-  toInstruction: (elements) => Guacamole.Parser.toInstruction([...elements]),
+  createParser: () => createFastGuacParser(),
+  toInstruction: (elements) => fastToInstruction(elements),
   fromWebSocketCode: (code) => Guacamole.Status.Code.fromWebSocketCode(code),
   makeStatus: (code, message) => new Guacamole.Status(code, message),
 };

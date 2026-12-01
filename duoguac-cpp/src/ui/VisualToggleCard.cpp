@@ -249,6 +249,57 @@ protected:
             drawBadge(QRectF(50.0, 15.0, 24.0, 24.0), QStringLiteral("2★"));
             break;
         }
+        case IconKind::MagneticPrecision: {
+            // Double-arrow resize handle with concentric precision ring
+            p.setPen(QPen(accent, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.setBrush(accentSoft);
+            p.drawEllipse(QPointF(42.0, 27.0), 16.0, 16.0);
+            p.setPen(QPen(fg, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawLine(QPointF(22.0, 27.0), QPointF(62.0, 27.0));
+            p.drawLine(QPointF(27.0, 22.0), QPointF(22.0, 27.0));
+            p.drawLine(QPointF(27.0, 32.0), QPointF(22.0, 27.0));
+            p.drawLine(QPointF(57.0, 22.0), QPointF(62.0, 27.0));
+            p.drawLine(QPointF(57.0, 32.0), QPointF(62.0, 27.0));
+            break;
+        }
+        case IconKind::PrecisionLoupe: {
+            // Magnifier circle + 3x crosshair
+            p.setPen(QPen(accent, 2.2));
+            p.setBrush(accentSoft);
+            p.drawEllipse(QPointF(36.0, 24.0), 13.0, 13.0);
+            p.setPen(QPen(fg, 1.5, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(30.0, 24.0), QPointF(42.0, 24.0));
+            p.drawLine(QPointF(36.0, 18.0), QPointF(36.0, 30.0));
+            p.setPen(QPen(accent, 2.8, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(46.0, 34.0), QPointF(58.0, 44.0));
+            drawBadge(QRectF(56.0, 10.0, 20.0, 16.0), QStringLiteral("3x"));
+            break;
+        }
+        case IconKind::SmartFollow: {
+            // Viewport frame + caret focus box
+            p.setPen(QPen(border.lighter(135), 1.4));
+            p.setBrush(QColor(17, 21, 29));
+            p.drawRoundedRect(QRectF(12.0, 10.0, 60.0, 34.0), 5.0, 5.0);
+            p.setPen(QPen(accent, 1.8));
+            p.setBrush(accentSoft);
+            p.drawRoundedRect(QRectF(36.0, 18.0, 24.0, 16.0), 4.0, 4.0);
+            p.setPen(QPen(fg, 2.0, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(48.0, 21.0), QPointF(48.0, 31.0));
+            break;
+        }
+        case IconKind::PredictiveEcho: {
+            // Translucent fast-typing echo pill
+            p.setPen(QPen(accent, 1.6));
+            p.setBrush(accentSoft);
+            p.drawRoundedRect(QRectF(14.0, 14.0, 56.0, 26.0), 8.0, 8.0);
+            QFont f = font();
+            f.setPixelSize(12);
+            f.setBold(true);
+            p.setFont(f);
+            p.setPen(fg);
+            p.drawText(QRectF(14.0, 14.0, 56.0, 26.0), Qt::AlignCenter, QStringLiteral("abc|"));
+            break;
+        }
         }
     }
 

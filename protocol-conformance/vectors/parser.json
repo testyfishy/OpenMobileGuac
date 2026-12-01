@@ -1,0 +1,601 @@
+{
+  "schemaVersion": 1,
+  "module": "GuacParser",
+  "limits": {
+    "maxLengthDigits": 10,
+    "maxElementCodePoints": 16777216
+  },
+  "vectors": [
+    {
+      "id": "basic_nop",
+      "description": "Zero-argument nop keepalive instruction",
+      "chunks": [
+        "3.nop;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "nop",
+          "args": []
+        }
+      ]
+    },
+    {
+      "id": "basic_size",
+      "description": "Standard display resize instruction",
+      "chunks": [
+        "4.size,1.0,4.1920,4.1080;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "size",
+          "args": [
+            "0",
+            "1920",
+            "1080"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "basic_sync_with_frames",
+      "description": "Guacamole 1.6.0 sync with timestamp and frame count",
+      "chunks": [
+        "4.sync,13.1700000000000,1.2;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "sync",
+          "args": [
+            "1700000000000",
+            "2"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "multiple_instructions_single_chunk",
+      "description": "Four consecutive drawing and sync instructions in one packet",
+      "chunks": [
+        "4.size,1.0,4.1280,3.720;4.rect,1.0,2.10,2.20,3.300,3.200;5.cfill,2.14,1.0,2.32,2.64,3.128,3.255;4.sync,13.1700000000016,1.1;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "size",
+          "args": [
+            "0",
+            "1280",
+            "720"
+          ]
+        },
+        {
+          "opcode": "rect",
+          "args": [
+            "0",
+            "10",
+            "20",
+            "300",
+            "200"
+          ]
+        },
+        {
+          "opcode": "cfill",
+          "args": [
+            "14",
+            "0",
+            "32",
+            "64",
+            "128",
+            "255"
+          ]
+        },
+        {
+          "opcode": "sync",
+          "args": [
+            "1700000000016",
+            "1"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "empty_args_single",
+      "description": "Instruction with a single zero-length argument",
+      "chunks": [
+        "4.name,0.;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "name",
+          "args": [
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "id": "empty_args_multiple",
+      "description": "Instruction with leading, interior, and trailing empty arguments",
+      "chunks": [
+        "4.args,0.,4.test,0.,0.;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "args",
+          "args": [
+            "",
+            "test",
+            "",
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "id": "empty_opcode_and_args",
+      "description": "Edge case: zero-length opcode and zero-length argument",
+      "chunks": [
+        "0.,0.;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "",
+          "args": [
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "id": "special_delimiters_in_payload",
+      "description": "Element payload containing literal commas, semicolons, periods, and digits",
+      "chunks": [
+        "4.echo,11.a,b;c.123,;;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "echo",
+          "args": [
+            "a,b;c.123,;"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "chunk_split_mid_length",
+      "description": "Instruction split mid-length prefix across tiny chunks",
+      "chunks": [
+        "4",
+        ".si",
+        "ze,",
+        "1",
+        ".0,",
+        "4",
+        ".19",
+        "20,",
+        "4.",
+        "10",
+        "80",
+        ";"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "size",
+          "args": [
+            "0",
+            "1920",
+            "1080"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "chunk_split_mid_element_and_terminator",
+      "description": "Chunks split immediately before dot, inside elements, before comma, and before semicolon",
+      "chunks": [
+        "5",
+        ".",
+        "mou",
+        "se",
+        ",",
+        "3.",
+        "123",
+        ",",
+        "3.",
+        "456",
+        ",",
+        "1.",
+        "1",
+        ";"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "mouse",
+          "args": [
+            "123",
+            "456",
+            "1"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "empty_chunks_interleaved",
+      "description": "Empty string chunks interleaved between partial instruction chunks are no-ops",
+      "chunks": [
+        "",
+        "4.sy",
+        "",
+        "nc,4.1",
+        "",
+        "234",
+        "",
+        ";",
+        ""
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "sync",
+          "args": [
+            "1234"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "byte_by_byte_multi_instruction",
+      "description": "Two instructions fed 1 character at a time",
+      "chunks": [
+        "3",
+        ".",
+        "n",
+        "o",
+        "p",
+        ";",
+        "3",
+        ".",
+        "k",
+        "e",
+        "y",
+        ",",
+        "5",
+        ".",
+        "6",
+        "5",
+        "2",
+        "9",
+        "3",
+        ",",
+        "1",
+        ".",
+        "1",
+        ";"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "nop",
+          "args": []
+        },
+        {
+          "opcode": "key",
+          "args": [
+            "65293",
+            "1"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "utf8_multibyte_bmp",
+      "description": "2-byte (Latin/Greek) and 3-byte (CJK/Euro/Symbol) UTF-8 code points counted by code point, not byte length",
+      "chunks": [
+        "9.clipboard,1.0,12.café Ω 中文 €⌘;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "clipboard",
+          "args": [
+            "0",
+            "café Ω 中文 €⌘"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "utf8_astral_emoji_single_chunk",
+      "description": "Astral emoji (4-byte UTF-8 / UTF-16 surrogate pair) counts as exactly 1 Guacamole code point; ZWJ sequence counts as 3",
+      "chunks": [
+        "4.blob,1.0,5.🚀🎉👩‍💻;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "blob",
+          "args": [
+            "0",
+            "🚀🎉👩‍💻"
+          ]
+        }
+      ],
+      "codePointCount": 5,
+      "utf16UnitCount": 9,
+      "utf8ByteCount": 19
+    },
+    {
+      "id": "utf8_astral_emoji_at_element_end",
+      "description": "Element ending directly with an astral emoji immediately before ';' terminator",
+      "chunks": [
+        "5.title,3.hi🚀;",
+        "5.title,1.🚀;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "title",
+          "args": [
+            "hi🚀"
+          ]
+        },
+        {
+          "opcode": "title",
+          "args": [
+            "🚀"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "utf8_astral_emoji_chunk_boundary",
+      "description": "Multi-chunk split directly before and after astral emoji characters",
+      "chunks": [
+        "5.title,6.ab",
+        "🚀",
+        "cd",
+        "🎉;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "title",
+          "args": [
+            "ab🚀cd🎉"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "utf8_multibyte_split_mid_bytes",
+      "description": "UTF-8 byte stream split directly inside 2-byte (é), 3-byte (中), and 4-byte astral (🚀) byte sequences",
+      "encoding": "utf8-hex",
+      "chunksHex": [
+        "342e746578742c342ec3",
+        "a9e4b8",
+        "adf09f",
+        "9a80213b"
+      ],
+      "chunks": [
+        "4.text,4.é中🚀!;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "text",
+          "args": [
+            "é中🚀!"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "utf16_surrogate_pair_split_across_chunks",
+      "description": "UTF-16 stream split directly between high surrogate (0xD83D) and low surrogate (0xDE80), including when emoji is final char before ';'",
+      "encoding": "utf16-hex",
+      "chunksUtf16Hex": [
+        "0035 002E 0065 006D 006F 006A 0069 002C 0033 002E 0061 D83D",
+        "DE80 0062 003B 0034 002E 0065 006E 0064 0031 002C 0031 002E D83D",
+        "DE80 003B"
+      ],
+      "chunks": [
+        "5.emoji,3.a🚀b;",
+        "4.end1,1.🚀;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "emoji",
+          "args": [
+            "a🚀b"
+          ]
+        },
+        {
+          "opcode": "end1",
+          "args": [
+            "🚀"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "nest_single_complete",
+      "description": "Complete Guacamole nest instruction encapsulating inner size + sync instructions",
+      "chunks": [
+        "4.nest,1.0,37.4.size,1.0,3.800,3.600;4.sync,4.1000;;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "nest",
+          "args": [
+            "0",
+            "4.size,1.0,3.800,3.600;4.sync,4.1000;"
+          ]
+        }
+      ],
+      "expectedNested": {
+        "0": [
+          {
+            "opcode": "size",
+            "args": [
+              "0",
+              "800",
+              "600"
+            ]
+          },
+          {
+            "opcode": "sync",
+            "args": [
+              "1000"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "nest_fragmented_across_two_packets",
+      "description": "Inner mouse instruction fragmented across two sequential nest instructions for parser stream 0",
+      "chunks": [
+        "4.nest,1.0,9.5.mouse,3;",
+        "4.nest,1.0,15..640,3.360,1.1;;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "nest",
+          "args": [
+            "0",
+            "5.mouse,3"
+          ]
+        },
+        {
+          "opcode": "nest",
+          "args": [
+            "0",
+            ".640,3.360,1.1;"
+          ]
+        }
+      ],
+      "expectedNested": {
+        "0": [
+          {
+            "opcode": "mouse",
+            "args": [
+              "640",
+              "360",
+              "1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "blob_6kb_integrity_multi_chunk",
+      "description": "6,048-byte raw payload (8,064-char Base64) blob instruction split across 4 uneven chunks",
+      "chunks": [
+        "4.blob,1.1,8064.A",
+        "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;"
+      ],
+      "expectError": false,
+      "expected": [
+        {
+          "opcode": "blob",
+          "args": [
+            "1",
+            "ACVKb5S53gM1Wn+kye4TOGqPtNn+I0htn8TpDjNYfaLU+R5DaI2y1wkuU3idwucMPmOIrdL3HEFzmL3iByxRdqjN8hc8YYar3QInTHGWu+ASN1yBpsvwFUdskbbbACVKfKHG6xA1Wn+x1vsgRWqPtOYLMFV6n8TpG0Bliq/U+R5QdZq/5AkuU4Wqz/QZPmOIut8EKU5zmL3vFDleg6jN8iRJbpO43QInWX6jyO0SN1yOs9j9IkdskcPoDTJXfKHG+B1CZ4yx1vstUnecweYLMGKHrNH2G0Bll7zhBitQdZrM8RY7YIWqzwEmS3CVut8ENluApcrvFDlrkLXa/yRJbqDF6g80WX6j1fofRGmOs9gKL1R5nsPoDT9kia7T+B1CdJm+4wgtUnepzvMYPWKHrN4DKE1yl7zhEzhdgqfM8RZIbZK33AEmS32ix+wRNluAstf8IUZrkLXnDDFWe6DF6hxBZouw1fofUXabwOUKL1SGq9D1Gj9kibvgBSpPdJm+8BU6X4SpzvMlSm+Uud4DKFp/pMnuEzhdj7TZ/iNIbZLE6Q4zWH2ix/keQ2iNstf8LlN4ncLnDDFjiK3S9xxBZpi94gcsUXabzfIXPGGGq9ACJ0xxlrvgBTdcgabL8BU6bJG22wAlSm+hxusQNVp/pNb7IEVqj7TZCzBVep/E6Q5AZYqv1PkeQ3Wav+QJLlN4qs/0GT5jiK3fBClOc5i94hQ5XoOozfIXSW6TuN0CJ0x+o8jtEjdcgbPY/SJHbJG26A0yV3yhxusdQmeMsdb7IFJ3nMHmCzBVh6zR9htAZYq84QYrUHWav/EWO2CFqs/0JktwlbrfBClbgKXK7xQ5XpC12v8kSW6TxeoPNFl+o8j6H0RpjrPY/S9UeZ7D6A0yZImu0/gdQmeZvuMILVJ3nM7zGD1ih6zRAyhNcpe84QY4XYKnzPEWO22St9wBJktwosfsETZbgKXX/CFGa5C12gwxVnugxeoPQWaLsNX6H0R2m8DlCi9UeavQ9Ro/ZImu4AUqT3SZvuMVOl+Eqc7zGEpvlLneAyhNf6TJ7hM4XYK02f4jSG2St+kOM1h9osfsHkNojbLX/CFTeJ3C5wwxVoit0vccQWaLveIHLFF2m8DyFzxhhqvQ9SdMcZa74AUqXIGmy/AVOl+RttsAJUpvlMbrEDVaf6TJ+yBFao+02f4wVXqfxOkOM2WKr9T5HkNomr/kCS5TeJ3P9Bk+Y4it0gQpTnOYveIHOV6DqM3yFzxuk7jdAidMcaPI7RI3XIGm2P0iR2yRttsNMld8ocbrEEJnjLHW+yBFd5zB5gswVXqs0fYbQGWKr+EGK1B1mr/kFjtgharP9BlLcJW63wQpToClyu8UOV6Dtdr/JEluk7jqDzRZfqPI7R9EaY6z2P0iVHmew+gNMleJrtP4HUJnjL7jCC1Sd5zB8xg9Yoes0fYoTXKXvOEGK12Cp8zxFjtgkrfcASZLcJXH7BE2W4ClyvwhRmuQtdr/MVZ7oMXqDzRmi7DV+h9EaZvA5QovVHme0PUaP2SJrtMFKk90mb7jCDpfhKnO8xg9b5S53gMoTXKkye4TOF2Cp9n+I0htkrfcDjNYfaLH7BFDaI2y1/whRnidwucMMVZ7rdL3HEFmi7DiByxRdpvA5Rc8YYar0PUaTHGWu+AFKk+BpsvwFTpfhLbbACVKb5S56xA1Wn+kye4gRWqPtNn+I1V6n8TpDjNYiq/U+R5DaI2/5AkuU3idwvQZPmOIrdL3KU5zmL3iByxeg6jN8hc8YZO43QInTHGWyO0SN1yBpsv9IkdskbbbADJXfKHG6xA1Z4yx1vsgRWqcweYLMFV6n9H2G0Bliq/UBitQdZq/5Ak7YIWqz/QZPnCVut8EKU5zpcrvFDleg6ja/yRJbpO43Q80WX6jyO0SRGmOs9j9Ikd5nsPoDTJXfK7T+B1CZ4yx4wgtUnecweYYPWKHrNH2G01yl7zhBitQgqfM8RY7YIW33AEmS3CVuuwRNluApcrvIUZrkLXa/yRWe6DF6g80WYuw1fofRGmOwOUKL1R5nsP1Gj9kia7T+CpPdJm+4wgtX4SpzvMYPWKUud4DKE1yl8nuEzhdgqfM/iNIbZK33AEzWH2ix+wRNmiNstf8IUZrncLnDDFWe6DS9xxBZouw1QcsUXabwOUKPGGGq9D1Gj9xlrvgBSpPdKbL8BU6X4Sp2wAlSm+Uud4QNVp/pMnuE0Vqj7TZ/iNIep/E6Q4zWH2v1PkeQ2iNsuQJLlN4ncLnGT5jiK3S9xxOc5i94gcsUYOozfIXPGGGuN0CJ0xxlrvtEjdcgabL8CJHbJG22wAlV3yhxusQNVqMsdb7IEVqj8HmCzBVep/E9htAZYqv1PkrUHWav+QJLmCFqs/0GT5jlbrfBClOc5jK7xQ5XoOozf8kSW6TuN0CNFl+o8jtEjdpjrPY/SJHbJ7D6A0yV3yh0/gdQmeMsdYILVJ3nMHmCz1ih6zR9htAcpe84QYrUHWnzPEWO2CFqtwBJktwlbrfETZbgKXK7xRGa5C12v8kSXugxeoPNFl+sNX6H0RpjrPlCi9UeZ7D6Bo/ZImu0/gdT3SZvuMILVKEqc7zGD1ih7neAyhNcpe87hM4XYKnzPEjSG2St9wBJlh9osfsETZbjbLX/CFGa5DC5wwxVnugxfccQWaLsNX6LFF2m8DlCi9hhqvQ9Ro/ZJa74AUqT3SZy/AVOl+Eqc4AJUpvlLneAzVaf6TJ7hM4ao+02f4jSG2fxOkOM1h9otT5HkNojbLXCS5TeJ3C5ww+Y4it0vccQXOYveIHLFF2qM3yFzxhhqvdAidMcZa74BI3XIGmy/AVR2yRttsAJUp8ocbrEDVaf7HW+yBFao+05gswVXqfxOkbQGWKr9T5HlB1mr/kCS5TharP9Bk+Y4i63wQpTnOYve8UOV6DqM3yJEluk7jdAidZfqPI7RI3XI6z2P0iR2yRw+gNMld8ocb4HUJnjLHW+y1Sd5zB5gswYoes0fYbQGWXvOEGK1B1mszxFjtgharPASZLcJW63wQ2W4Clyu8UOWuQtdr/JEluoMXqDzRZfqPV+h9EaY6z2AovVHmew+gNP2SJrtP4HUJ0mb7jCC1Sd6nO8xg9Yoes3gMoTXKXvOETOF2Cp8zxFkhtkrfcASZLfaLH7BE2W4Cy1/whRmuQtecMMVZ7oMXqHEFmi7DV+h9RdpvA5QovVIar0PUaP2SJu+AFKk90mb7wFTpfhKnO8yVKb5S53gMoWn+kye4TOF2PtNn+I0htksTpDjNYfaLH+R5DaI2y1/wuU3idwucMMWOIrdL3HEFmmL3iByxRdpvN8hc8YYar0AInTHGWu+AFN1yBpsvwFTpskbbbACVKb6HG6xA1Wn+k1vsgRWqPtNkLMFV6n8TpDkBliq/U+R5DdZq/5AkuU3iqz/QZPmOIrd8EKU5zmL3iFDleg6jN8hdJbpO43QInTH6jyO0SN1yBs9j9IkdskbboDTJXfKHG6x1CZ4yx1vsgUnecweYLMFWHrNH2G0BlirzhBitQdZq/8RY7YIWqz/QmS3CVut8EKVuApcrvFDlekLXa/yRJbpPF6g80WX6jyPofRGmOs9j9L1R5nsPoDTJkia7T+B1CZ5m+4wgtUneczvMYPWKHrNEDKE1yl7zhBjhdgqfM8RY7bZK33AEmS3Cix+wRNluApdf8IUZrkLXaDDFWe6DF6g9BZouw1fofRHabwOUKL1R5q9D1Gj9kia7gBSpPdJm+4xU6X4SpzvMYSm+Uud4DKE1/pMnuEzhdgrTZ/iNIbZK36Q4zWH2ix+weQ2iNstf8IVN4ncLnDDFWiK3S9xxBZou94gcsUXabwPIXPGGGq9D1J0xxlrvgBSpcgabL8BU6X5G22wAlSm+UxusQNVp/pMn7IEVqj7TZ/jBVep/E6Q4zZYqv1PkeQ2iav+QJLlN4nc/0GT5jiK3SBClOc5i94gc5XoOozfIXPG6TuN0CJ0xxo8jtEjdcgabY/SJHbJG22w0yV3yhxusQQmeMsdb7IEV3nMHmCzBVeqzR9htAZYqv4QYrUHWav+QWO2CFqs/0GUtwlbrfBClOgKXK7xQ5XoO12v8kSW6TuOoPNFl+o8jtH0RpjrPY/SJUeZ7D6A0yV4mu0/gdQmeMvuMILVJ3nMHzGD1ih6zR9ihNcpe84QYrXYKnzPEWO2CSt9wBJktwlcfsETZbgKXK/CFGa5C12v8xVnugxeoPNGaLsNX6H0Rpm8DlCi9UeZ7Q9Ro/ZImu0wUqT3SZvuMIOl+Eqc7zGD1vlLneAyhNcqTJ7hM4XYKn2f4jSG2St9wOM1h9osfsEUNojbLX/CFGeJ3C5wwxVnut0vccQWaLsOIHLFF2m8DlFzxhhqvQ9RpMcZa74AUqT4Gmy/AVOl+EttsAJUpvlLnrEDVaf6TJ7iBFao+02f4jVXqfxOkOM1iKr9T5HkNojb/kCS5TeJ3C9Bk+Y4it0vcpTnOYveIHLF6DqM3yFzxhk7jdAidMcZbI7RI3XIGmy/0iR2yRttsAMld8ocbrEDVnjLHW+yBFapzB5gswVXqf0fYbQGWKr9QGK1B1mr/kCTtgharP9Bk+cJW63wQpTnOlyu8UOV6DqNr/JEluk7jdDzRZfqPI7RJEaY6z2P0iR3mew+gNMld8rtP4HUJnjLHjCC1Sd5zB5hg9Yoes0fYbTXKXvOEGK1CCp8zxFjtghbfcASZLcJW67BE2W4Clyu8hRmuQtdr/JFZ7oMXqDzRZi7DV+h9EaY7A5QovVHmew/UaP2SJrtP4Kk90mb7jCC1fhKnO8xg9YpS53gMoTXKXye4TOF2Cp8z+I0htkrfcATNYfaLH7BE2aI2y1/whRmudwucMMVZ7oNL3HEFmi7DVByxRdpvA5Qo8YYar0PUaP3GWu+AFKk90psvwFTpfhKnbACVKb5S53hA1Wn+kye4TRWqPtNn+I0h6n8TpDjNYfa/U+R5DaI2y5AkuU3idwucZPmOIrdL3HE5zmL3iByxRg6jN8hc8YYa43QInTHGWu+0SN1yBpsvwIkdskbbbACVXfKHG6xA1Woyx1vsgRWqPweYLMFV6n8T2G0Bliq/U+StQdZq/5AkuYIWqz/QZPmOVut8EKU5zmMrvFDleg6jN/yRJbpO43QI0WX6jyO0SN2mOs9j9IkdsnsPoDTJXfKHT+B1CZ4yx1ggtUnecweYLPWKHrNH2G0Byl7zhBitQdafM8RY7YIWq3AEmS3CVut8RNluApcrvFEZrkLXa/yRJe6DF6g80WX6w1fofRGmOs+UKL1R5nsPoGj9kia7T+B1PdJm+4wgtUoSpzvMYPWKHud4DKE1yl7zuEzhdgqfM8SNIbZK33AEmWH2ix+wRNluNstf8IUZrkMLnDDFWe6DF9xxBZouw1fosUXabwOUKL2GGq9D1Gj9klrvgBSpPdJnL8BU6X4SpzgAlSm+Uud4DNVp/pMnuEzhqj7TZ/iNIbZ/E6Q4zWH2i1PkeQ2iNstcJLlN4ncLnDD5jiK3S9xxBc5i94gcsUXaozfIXPGGGq90CJ0xxlrvgEjdcgabL8BVHbJG22wAlSnyhxusQNVp/sdb7IEVqj7TmCzBVep/E6RtAZYqv1PkeUHWav+QJLlOFqs/0GT5jiLrfBClOc5i97xQ5XoOozfIkSW6TuN0CJ1l+o8jtEjdcjrPY/SJHbJHD6A0yV3yhxvgdQmeMsdb7LVJ3nMHmCzBih6zR9htAZZe84QYrUHWazPEWO2CFqs8BJktwlbrfBDZbgKXK7xQ5a5C12v8kSW6gxeoPNFl+o9X6H0RpjrPYCi9UeZ7D6A0/ZImu0/gdQnSZvuMILVJ3qc7zGD1ih6zeAyhNcpe84RM4XYKnzPEWSG2St9wBJkt9osfsETZbgLLX/CFGa5C15wwxVnugxeocQWaLsNX6H1F2m8DlCi9UhqvQ9Ro/ZIm74AUqT3SZvvAVOl+Eqc7zJUpvlLneAyhaf6TJ7hM4XY+02f4jSG2SxOkOM1h9osf5HkNojbLX/C5TeJ3C5wwxY4it0vccQWaYveIHLFF2m83yFzxhhqvQAidMcZa74AU3XIGmy/AVOmyRttsAJUpvocbrEDVaf6TW+yBFao+02QswVXqfxOkOQGWKr9T5HkN1mr/kCS5TeKrP9Bk+Y4it3wQpTnOYveIUOV6DqM3yF0luk7jdAidMfqPI7RI3XIGz2P0iR2yRtugNMld8ocbrHUJnjLHW+yBSd5zB5gswVYes0fYbQGWKvOEGK1B1mr/xFjtgharP9CZLcJW63wQpW4Clyu8UOV6Qtdr/JEluk8XqDzRZfqPI+h9EaY6z2P0vVHmew+gNMmSJrtP4HUJnmb7jCC1Sd5zO8xg9Yoes0QMoTXKXvOEGOF2Cp8zxFjttkrfcASZLcKLH7BE2W4Cl1/whRmuQtdoMMVZ7oMXqD0Fmi7DV+h9EdpvA5QovVHmr0PUaP2SJruAFKk90mb7jFTpfhKnO8xhKb5S53gMoTX+kye4TOF2CtNn+I0htkrfpDjNYfaLH7B5DaI2y1/whU3idwucMMVaIrdL3HEFmi73iByxRdpvA8hc8YYar0PUnTHGWu+AFKlyBpsvwFTpfkbbbACVKb5TG6xA1Wn+kyfsgRWqPtNn+MFV6n8TpDjNliq/U+R5DaJq/5AkuU3idz/QZPmOIrdIEKU5zmL3iBzleg6jN8hc8bpO43QInTHGjyO0SN1yBptj9IkdskbbbDTJXfKHG6xBCZ4yx1vsgRXecweYLMFV6rNH2G0Bliq/hBitQdZq/5BY7YIWqz/QZS3CVut8EKU6ApcrvFDleg7Xa/yRJbpO46g80WX6jyO0fRGmOs9j9IlR5nsPoDTJXia7T+B1CZ4y+4wgtUnecwfMYPWKHrNH2KE1yl7zhBitdgqfM8RY7YJK33AEmS3CVx+wRNluApcr8IUZrkLXa/zFWe6DF6g80Zouw1fofRGmbwOUKL1R5ntD1Gj9kia7TBSpPdJm+4wg6X4SpzvMYPW+Uud4DKE1ypMnuEzhdgqfZ/iNIbZK33A4zWH2ix+wRQ2iNstf8IUZ4ncLnDDFWe63S9xxBZouw4gcsUXabwOUXPGGGq9D1GkxxlrvgBSpPgabL8BU6X4S22wAlSm+UuesQNVp/pMnuIEVqj7TZ/iNVep/E6Q4zWIqv1PkeQ2iNv+QJLlN4ncL0GT5jiK3S9ylOc5i94gcsXoOozfIXPGGTuN0CJ0xxlsjtEjdcgabL/SJHbJG22wAyV3yhxusQNWeMsdb7IEVqnMHmCzBVep/R9htAZYqv1AYrUHWav+QJO2CFqs/0GT5wlbrfBClOc6XK7xQ5XoOo2v8kSW6TuN0PNFl+o8jtEkRpjrPY/SJHeZ7D6A0yV3yu0/gdQmeMseMILVJ3nMHmGD1ih6zR9htNcpe84QYrUIKnzPEWO2CFt9wBJktwlbrsETZbgKXK7yFGa5C12v8kVnugxeoPNFmLsNX6H0RpjsDlCi9UeZ7D9Ro/ZImu0/gqT3SZvuMILV+Eqc7zGD1ilLneAyhNcpfJ7hM4XYKnzP4jSG2St9wBM1h9osfsETZojbLX/CFGa53C5wwxVnug0vccQWaLsNUHLFF2m8DlCjxhhqvQ9Ro/cZa74AUqT3Smy/AVOl+EqdsAJUpvlLneEDVaf6TJ7hNFao+02f4jSHqfxOkOM1h9r9T5HkNojbLkCS5TeJ3C5xk+Y4it0vccTnOYveIHLFGDqM3yFzxhhrjdAidMcZa77RI3XIGmy/AiR2yRttsAJVd8ocbrEDVajLHW+yBFao/B5gswVXqfxPYbQGWKr9T5K1B1mr/kCS5gharP9Bk+Y5W63wQpTnOYyu8UOV6DqM3/JEluk7jdAjRZfqPI7RI3aY6z2P0iR2yew+gNMld8odP4HUJnjLHWCC1Sd5zB5gs9Yoes0fYbQHKXvOEGK1B1p8zxFjtgharcASZLcJW63xE2W4Clyu8URmuQtdr/JEl7oMXqDzRZfrDV+h9EaY6z5QovVHmew+gaP2SJrtP4HU90mb7jCC1S"
+          ]
+        }
+      ],
+      "payloadRawBytes": 6048,
+      "payloadBase64Length": 8064,
+      "payloadRawSha256": "19630eea5822a7fbf1d718479834feeeb75008d3516ef4e6bf5da42d8c4f4ba4"
+    },
+    {
+      "id": "error_missing_length",
+      "description": "Missing length digits before '.' delimiter",
+      "chunks": [
+        ".abc;"
+      ],
+      "expectError": true,
+      "errorCode": "EMPTY_LENGTH",
+      "expected": []
+    },
+    {
+      "id": "error_non_numeric_length_prefix",
+      "description": "Alphabetic prefix in element length",
+      "chunks": [
+        "abc.foo;"
+      ],
+      "expectError": true,
+      "errorCode": "NON_NUMERIC_LENGTH",
+      "expected": []
+    },
+    {
+      "id": "error_non_numeric_length_suffix",
+      "description": "Trailing non-digit before '.' (guards against JS parseInt laxity)",
+      "chunks": [
+        "3x.foo;"
+      ],
+      "expectError": true,
+      "errorCode": "NON_NUMERIC_LENGTH",
+      "expected": []
+    },
+    {
+      "id": "error_negative_length",
+      "description": "Negative element length prefix rejected",
+      "chunks": [
+        "-3.foo;"
+      ],
+      "expectError": true,
+      "errorCode": "NON_NUMERIC_LENGTH",
+      "expected": []
+    },
+    {
+      "id": "error_oversized_length_digits",
+      "description": "Length prefix exceeding 10 digits rejected to prevent OOM/overflow",
+      "chunks": [
+        "99999999999.a;"
+      ],
+      "expectError": true,
+      "errorCode": "OVERFLOW_LENGTH",
+      "expected": []
+    },
+    {
+      "id": "error_invalid_terminator",
+      "description": "Invalid element terminator ('!' instead of ',' or ';')",
+      "chunks": [
+        "4.sync!4.1000;"
+      ],
+      "expectError": true,
+      "errorCode": "INVALID_TERMINATOR",
+      "expected": []
+    },
+    {
+      "id": "error_after_valid_instruction",
+      "description": "Valid instruction emitted before malformed second instruction halts parser",
+      "chunks": [
+        "3.nop;4.sync!4.1000;3.nop;"
+      ],
+      "expectError": true,
+      "errorCode": "INVALID_TERMINATOR",
+      "expected": [
+        {
+          "opcode": "nop",
+          "args": []
+        }
+      ]
+    }
+  ]
+}

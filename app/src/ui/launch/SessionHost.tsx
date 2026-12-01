@@ -22,6 +22,7 @@ import { isShareServerId } from '../services/shareSessions.ts';
 import type { SessionSharing } from '../session/ShareSheet.tsx';
 import type { StreamRequest } from '../session/fileSave.ts';
 import type { OpenSession } from '../sessions/sessionModel.ts';
+import { useSessions } from '../sessions/SessionsContext.ts';
 import {
   applyConnectionPatch,
   mergeSessionSettings,
@@ -74,6 +75,27 @@ export default function SessionHost({
   onSignInExpired,
 }: SessionHostProps) {
   const services = useServices();
+  const sessions = useSessions();
+  const activeRef = useRef(active);
+  useEffect(() => {
+    activeRef.current = active;
+  });
+  const onRegisterHibernation = useCallback(
+    (hooks: {
+      readonly isLive: () => boolean;
+      readonly hasActiveTransfer: () => boolean;
+      readonly hasActivePip: () => boolean;
+      readonly hasActiveAudio: () => boolean;
+      readonly hibernate: () => string | null;
+      readonly restore: () => void;
+    }) =>
+      sessions.registerHibernation({
+        id: session.id,
+        isActive: () => activeRef.current,
+        ...hooks,
+      }),
+    [sessions, session.id],
+  );
   const { settings: app, update: updateApp } = useAppSettings();
   const appRef = useRef(app);
   useEffect(() => {
@@ -417,6 +439,7 @@ export default function SessionHost({
         {...(sharing ? { sharing } : {})}
         sharedViewer={joined || isShareServerId(serverId)}
         streamDownload={streamDownload}
+        onRegisterHibernation={onRegisterHibernation}
         {...(credentialMemory ? { credentialMemory } : {})}
         {...(isDemo ? {} : { onSignInExpired })}
       />

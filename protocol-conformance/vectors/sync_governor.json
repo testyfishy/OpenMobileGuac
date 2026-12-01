@@ -1,0 +1,756 @@
+{
+  "schemaVersion": 1,
+  "module": "SyncGovernor",
+  "defaults": {
+    "ewmaAlpha": 0.25,
+    "jitterBeta": 0.25,
+    "minGestureAckDelayMs": 80,
+    "maxGestureAckDelayMs": 200,
+    "defaultGestureAckDelayMs": 100,
+    "probeIdleThresholdMs": 2500,
+    "probeResponseTimeoutMs": 2500
+  },
+  "epsilon": 0.0001,
+  "vectors": [
+    {
+      "id": "ewma_single_sample",
+      "description": "First RTT sample initializes srttMs directly and sets jitterMs to 0",
+      "steps": [
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 40
+          },
+          "expected": {
+            "srttMs": 40.0,
+            "jitterMs": 0.0,
+            "health": "good"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ewma_steady_stream",
+      "description": "Constant 40 ms RTT stream keeps srttMs=40, jitterMs=0, health=good",
+      "steps": [
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 40
+          },
+          "expected": {
+            "srttMs": 40.0,
+            "jitterMs": 0.0,
+            "health": "good"
+          }
+        },
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 40
+          },
+          "expected": {
+            "srttMs": 40.0,
+            "jitterMs": 0.0,
+            "health": "good"
+          }
+        },
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 40
+          },
+          "expected": {
+            "srttMs": 40.0,
+            "jitterMs": 0.0,
+            "health": "good"
+          }
+        },
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 40
+          },
+          "expected": {
+            "srttMs": 40.0,
+            "jitterMs": 0.0,
+            "health": "good"
+          }
+        },
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 40
+          },
+          "expected": {
+            "srttMs": 40.0,
+            "jitterMs": 0.0,
+            "health": "good"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ewma_jitter_spike_and_recovery",
+      "description": "Transient 150 ms latency spike updates jitter before srtt (Jacobson/Karels order) and transitions health",
+      "steps": [
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 30
+          },
+          "expected": {
+            "srttMs": 30.0,
+            "jitterMs": 0.0,
+            "health": "good"
+          }
+        },
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 32
+          },
+          "expected": {
+            "srttMs": 30.5,
+            "jitterMs": 0.5,
+            "health": "good"
+          }
+        },
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 150
+          },
+          "expected": {
+            "srttMs": 60.375,
+            "jitterMs": 30.25,
+            "health": "fair"
+          }
+        },
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 35
+          },
+          "expected": {
+            "srttMs": 54.03125,
+            "jitterMs": 29.03125,
+            "health": "fair"
+          }
+        },
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 34
+          },
+          "expected": {
+            "srttMs": 49.023438,
+            "jitterMs": 26.78125,
+            "health": "fair"
+          }
+        },
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 33
+          },
+          "expected": {
+            "srttMs": 45.017578,
+            "jitterMs": 24.091797,
+            "health": "fair"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ewma_high_latency_cellular",
+      "description": "High-RTT variable cellular link reports poor health",
+      "steps": [
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 180
+          },
+          "expected": {
+            "srttMs": 180.0,
+            "jitterMs": 0.0,
+            "health": "poor"
+          }
+        },
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 220
+          },
+          "expected": {
+            "srttMs": 190.0,
+            "jitterMs": 10.0,
+            "health": "poor"
+          }
+        },
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 195
+          },
+          "expected": {
+            "srttMs": 191.25,
+            "jitterMs": 8.75,
+            "health": "poor"
+          }
+        },
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 250
+          },
+          "expected": {
+            "srttMs": 205.9375,
+            "jitterMs": 21.25,
+            "health": "poor"
+          }
+        }
+      ]
+    },
+    {
+      "id": "normal_presentation_gated_ack_zero_delay",
+      "description": "Outside active gestures, sync ACK fires immediately with 0 ms extra delay",
+      "steps": [
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 120
+          },
+          "expected": {
+            "srttMs": 120.0,
+            "jitterMs": 0.0,
+            "health": "fair"
+          }
+        },
+        {
+          "input": {
+            "op": "syncPresented",
+            "timestamp": 1700000000100,
+            "nowMs": 5000
+          },
+          "expected": {
+            "action": "ack_now",
+            "timestamp": 1700000000100,
+            "delayMs": 0
+          }
+        },
+        {
+          "input": {
+            "op": "syncPresented",
+            "timestamp": 1700000000116,
+            "nowMs": 5016
+          },
+          "expected": {
+            "action": "ack_now",
+            "timestamp": 1700000000116,
+            "delayMs": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "gesture_active_low_rtt_floor",
+      "description": "During active gesture on low-RTT LAN, pacing delay clamps at 80 ms floor and flushes on poll",
+      "steps": [
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 20
+          },
+          "expected": {
+            "srttMs": 20.0,
+            "jitterMs": 0.0,
+            "health": "good"
+          }
+        },
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 24
+          },
+          "expected": {
+            "srttMs": 21.0,
+            "jitterMs": 1.0,
+            "health": "good"
+          }
+        },
+        {
+          "input": {
+            "op": "setGestureActive",
+            "active": true,
+            "nowMs": 1000
+          },
+          "expected": {
+            "action": "none"
+          }
+        },
+        {
+          "input": {
+            "op": "syncPresented",
+            "timestamp": 50000,
+            "nowMs": 1010
+          },
+          "expected": {
+            "action": "defer",
+            "timestamp": 50000,
+            "delayMs": 80,
+            "scheduledAtMs": 1090
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 1089
+          },
+          "expected": {
+            "ackTimestamp": null,
+            "liveness": "alive",
+            "shouldProbe": false
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 1090
+          },
+          "expected": {
+            "ackTimestamp": 50000,
+            "liveness": "alive",
+            "shouldProbe": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "gesture_active_high_rtt_hard_ceiling",
+      "description": "During active gesture on high-RTT/high-jitter link, pacing delay is strictly clamped <= 200 ms ceiling",
+      "steps": [
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 250
+          },
+          "expected": {
+            "srttMs": 250.0,
+            "jitterMs": 0.0,
+            "health": "poor"
+          }
+        },
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 330
+          },
+          "expected": {
+            "srttMs": 270.0,
+            "jitterMs": 20.0,
+            "health": "poor"
+          }
+        },
+        {
+          "input": {
+            "op": "setGestureActive",
+            "active": true,
+            "nowMs": 2000
+          },
+          "expected": {
+            "action": "none"
+          }
+        },
+        {
+          "input": {
+            "op": "syncPresented",
+            "timestamp": 60000,
+            "nowMs": 2000
+          },
+          "expected": {
+            "action": "defer",
+            "timestamp": 60000,
+            "delayMs": 200,
+            "scheduledAtMs": 2200
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 2199
+          },
+          "expected": {
+            "ackTimestamp": null,
+            "liveness": "alive",
+            "shouldProbe": false
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 2200
+          },
+          "expected": {
+            "ackTimestamp": 60000,
+            "liveness": "alive",
+            "shouldProbe": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "gesture_active_mid_rtt_adaptive",
+      "description": "Mid-RTT adaptive pacing computes round(srtt + 2*jitter) between 80 ms and 200 ms",
+      "steps": [
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 100
+          },
+          "expected": {
+            "srttMs": 100.0,
+            "jitterMs": 0.0,
+            "health": "fair"
+          }
+        },
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 140
+          },
+          "expected": {
+            "srttMs": 110.0,
+            "jitterMs": 10.0,
+            "health": "fair"
+          }
+        },
+        {
+          "input": {
+            "op": "setGestureActive",
+            "active": true,
+            "nowMs": 3000
+          },
+          "expected": {
+            "action": "none"
+          }
+        },
+        {
+          "input": {
+            "op": "syncPresented",
+            "timestamp": 70000,
+            "nowMs": 3000
+          },
+          "expected": {
+            "action": "defer",
+            "timestamp": 70000,
+            "delayMs": 130,
+            "scheduledAtMs": 3130
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 3129
+          },
+          "expected": {
+            "ackTimestamp": null,
+            "liveness": "alive",
+            "shouldProbe": false
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 3130
+          },
+          "expected": {
+            "ackTimestamp": 70000,
+            "liveness": "alive",
+            "shouldProbe": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "gesture_settle_immediate_flush",
+      "description": "Ending an active gesture immediately flushes any deferred sync ACK with 0 ms delay",
+      "steps": [
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 110
+          },
+          "expected": {
+            "srttMs": 110.0,
+            "jitterMs": 0.0,
+            "health": "fair"
+          }
+        },
+        {
+          "input": {
+            "op": "setGestureActive",
+            "active": true,
+            "nowMs": 4000
+          },
+          "expected": {
+            "action": "none"
+          }
+        },
+        {
+          "input": {
+            "op": "syncPresented",
+            "timestamp": 80000,
+            "nowMs": 4010
+          },
+          "expected": {
+            "action": "defer",
+            "timestamp": 80000,
+            "delayMs": 110,
+            "scheduledAtMs": 4120
+          }
+        },
+        {
+          "input": {
+            "op": "setGestureActive",
+            "active": false,
+            "nowMs": 4045
+          },
+          "expected": {
+            "action": "ack_now",
+            "timestamp": 80000,
+            "delayMs": 0
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 4200
+          },
+          "expected": {
+            "ackTimestamp": null,
+            "liveness": "alive",
+            "shouldProbe": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "gesture_burst_coalescing_never_exceeds_ceiling",
+      "description": "Rapid sync burst during active gesture coalesces to latest timestamp while keeping hard 200 ms ceiling from first deferred sync",
+      "steps": [
+        {
+          "input": {
+            "op": "rttSample",
+            "rttMs": 120
+          },
+          "expected": {
+            "srttMs": 120.0,
+            "jitterMs": 0.0,
+            "health": "fair"
+          }
+        },
+        {
+          "input": {
+            "op": "setGestureActive",
+            "active": true,
+            "nowMs": 5000
+          },
+          "expected": {
+            "action": "none"
+          }
+        },
+        {
+          "input": {
+            "op": "syncPresented",
+            "timestamp": 90001,
+            "nowMs": 5000
+          },
+          "expected": {
+            "action": "defer",
+            "timestamp": 90001,
+            "delayMs": 120,
+            "scheduledAtMs": 5120
+          }
+        },
+        {
+          "input": {
+            "op": "syncPresented",
+            "timestamp": 90002,
+            "nowMs": 5050
+          },
+          "expected": {
+            "action": "defer",
+            "timestamp": 90002,
+            "delayMs": 120,
+            "scheduledAtMs": 5170
+          }
+        },
+        {
+          "input": {
+            "op": "syncPresented",
+            "timestamp": 90003,
+            "nowMs": 5110
+          },
+          "expected": {
+            "action": "defer",
+            "timestamp": 90003,
+            "delayMs": 90,
+            "scheduledAtMs": 5200
+          }
+        },
+        {
+          "input": {
+            "op": "syncPresented",
+            "timestamp": 90004,
+            "nowMs": 5160
+          },
+          "expected": {
+            "action": "defer",
+            "timestamp": 90004,
+            "delayMs": 40,
+            "scheduledAtMs": 5200
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 5199
+          },
+          "expected": {
+            "ackTimestamp": null,
+            "liveness": "alive",
+            "shouldProbe": false
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 5200
+          },
+          "expected": {
+            "ackTimestamp": 90004,
+            "liveness": "alive",
+            "shouldProbe": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "liveness_probe_under_3000ms_and_recovery",
+      "description": "Idle threshold of 2500 ms (< 3000 ms) emits exactly one liveness probe and recovers on inbound traffic",
+      "steps": [
+        {
+          "input": {
+            "op": "inboundActivity",
+            "nowMs": 1000
+          },
+          "expected": {
+            "liveness": "alive"
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 3499
+          },
+          "expected": {
+            "ackTimestamp": null,
+            "liveness": "alive",
+            "shouldProbe": false
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 3500
+          },
+          "expected": {
+            "ackTimestamp": null,
+            "liveness": "probing",
+            "shouldProbe": true
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 3700
+          },
+          "expected": {
+            "ackTimestamp": null,
+            "liveness": "probing",
+            "shouldProbe": false
+          }
+        },
+        {
+          "input": {
+            "op": "inboundActivity",
+            "nowMs": 3800
+          },
+          "expected": {
+            "liveness": "alive"
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 5000
+          },
+          "expected": {
+            "ackTimestamp": null,
+            "liveness": "alive",
+            "shouldProbe": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "liveness_zombie_detection_on_probe_timeout",
+      "description": "Unanswered liveness probe transitions tunnel status to zombie after probeResponseTimeoutMs",
+      "steps": [
+        {
+          "input": {
+            "op": "inboundActivity",
+            "nowMs": 1000
+          },
+          "expected": {
+            "liveness": "alive"
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 3500
+          },
+          "expected": {
+            "ackTimestamp": null,
+            "liveness": "probing",
+            "shouldProbe": true
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 5999
+          },
+          "expected": {
+            "ackTimestamp": null,
+            "liveness": "probing",
+            "shouldProbe": false
+          }
+        },
+        {
+          "input": {
+            "op": "poll",
+            "nowMs": 6000
+          },
+          "expected": {
+            "ackTimestamp": null,
+            "liveness": "zombie",
+            "shouldProbe": false
+          }
+        }
+      ]
+    }
+  ]
+}

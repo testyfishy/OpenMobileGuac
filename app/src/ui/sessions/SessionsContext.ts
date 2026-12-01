@@ -1,5 +1,6 @@
 import { createContext, useContext } from 'react';
 import type { SessionTarget } from '../nav/navigation.ts';
+import type { HibernatableSession } from './CanvasHibernation.ts';
 import type { InUsePlan } from './inUse.ts';
 import type { SessionsState } from './sessionModel.ts';
 
@@ -78,6 +79,8 @@ export interface SessionsApi {
   readonly needsSignIn: (id: string) => void;
   readonly switcherOpen: boolean;
   readonly setSwitcherOpen: (open: boolean) => void;
+  /** Register a mounted session for background canvas hibernation (returns unsubscribe). */
+  readonly registerHibernation: (handle: HibernatableSession) => () => void;
 }
 
 export const SessionsContext = createContext<SessionsApi | null>(null);

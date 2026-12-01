@@ -30,6 +30,9 @@ public:
     /** Returns an exact-sized QImage copy/view matching logical (width(), height()). */
     [[nodiscard]] QImage toImage() const;
 
+    /** Returns the transformed integer bounding rect of the current vector path. */
+    [[nodiscard]] QRect currentPathBoundingRect(qreal pad = 0.0) const;
+
     void resize(int newWidth, int newHeight);
     void setChannelMask(int mask);
     void setMiterLimit(qreal limit);

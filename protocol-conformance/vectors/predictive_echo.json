@@ -1,0 +1,808 @@
+{
+  "schemaVersion": 1,
+  "module": "PredictiveEcho",
+  "defaults": {
+    "activationRttMs": 60,
+    "retireTimeoutMs": 1500,
+    "maxBufferLength": 64
+  },
+  "vectors": [
+    {
+      "id": "inactive_low_rtt_40ms",
+      "description": "Predictive echo stays completely inactive at 40 ms RTT",
+      "steps": [
+        {
+          "input": {
+            "op": "setRtt",
+            "rttMs": 40
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1000,
+            "key": "h"
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1020,
+            "key": "i"
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        }
+      ]
+    },
+    {
+      "id": "inactive_exact_threshold_60ms",
+      "description": "Threshold is strictly > 60 ms: 60 ms RTT produces no local echo",
+      "steps": [
+        {
+          "input": {
+            "op": "setRtt",
+            "rttMs": 60
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1000,
+            "key": "a"
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        }
+      ]
+    },
+    {
+      "id": "active_above_threshold_61ms",
+      "description": "At 61 ms RTT (> 60 ms), printable characters echo immediately",
+      "steps": [
+        {
+          "input": {
+            "op": "setRtt",
+            "rttMs": 61
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1000,
+            "key": "h"
+          },
+          "expectedText": "h",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1025,
+            "key": "i"
+          },
+          "expectedText": "hi",
+          "expectedSuppressed": false
+        }
+      ]
+    },
+    {
+      "id": "active_unicode_and_space",
+      "description": "Printable Unicode characters and spaces echo cleanly at 120 ms RTT",
+      "steps": [
+        {
+          "input": {
+            "op": "setRtt",
+            "rttMs": 120
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1000,
+            "key": "c"
+          },
+          "expectedText": "c",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1010,
+            "key": "a"
+          },
+          "expectedText": "ca",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1020,
+            "key": "f"
+          },
+          "expectedText": "caf",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1030,
+            "key": "é"
+          },
+          "expectedText": "café",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1040,
+            "key": " "
+          },
+          "expectedText": "café ",
+          "expectedSuppressed": false
+        }
+      ]
+    },
+    {
+      "id": "backspace_pops_predicted_char",
+      "description": "Backspace removes the last unconfirmed predicted character cleanly",
+      "steps": [
+        {
+          "input": {
+            "op": "setRtt",
+            "rttMs": 120
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1000,
+            "key": "a"
+          },
+          "expectedText": "a",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1020,
+            "key": "b"
+          },
+          "expectedText": "ab",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1040,
+            "key": "c"
+          },
+          "expectedText": "abc",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1060,
+            "key": "Backspace"
+          },
+          "expectedText": "ab",
+          "expectedSuppressed": false
+        }
+      ]
+    },
+    {
+      "id": "password_mode_hard_suppressed_never_leaks",
+      "description": "Enabling passwordMode wipes existing buffer, drops all masked input, and leaks zero characters when disabled",
+      "steps": [
+        {
+          "input": {
+            "op": "setRtt",
+            "rttMs": 150
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1000,
+            "key": "u"
+          },
+          "expectedText": "u",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "setPasswordMode",
+            "enabled": true
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1020,
+            "key": "s"
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1040,
+            "key": "3"
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1060,
+            "key": "c"
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        },
+        {
+          "input": {
+            "op": "sync",
+            "timeMs": 1200,
+            "hasLocalizedDamage": true
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1220,
+            "key": "r"
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        },
+        {
+          "input": {
+            "op": "setPasswordMode",
+            "enabled": false
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1300,
+            "key": "o"
+          },
+          "expectedText": "o",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1320,
+            "key": "k"
+          },
+          "expectedText": "ok",
+          "expectedSuppressed": false
+        }
+      ]
+    },
+    {
+      "id": "suppressed_on_ctrl_shortcut",
+      "description": "Ctrl+C clears buffer and suppresses further echo until remote sync confirms state",
+      "steps": [
+        {
+          "input": {
+            "op": "setRtt",
+            "rttMs": 120
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1000,
+            "key": "a"
+          },
+          "expectedText": "a",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1020,
+            "key": "b"
+          },
+          "expectedText": "ab",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1040,
+            "key": "c",
+            "ctrl": true
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1060,
+            "key": "x"
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        },
+        {
+          "input": {
+            "op": "sync",
+            "timeMs": 1160,
+            "hasLocalizedDamage": false
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1180,
+            "key": "y"
+          },
+          "expectedText": "y",
+          "expectedSuppressed": false
+        }
+      ]
+    },
+    {
+      "id": "suppressed_on_alt_shortcut",
+      "description": "Alt+F clears buffer and suppresses echo until sync",
+      "steps": [
+        {
+          "input": {
+            "op": "setRtt",
+            "rttMs": 120
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1000,
+            "key": "a"
+          },
+          "expectedText": "a",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1020,
+            "key": "f",
+            "alt": true
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1040,
+            "key": "z"
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        },
+        {
+          "input": {
+            "op": "sync",
+            "timeMs": 1150,
+            "hasLocalizedDamage": false
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1170,
+            "key": "k"
+          },
+          "expectedText": "k",
+          "expectedSuppressed": false
+        }
+      ]
+    },
+    {
+      "id": "suppressed_on_tab_and_esc",
+      "description": "Tab and Escape clear buffer and suppress echo until sync (guards Tab-into-password-field)",
+      "steps": [
+        {
+          "input": {
+            "op": "setRtt",
+            "rttMs": 120
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1000,
+            "key": "u"
+          },
+          "expectedText": "u",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1020,
+            "key": "Tab"
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1040,
+            "key": "p"
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        },
+        {
+          "input": {
+            "op": "sync",
+            "timeMs": 1160,
+            "hasLocalizedDamage": true
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1180,
+            "key": "a"
+          },
+          "expectedText": "a",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1200,
+            "key": "Escape"
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1220,
+            "key": "q"
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        }
+      ]
+    },
+    {
+      "id": "suppressed_on_pointer_click",
+      "description": "Pointer click clears buffer and suppresses echo until remote sync reflects focus change",
+      "steps": [
+        {
+          "input": {
+            "op": "setRtt",
+            "rttMs": 120
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1000,
+            "key": "a"
+          },
+          "expectedText": "a",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1010,
+            "key": "b"
+          },
+          "expectedText": "ab",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "click",
+            "timeMs": 1030
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1050,
+            "key": "c"
+          },
+          "expectedText": "",
+          "expectedSuppressed": true
+        },
+        {
+          "input": {
+            "op": "sync",
+            "timeMs": 1150,
+            "hasLocalizedDamage": true
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1170,
+            "key": "d"
+          },
+          "expectedText": "d",
+          "expectedSuppressed": false
+        }
+      ]
+    },
+    {
+      "id": "retires_confirmed_chars_on_localized_sync",
+      "description": "Localized sync retires chars sent <= (timeMs - 0.5*rttMs) while keeping newer unconfirmed chars",
+      "steps": [
+        {
+          "input": {
+            "op": "setRtt",
+            "rttMs": 120
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1000,
+            "key": "a"
+          },
+          "expectedText": "a",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1020,
+            "key": "b"
+          },
+          "expectedText": "ab",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1100,
+            "key": "c"
+          },
+          "expectedText": "abc",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "sync",
+            "timeMs": 1130,
+            "hasLocalizedDamage": true
+          },
+          "expectedText": "c",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "sync",
+            "timeMs": 1230,
+            "hasLocalizedDamage": true
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        }
+      ]
+    },
+    {
+      "id": "non_localized_sync_does_not_retire",
+      "description": "Background sync without localized damage does not prematurely retire typed chars",
+      "steps": [
+        {
+          "input": {
+            "op": "setRtt",
+            "rttMs": 120
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1000,
+            "key": "a"
+          },
+          "expectedText": "a",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "sync",
+            "timeMs": 1150,
+            "hasLocalizedDamage": false
+          },
+          "expectedText": "a",
+          "expectedSuppressed": false
+        }
+      ]
+    },
+    {
+      "id": "retires_on_timeout",
+      "description": "Unconfirmed chars auto-expire once (nowMs - sentAtMs) >= retireTimeoutMs (1500 ms)",
+      "steps": [
+        {
+          "input": {
+            "op": "setRtt",
+            "rttMs": 120
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1000,
+            "key": "a"
+          },
+          "expectedText": "a",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1400,
+            "key": "b"
+          },
+          "expectedText": "ab",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "tick",
+            "timeMs": 2499
+          },
+          "expectedText": "ab",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "tick",
+            "timeMs": 2500
+          },
+          "expectedText": "b",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "tick",
+            "timeMs": 2900
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        }
+      ]
+    },
+    {
+      "id": "rtt_drop_stops_new_echo_and_buffer_cap",
+      "description": "When RTT drops <= 60 ms new chars are not appended; maxBufferLength caps oversized runs",
+      "steps": [
+        {
+          "input": {
+            "op": "setRtt",
+            "rttMs": 100
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1000,
+            "key": "1"
+          },
+          "expectedText": "1",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1010,
+            "key": "2"
+          },
+          "expectedText": "12",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1020,
+            "key": "3"
+          },
+          "expectedText": "123",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1030,
+            "key": "4"
+          },
+          "expectedText": "123",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "setRtt",
+            "rttMs": 45
+          },
+          "expectedText": "123",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "key",
+            "timeMs": 1040,
+            "key": "5"
+          },
+          "expectedText": "123",
+          "expectedSuppressed": false
+        },
+        {
+          "input": {
+            "op": "sync",
+            "timeMs": 1200,
+            "hasLocalizedDamage": true
+          },
+          "expectedText": "",
+          "expectedSuppressed": false
+        }
+      ],
+      "config": {
+        "maxBufferLength": 3
+      }
+    }
+  ]
+}

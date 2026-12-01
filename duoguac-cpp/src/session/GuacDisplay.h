@@ -1,16 +1,20 @@
 #pragma once
 
+#include "session/CursorClassifier.h"
 #include "session/GuacLayer.h"
 
 #include <QImage>
 #include <QObject>
 #include <QPoint>
+#include <QRect>
+#include <QRegion>
 #include <QSet>
 #include <QSize>
 #include <QVector>
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <unordered_map>
@@ -18,7 +22,8 @@
 namespace duoguac {
 
 /**
- * Multi-layer Guacamole 2D display compositor with atomic frame flushing.
+ * Multi-layer Guacamole 2D display compositor with atomic frame flushing,
+ * dirty-region cached compositing, and geometric cursor classification.
  *
  * Drawing operations queue into pending tasks until `flush()` (called on `sync`),
  * waiting if any async stream image decode is still blocked.
@@ -33,13 +38,27 @@ public:
     [[nodiscard]] int width() const noexcept { return displaySize_.width(); }
     [[nodiscard]] int height() const noexcept { return displaySize_.height(); }
 
-    /** Composites visible layers into a single ARGB32_Premultiplied frame image. */
+    /**
+     * Composites visible layers into a cached ARGB32_Premultiplied frame image.
+     * Re-composites ONLY dirty regions when possible, and returns the cached
+     * composite immediately with zero recompositing on cursor-only moves.
+     */
     [[nodiscard]] QImage renderComposite() const;
+    [[nodiscard]] uint64_t compositeRevision() const noexcept { return compositeRevision_; }
+    [[nodiscard]] QVector<QRect> lastFrameDamageRects() const { return lastFrameDamageRects_; }
 
     [[nodiscard]] QImage cursorImage() const { return cursorLayer_.toImage(); }
     [[nodiscard]] QPoint cursorHotspot() const noexcept { return cursorHotspot_; }
     [[nodiscard]] QPoint cursorPos() const noexcept { return cursorPos_; }
     [[nodiscard]] bool isCursorVisible() const noexcept { return cursorVisible_; }
+    [[nodiscard]] CursorClassifier::Classification cursorClassification() const noexcept
+    {
+        return cursorClassification_;
+    }
+    [[nodiscard]] CursorClassifier::CursorClass cursorClass() const noexcept
+    {
+        return cursorClassification_.cursorClass;
+    }
 
     // Queued display operations (executed atomically in protocol order on flush)
     void resizeLayer(int layerIndex, int width, int height);
@@ -144,11 +163,14 @@ public:
     void reset();
 
     [[nodiscard]] const GuacLayer* layer(int index) const;
+    [[nodiscard]] int pendingFrameCount() const noexcept { return static_cast<int>(pendingFrames_.size()); }
 
 signals:
     void resized(const QSize& size);
     void frameReady(qint64 timestamp);
+    void frameReadyWithDamage(qint64 timestamp, const QVector<QRect>& damageRects);
     void cursorChanged(const QImage& image, const QPoint& hotspot);
+    void cursorClassified(duoguac::CursorClassifier::CursorClass cursorClass, double confidence);
     void cursorMoved(const QPoint& pos);
 
 private:
@@ -171,13 +193,17 @@ private:
         std::shared_ptr<std::atomic<bool>> blocked = {});
     void syncFlush();
     GuacLayer& ensureLayer(int index);
+    void markLayerDamage(int layerIndex, const QRect& localRect);
+    void markFullCompositeDirty();
+    [[nodiscard]] QPoint mapLayerOriginToRoot(int layerIndex) const;
     void compositeLayerRecursive(
         QPainter& painter,
         const GuacLayer& layer,
         int layerIndex,
         qreal inheritedAlpha,
         QSet<int>& visited,
-        int depth) const;
+        int depth,
+        const QRect* clipBounds) const;
 
     std::unordered_map<int, std::unique_ptr<GuacLayer>> layers_;
     QSize displaySize_;
@@ -187,9 +213,19 @@ private:
     QPoint cursorHotspot_;
     QPoint cursorPos_;
     bool cursorVisible_ = false;
+    CursorClassifier::Classification cursorClassification_;
 
     QVector<Task> pendingTasks_;
-    QVector<Frame> pendingFrames_;
+    std::deque<Frame> pendingFrames_;
+    QVector<QRect> currentFrameDamageRects_;
+    QVector<QRect> lastFrameDamageRects_;
+
+    mutable QImage cachedComposite_;
+    mutable bool compositeDirty_ = true;
+    mutable bool fullCompositeDirty_ = true;
+    mutable QRegion dirtyCompositeRegion_;
+    uint64_t compositeRevision_ = 0;
+
     uint64_t resetGen_ = 0;
     bool flushing_ = false;
 };

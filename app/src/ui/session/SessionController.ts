@@ -62,7 +62,24 @@ import {
   type PointerMode,
   type PointerOutput,
 } from '../../session/pointer/PointerModel.ts';
+import {
+  GUAC_MOUSE_MASK,
+  InputCoalescer,
+  mouseButtonsToMask,
+  type CoalescedInstruction,
+} from '../../session/pointer/InputCoalescer.ts';
+import {
+  SyncGovernor,
+  type LinkHealth,
+  type LivenessState,
+} from '../../session/network/SyncGovernor.ts';
+import { classifyRgbaBitmap, type CursorClass } from '../../session/precision/CursorClassifier.ts';
+import { DamageTracker } from '../../session/precision/DamageTracker.ts';
+import { computeTouchLens } from '../../session/precision/TouchLens.ts';
+import { PredictiveEcho } from '../../session/keys/PredictiveEcho.ts';
 import { TouchPassthrough, type TouchContact } from '../../session/pointer/TouchPassthrough.ts';
+import { SafeDisplayAdapter, captureDisplayCanvas, type DisplayLike } from './displayAdapter.ts';
+import { releaseCanvasElements } from '../sessions/CanvasHibernation.ts';
 import {
   applyViewportCommands,
   createViewport,
@@ -89,7 +106,6 @@ import {
   penButtons,
   pointerButtons,
   pointerKind,
-  toGuacMouseTemplate,
   wheelDeltaPx,
 } from './inputMapping.ts';
 import {
@@ -139,6 +155,8 @@ export interface SessionElements {
   readonly safeAreaProbe: HTMLElement;
   /** Root of the chrome (buttons etc.): keys typed while focus is inside it are ignored. */
   readonly chromeRoot: HTMLElement;
+  /** Optional 3x local precision optical loupe canvas. */
+  readonly loupe?: HTMLCanvasElement | null;
 }
 
 export interface SessionSnapshot {
@@ -179,6 +197,18 @@ export interface SessionSnapshot {
   readonly microphone: MicState;
   /** Picture in Picture can be opened now (the feed is prepared and running). */
   readonly pictureInPictureReady: boolean;
+  /** Classified semantic shape of the current server cursor bitmap. */
+  readonly cursorClass: CursorClass;
+  /** Non-intrusive 1-tap "Type" pill offered after clicking an IBeam cursor. */
+  readonly showTypePill: boolean;
+  /** Unconfirmed high-RTT local typing echo text (empty when inactive/suppressed). */
+  readonly predictiveEchoText: string;
+  /** Whether the 3x precision optical loupe is currently visible. */
+  readonly loupeActive: boolean;
+  /** Frozen last-frame JPEG data URL held during quiet/zombie reconnect. */
+  readonly frozenSnapshotUrl: string | null;
+  /** True while backgrounded session canvases are hibernated. */
+  readonly hibernated: boolean;
 }
 
 export type SessionLogLevel = 'debug' | 'info' | 'warn' | 'error';
@@ -275,6 +305,14 @@ export interface SessionInfo {
   readonly tunnelState: string;
   readonly audioContext: string;
   readonly online: boolean;
+  /** Live Jacobson/Karels smoothed RTT (ms), or null before first sample. */
+  readonly rttMs: number | null;
+  /** Live network jitter estimate (ms), or null before first sample. */
+  readonly jitterMs: number | null;
+  /** Link quality tier derived from RTT and jitter. */
+  readonly linkHealth: LinkHealth;
+  /** Proactive zombie-tunnel liveness state. */
+  readonly liveness: LivenessState;
 }
 
 const MATCH_SIZE_DEBOUNCE_MS = 400;
@@ -453,6 +491,41 @@ export class SessionController {
   private cursorCanvas: HTMLCanvasElement | null = null;
   private cursorHotspot = { x: 0, y: 0 };
 
+  // Redesign pillars: coalesced input/render loop, SyncGovernor, CursorClassifier, DamageTracker, Loupe, Echo
+  private readonly coalescer = new InputCoalescer();
+  private readonly governor = new SyncGovernor();
+  private readonly damageTracker = new DamageTracker();
+  private readonly echo = new PredictiveEcho();
+  private displayAdapter: SafeDisplayAdapter | null = null;
+  private pendingSyncAck: (() => void) | null = null;
+  private syncAckTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastSyncAckSentAt = 0;
+  private probeSentAt = 0;
+  private governorTimer: ReturnType<typeof setInterval> | null = null;
+  private idleThumbHandle: number | ReturnType<typeof setTimeout> | null = null;
+  private idleThumbIsIdle = false;
+  private cursorClass: CursorClass = 'Unknown';
+  private showTypePill = false;
+  private loupeVisible = false;
+  private loupeAnchor: { x: number; y: number } | null = null;
+  private frozenSnapshotUrl: string | null = null;
+  private hibernated = false;
+
+  // Cached DOM geometry & cursor nodes (eliminates per-pointermove layout thrash & querySelector)
+  private stageRect: { left: number; top: number; width: number; height: number } | null = null;
+  private surfaceRect: { left: number; top: number; width: number; height: number } | null = null;
+  private cursorImageEl: HTMLElement | null = null;
+  private cursorFallbackEl: HTMLElement | null = null;
+  private cursorLastShowImage: boolean | null = null;
+  private cursorLastShowFallback: boolean | null = null;
+  private cursorLastMode = '';
+  private cursorLastLarge = '';
+  private cursorLastVisibility = '';
+  private renderFrame: number | null = null;
+  private renderViewportDirty = false;
+  private renderCursorDirty = false;
+  private renderLoupeDirty = false;
+
   // Store
   private snapshot: SessionSnapshot;
   private readonly listeners = new Set<() => void>();
@@ -531,6 +604,12 @@ export class SessionController {
       viewers: this.viewerNames,
       microphone: this.mic.getState(),
       pictureInPictureReady: this.pip?.ready() ?? false,
+      cursorClass: this.cursorClass,
+      showTypePill: this.showTypePill,
+      predictiveEchoText: this.settings.predictiveEcho ? this.echo.text : '',
+      loupeActive: this.loupeVisible,
+      frozenSnapshotUrl: this.frozenSnapshotUrl,
+      hibernated: this.hibernated,
     };
   }
 
@@ -556,6 +635,12 @@ export class SessionController {
       prev.viewers === next.viewers &&
       prev.microphone === next.microphone &&
       prev.pictureInPictureReady === next.pictureInPictureReady &&
+      prev.cursorClass === next.cursorClass &&
+      prev.showTypePill === next.showTypePill &&
+      prev.predictiveEchoText === next.predictiveEchoText &&
+      prev.loupeActive === next.loupeActive &&
+      prev.frozenSnapshotUrl === next.frozenSnapshotUrl &&
+      prev.hibernated === next.hibernated &&
       prev.mutableArguments === next.mutableArguments &&
       (Object.keys(next.modifiers) as Modifier[]).every(
         (m) => prev.modifiers[m] === next.modifiers[m],
@@ -580,6 +665,15 @@ export class SessionController {
     if (!isOnline()) this.machine = reduceSession(this.machine, { type: 'network', online: false });
     this.stable = null;
     this.rootStable = null;
+    this.stageRect = null;
+    this.surfaceRect = null;
+    this.cursorImageEl = els.cursor.querySelector<HTMLElement>('[data-cursor-image]');
+    this.cursorFallbackEl = els.cursor.querySelector<HTMLElement>('[data-cursor-fallback]');
+    this.cursorLastShowImage = null;
+    this.cursorLastShowFallback = null;
+    this.cursorLastMode = '';
+    this.cursorLastLarge = '';
+    this.cursorLastVisibility = '';
     els.field.value = this.baseline;
     this.listen();
     this.audio.listen();
@@ -597,8 +691,80 @@ export class SessionController {
     this.clearTimers();
     this.audio.unlisten();
     for (const c of this.cleanups.splice(0)) c();
+    this.cursorImageEl = null;
+    this.cursorFallbackEl = null;
+    this.stageRect = null;
+    this.surfaceRect = null;
     this.disposed = true;
     this.syncPip();
+  }
+
+  /** Hibernation eligibility probes for `CanvasHibernationCoordinator`. */
+  hasActiveTransfer(): boolean {
+    return this.transfers.activeCount() > 0;
+  }
+
+  hasActivePip(): boolean {
+    return this.pip !== null;
+  }
+
+  hasActiveAudio(): boolean {
+    return this.audio.streamCount() > 0 && this.settings.audio === 'on';
+  }
+
+  /** Snapshot a lightweight preview and release backing canvas pixel buffers while hidden. */
+  hibernateCanvas(): string | null {
+    if (this.active || this.disposed) return null;
+    const snap = this.captureSnapshotUrl(THUMBNAIL_MAX_WIDTH, 0.65);
+    if (snap) this.frozenSnapshotUrl = snap;
+    if (this.els?.displayHost) releaseCanvasElements(this.els.displayHost);
+    this.hibernated = true;
+    this.publish();
+    return snap;
+  }
+
+  /** Restore live rendering cleanly after canvas hibernation. */
+  restoreCanvas(): void {
+    if (!this.hibernated) return;
+    this.hibernated = false;
+    if (!this.disposed && this.machine.phase.kind === 'connected') {
+      this.quietUntil = Date.now() + QUIET_RECONNECT_MS;
+      this.reconnect();
+    } else {
+      this.publish();
+    }
+  }
+
+  /** Dismiss the 1-tap IBeam "Type" pill (or raise keyboard when tapped). */
+  dismissTypePill(): void {
+    if (!this.showTypePill) return;
+    this.showTypePill = false;
+    this.publish();
+  }
+
+  /** Hard-suppress or allow predictive echo (e.g. when a password field is focused). */
+  setPasswordMode(enabled: boolean): void {
+    this.echo.setPasswordMode(enabled);
+    this.publish();
+  }
+
+  /** Toggle the 3x local optical magnifier loupe manually. */
+  setLoupeActive(active: boolean): void {
+    const next = active && this.viewport.remote.width > 0;
+    if (next === this.loupeVisible) return;
+    this.loupeVisible = next;
+    if (next && !this.loupeAnchor) {
+      const p = this.lastMouse ?? this.pointer.getPointer(this.viewport);
+      this.loupeAnchor = remoteToScreen(this.viewport, p);
+    }
+    this.scheduleFrameCommit(false, false, true);
+    this.publish();
+  }
+
+  /** Force cached stage/surface geometry refresh (e.g. after external layout changes). */
+  invalidateStageRect(): void {
+    this.stageRect = null;
+    this.surfaceRect = null;
   }
 
   /**
@@ -722,6 +888,9 @@ export class SessionController {
   /** "Reconnect to apply": a fresh connection with the current Quality settings. */
   reconnect(): void {
     if (this.disposed) return;
+    // Hold a frozen last-frame snapshot while reconnecting so the desktop never flashes black.
+    const snap = this.captureSnapshotUrl(960, 0.72);
+    if (snap) this.frozenSnapshotUrl = snap;
     this.log('info', 'Reconnecting to apply changed settings');
     this.releaseInputs();
     this.machine = { ...INITIAL_SESSION_MACHINE, everConnected: true };
@@ -991,6 +1160,8 @@ export class SessionController {
       const asked = fields.map((f) => f.name);
       const ask = () => {
         this.credentials = fields;
+        // Password/credential prompt is up: hard-suppress speculative local echo.
+        this.echo.setPasswordMode(true);
         this.publish();
       };
       // SRV-11: answer with remembered values at most once per field and attempt; a second
@@ -1030,12 +1201,16 @@ export class SessionController {
       this.pip?.displayChanged();
       if (!live()) return;
       this.stats.frames++;
+      if (this.frozenSnapshotUrl !== null) {
+        this.frozenSnapshotUrl = null;
+        this.publish();
+      }
       if (
         this.active &&
         this.machine.phase.kind === 'connected' &&
         Date.now() - this.lastThumbAt >= THUMBNAIL_INTERVAL_MS
       ) {
-        this.captureThumbnail();
+        this.scheduleIdleThumbnail();
       }
     };
     this.audio.install(client);
@@ -1075,6 +1250,55 @@ export class SessionController {
 
     const display = client.getDisplay();
     display.scale(1);
+    // Pillar 1 & 2 & 3: resource-safe decode wrapper (VideoFrame/ImageDecoder/ImageBitmap
+    // close + deadlock immunity), localized damage tracking, and SyncGovernor ACK pacing.
+    this.displayAdapter?.dispose();
+    this.displayAdapter = new SafeDisplayAdapter(display as unknown as DisplayLike, {
+      onFrameFlushed: (_timestamp, rects) => {
+        if (!live()) return;
+        const now = performance.now();
+        const follow = this.damageTracker.onFrameDamage(now, rects);
+        const hasLocalized = follow.shouldFollow;
+        this.echo.onSync(now, hasLocalized);
+        if (hasLocalized && this.settings.smartDamageFollow && isZoomedIn(this.viewport)) {
+          if (follow.targetX !== null && follow.targetY !== null) {
+            const next = ensureVisible(
+              this.viewport,
+              { x: follow.targetX, y: follow.targetY },
+              FOLLOW_MARGIN_PX,
+            );
+            if (next !== this.viewport) this.setViewport(next);
+          }
+        }
+        if (this.loupeVisible) this.scheduleFrameCommit(false, false, true);
+        if (this.settings.predictiveEcho) this.publish();
+      },
+      onSyncReady: (sendAck, timestamp) => {
+        if (!live()) return;
+        const now = performance.now();
+        if (this.lastSyncAckSentAt > 0) {
+          const elapsed = now - this.lastSyncAckSentAt;
+          if (elapsed > 0 && elapsed < 5000) {
+            const q = this.governor.onRttSample(elapsed);
+            this.echo.setRtt(q.srttMs);
+          }
+        }
+        const decision = this.governor.onSyncPresented(timestamp, now);
+        if (decision.action === 'ack_now') {
+          this.clearSyncAckTimer();
+          this.pendingSyncAck = null;
+          this.lastSyncAckSentAt = now;
+          sendAck();
+        } else {
+          this.pendingSyncAck = sendAck;
+          this.scheduleSyncAck(decision.delayMs, live);
+        }
+      },
+      onDecodeError: (mimetype) => {
+        this.log('warn', `Skipped malformed remote image tile (${mimetype})`);
+      },
+    });
+    this.startGovernorWatchdog(live);
     // Frame statistics computed by the library from `sync` timing (Display.js
     // `notifyFlushed`), for the info sheet.
     this.displayStats = null;
@@ -1147,6 +1371,20 @@ export class SessionController {
     client.onleave = null;
     this.mic.stop();
     this.setViewers(null);
+    this.displayAdapter?.dispose();
+    this.displayAdapter = null;
+    this.clearSyncAckTimer();
+    this.pendingSyncAck = null;
+    this.lastSyncAckSentAt = 0;
+    this.probeSentAt = 0;
+    this.stopGovernorWatchdog();
+    this.cancelIdleThumbnail();
+    this.coalescer.reset();
+    this.governor.reset();
+    this.damageTracker.reset();
+    this.echo.reset();
+    this.showTypePill = false;
+    this.loupeVisible = false;
     const display = client.getDisplay();
     display.onstatistics = null;
     display.statisticWindow = 0;
@@ -1173,7 +1411,8 @@ export class SessionController {
   private onConnected(): void {
     // Sync the remote pointer with the model so the cursor overlay starts in a known place.
     this.lastMouse = null;
-    this.updateCursor();
+    this.echo.setPasswordMode(false);
+    this.scheduleFrameCommit(false, true, false);
     this.scheduleMatchSize();
     this.credentials = null;
     // SRV-11: typed values (Remember ticked) are kept, remembered ones refreshed, only now.
@@ -1187,39 +1426,163 @@ export class SessionController {
     if (this.thumbTimer) clearTimeout(this.thumbTimer);
     this.thumbTimer = setTimeout(() => {
       this.thumbTimer = null;
-      this.captureThumbnail();
+      this.scheduleIdleThumbnail();
     }, FIRST_THUMBNAIL_MS);
     this.publish();
   }
 
   // =====================================================================================
-  // Thumbnails, statistics, info
+  // SyncGovernor watchdog & Thumbnails, statistics, info
 
-  /** `onThumbnail`: a JPEG at most 320 px wide from `Display.flatten()`. Never throws. */
-  private captureThumbnail(): void {
-    const cb = this.opts?.onThumbnail;
-    const client = this.client;
-    if (!cb || !client) return;
+  private scheduleSyncAck(delayMs: number, live: () => boolean): void {
+    this.clearSyncAckTimer();
+    const waitMs = Math.max(0, Math.ceil(delayMs));
+    this.syncAckTimer = setTimeout(() => {
+      this.syncAckTimer = null;
+      if (!live() || this.pendingSyncAck === null) return;
+      const now = performance.now();
+      const ackTs = this.governor.pollDeferredAck(now);
+      if (ackTs !== null) {
+        const ack = this.pendingSyncAck;
+        this.pendingSyncAck = null;
+        this.lastSyncAckSentAt = now;
+        ack();
+        return;
+      }
+      const deadline = this.governor.nextAckDeadlineMs();
+      if (deadline !== null) {
+        this.scheduleSyncAck(Math.max(1, deadline - now), live);
+      }
+    }, waitMs);
+  }
+
+  private clearSyncAckTimer(): void {
+    if (this.syncAckTimer !== null) {
+      clearTimeout(this.syncAckTimer);
+      this.syncAckTimer = null;
+    }
+  }
+
+  private startGovernorWatchdog(live: () => boolean): void {
+    this.stopGovernorWatchdog();
+    this.governor.onInboundActivity(performance.now());
+    this.governorTimer = setInterval(() => {
+      if (!live()) return;
+      const now = performance.now();
+      this.echo.tick(now);
+      this.publish();
+      const res = this.governor.poll(now);
+      if (res.ackTimestamp !== null && this.pendingSyncAck !== null) {
+        this.clearSyncAckTimer();
+        const ack = this.pendingSyncAck;
+        this.pendingSyncAck = null;
+        this.lastSyncAckSentAt = now;
+        ack();
+      }
+      if (
+        res.shouldProbe &&
+        this.machine.phase.kind === 'connected' &&
+        this.tunnel?.isConnected()
+      ) {
+        this.probeSentAt = now;
+        this.tunnel.sendMessage('nop');
+      }
+      if (res.liveness === 'zombie' && this.machine.phase.kind === 'connected') {
+        this.log(
+          'warn',
+          'Proactive liveness probe timed out: zombie tunnel detected, reconnecting',
+        );
+        this.quietUntil = Date.now() + QUIET_RECONNECT_MS;
+        this.reconnect();
+      }
+    }, 250);
+  }
+
+  private stopGovernorWatchdog(): void {
+    this.clearSyncAckTimer();
+    if (this.governorTimer !== null) {
+      clearInterval(this.governorTimer);
+      this.governorTimer = null;
+    }
+  }
+
+  private scheduleIdleThumbnail(): void {
+    if (this.idleThumbHandle !== null || this.disposed) return;
     this.lastThumbAt = Date.now();
+    const run = () => {
+      this.idleThumbHandle = null;
+      this.idleThumbIsIdle = false;
+      if (!this.disposed && this.machine.phase.kind === 'connected') {
+        this.captureThumbnail();
+      }
+    };
+    const ric = (
+      globalThis as unknown as {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      }
+    ).requestIdleCallback;
+    if (typeof ric === 'function') {
+      this.idleThumbIsIdle = true;
+      this.idleThumbHandle = ric(run, { timeout: 1000 });
+    } else {
+      this.idleThumbIsIdle = false;
+      this.idleThumbHandle = setTimeout(run, 0);
+    }
+  }
+
+  private cancelIdleThumbnail(): void {
+    if (this.idleThumbHandle === null) return;
+    if (this.idleThumbIsIdle) {
+      const cic = (globalThis as unknown as { cancelIdleCallback?: (id: number) => void })
+        .cancelIdleCallback;
+      cic?.(this.idleThumbHandle as number);
+    } else {
+      clearTimeout(this.idleThumbHandle as ReturnType<typeof setTimeout>);
+    }
+    this.idleThumbHandle = null;
+    this.idleThumbIsIdle = false;
+  }
+
+  /** Fast-path JPEG snapshot using `default_layer.getCanvas()` when no child layers exist. */
+  private captureSnapshotUrl(maxWidth: number, quality: number): string | null {
+    const client = this.client;
+    if (!client) return null;
+    let src: HTMLCanvasElement | null = null;
+    let disposable = false;
     try {
-      const display = client.getDisplay();
-      if (display.getWidth() <= 0 || display.getHeight() <= 0) return;
-      const src = display.flatten();
-      if (src.width <= 0 || src.height <= 0) return;
-      const k = Math.min(1, THUMBNAIL_MAX_WIDTH / src.width);
+      const display = client.getDisplay() as unknown as DisplayLike;
+      const captured = captureDisplayCanvas(display);
+      if (!captured) return null;
+      src = captured.canvas;
+      disposable = captured.disposable;
+      const k = Math.min(1, maxWidth / src.width);
       const out = document.createElement('canvas');
       out.width = Math.max(1, Math.round(src.width * k));
       out.height = Math.max(1, Math.round(src.height * k));
       const ctx = out.getContext('2d');
-      if (!ctx) return;
+      if (!ctx) return null;
       ctx.fillStyle = '#000';
       ctx.fillRect(0, 0, out.width, out.height);
       ctx.drawImage(src, 0, 0, out.width, out.height);
-      const url = out.toDataURL('image/jpeg', 0.7);
-      if (url.startsWith('data:image/jpeg')) cb(url);
+      const url = out.toDataURL('image/jpeg', quality);
+      return url.startsWith('data:image/jpeg') ? url : null;
     } catch {
-      // Tainted or lost canvas: no thumbnail this time.
+      return null;
+    } finally {
+      if (src && disposable) {
+        src.width = 0;
+        src.height = 0;
+      }
     }
+  }
+
+  /** `onThumbnail`: a JPEG at most 320 px wide via fast-path canvas capture. Never throws. */
+  private captureThumbnail(): void {
+    const cb = this.opts?.onThumbnail;
+    if (!cb || !this.client) return;
+    this.lastThumbAt = Date.now();
+    const url = this.captureSnapshotUrl(THUMBNAIL_MAX_WIDTH, 0.7);
+    if (url) cb(url);
   }
 
   /** Count protocol traffic: wraps the tunnel's instruction handler and sender. */
@@ -1231,7 +1594,17 @@ export class SessionController {
     if (inner) {
       tunnel.oninstruction = (opcode, args) => {
         if (live()) {
+          const nowPerf = performance.now();
           this.lastRxAt = Date.now();
+          this.governor.onInboundActivity(nowPerf);
+          if (this.probeSentAt > 0) {
+            const probeRtt = nowPerf - this.probeSentAt;
+            this.probeSentAt = 0;
+            if (probeRtt >= 0 && probeRtt < 5000) {
+              const q = this.governor.onRttSample(probeRtt);
+              this.echo.setRtt(q.srttMs);
+            }
+          }
           stats.rxInstr++;
           stats.rxBytes += instructionLength(opcode, args);
         }
@@ -1289,6 +1662,15 @@ export class SessionController {
       tunnelState: tunnelStateName(t ? t.state : TunnelState.CLOSED),
       audioContext: this.audio.contextState(),
       online: isOnline(),
+      ...(() => {
+        const q = this.governor.getQuality();
+        return {
+          rttMs: q.srttMs,
+          jitterMs: q.jitterMs,
+          linkHealth: q.health,
+          liveness: q.liveness,
+        };
+      })(),
     };
   };
 
@@ -1326,6 +1708,13 @@ export class SessionController {
     this.thumbTimer = null;
     if (this.flingFrame !== null) cancelAnimationFrame(this.flingFrame);
     this.flingFrame = null;
+    if (this.renderFrame !== null) cancelAnimationFrame(this.renderFrame);
+    this.renderFrame = null;
+    this.renderViewportDirty = false;
+    this.renderCursorDirty = false;
+    this.renderLoupeDirty = false;
+    this.stopGovernorWatchdog();
+    this.cancelIdleThumbnail();
   }
 
   // =====================================================================================
@@ -1521,10 +1910,51 @@ export class SessionController {
   }
 
   private render(): void {
+    this.scheduleFrameCommit(true, true, this.loupeVisible);
+  }
+
+  /**
+   * Coalesces viewport CSS transform, cursor overlay transform, precision loupe blit, and
+   * pending `InputCoalescer` pure moves into a single animation-frame commit per VSync.
+   */
+  private scheduleFrameCommit(viewport: boolean, cursor: boolean, loupe: boolean): void {
+    if (viewport) this.renderViewportDirty = true;
+    if (cursor) this.renderCursorDirty = true;
+    if (loupe) this.renderLoupeDirty = true;
+    if (this.renderFrame !== null || this.disposed) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.commitFrame();
+      return;
+    }
+    this.renderFrame = requestAnimationFrame(() => {
+      this.renderFrame = null;
+      this.commitFrame();
+    });
+  }
+
+  private commitFrame(): void {
+    if (this.disposed) return;
     const els = this.els;
-    if (!els) return;
-    els.displayHost.style.transform = toCssTransform(this.viewport);
-    this.updateCursor();
+    const vpDirty = this.renderViewportDirty;
+    const curDirty = this.renderCursorDirty;
+    const loupeDirty = this.renderLoupeDirty;
+    this.renderViewportDirty = false;
+    this.renderCursorDirty = false;
+    this.renderLoupeDirty = false;
+
+    this.emitCoalesced(this.coalescer.flushTick());
+
+    if (els) {
+      if (vpDirty) {
+        els.displayHost.style.transform = toCssTransform(this.viewport);
+      }
+      if (curDirty || vpDirty) {
+        this.updateCursorNow();
+      }
+      if (loupeDirty || vpDirty) {
+        this.renderLoupeNow();
+      }
+    }
   }
 
   private readInsets(): Insets {
@@ -1551,6 +1981,11 @@ export class SessionController {
     // Hidden: the stage may be 0×0; re-fit when shown again (setActive).
     if (!els || this.disposed || !this.active) return;
     const rect = els.stage.getBoundingClientRect();
+    this.stageRect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+    if (this.surface) {
+      const sr = this.surface.getBoundingClientRect();
+      this.surfaceRect = { left: sr.left, top: sr.top, width: sr.width, height: sr.height };
+    }
     this.measured = { width: rect.width, height: rect.height };
     // Split layout: the stage is only the upper part of the session; the keyboard is
     // measured against the whole session (the chrome root covers it).
@@ -1747,8 +2182,21 @@ export class SessionController {
     );
   }
 
+  private setGesturePacing(active: boolean): void {
+    const now = performance.now();
+    const res = this.governor.setGestureActive(active, now);
+    if (res.action === 'ack_now' && this.pendingSyncAck !== null) {
+      this.clearSyncAckTimer();
+      const ack = this.pendingSyncAck;
+      this.pendingSyncAck = null;
+      this.lastSyncAckSentAt = now;
+      ack();
+    }
+  }
+
   private startFlingLoop(): void {
     if (this.flingFrame !== null) return;
+    this.setGesturePacing(true);
     this.flingLast = performance.now();
     const step = (now: number) => {
       this.flingFrame = null;
@@ -1756,9 +2204,16 @@ export class SessionController {
       const dt = Math.min(64, Math.max(0, now - this.flingLast));
       this.flingLast = now;
       this.viewport = stepFling(this.viewport, dt);
-      this.render();
-      if (isFlinging(this.viewport)) this.flingFrame = requestAnimationFrame(step);
-      else this.publish();
+      if (this.els) {
+        this.els.displayHost.style.transform = toCssTransform(this.viewport);
+        this.updateCursorNow();
+      }
+      if (isFlinging(this.viewport)) {
+        this.flingFrame = requestAnimationFrame(step);
+      } else {
+        this.setGesturePacing(false);
+        this.publish();
+      }
     };
     this.flingFrame = requestAnimationFrame(step);
   }
@@ -1797,26 +2252,38 @@ export class SessionController {
   }
 
   // =====================================================================================
-  // Cursor overlay (DSP-6)
+  // Cursor overlay (DSP-6) & Precision Optical Loupe
 
   private setCursorImage(canvas: HTMLCanvasElement | null, hx: number, hy: number): void {
     const el = this.els?.cursor;
     if (!el) return;
     // A fully transparent image means the remote hid its cursor (or sent an empty one).
-    this.cursorHidden = canvas !== null && isFullyTransparent(canvas);
+    const classified = classifyCursorCanvas(canvas, hx, hy);
+    this.cursorHidden = canvas !== null && classified.transparent;
+    this.cursorClass = classified.cursorClass;
+    this.pointer.setCursorClass(this.cursorClass);
+    if (this.cursorClass !== 'IBeam' && this.showTypePill) {
+      this.showTypePill = false;
+    }
     this.cursorCanvas = canvas;
     this.cursorHotspot = canvas ? { x: hx, y: hy } : { x: 0, y: 0 };
-    const img = el.querySelector<HTMLElement>('[data-cursor-image]');
+    const img = (this.cursorImageEl ??= el.querySelector<HTMLElement>('[data-cursor-image]'));
     if (img) img.replaceChildren(...(canvas ? [canvas] : []));
     this.updateCursor();
+    this.publish();
+  }
+
+  private updateCursor(): void {
+    this.scheduleFrameCommit(false, true, this.loupeVisible);
   }
 
   /**
    * DSP-6: the server image when it has one; the fallback arrow when there is none, or in
    * trackpad mode when the server image is fully transparent (the user must see where the
    * pointer is). In direct mode a transparent server cursor stays hidden.
+   * Uses cached child element refs and state diffing: zero `querySelector` per frame.
    */
-  private updateCursor(): void {
+  private updateCursorNow(): void {
     const els = this.els;
     if (!els) return;
     const vp = this.viewport;
@@ -1825,47 +2292,176 @@ export class SessionController {
     const trackpadLike = mode === 'trackpad' || this.surface !== null || this.pointerLocked;
     const showImage = this.cursorCanvas !== null && !this.cursorHidden;
     const showFallback = !showImage && (this.cursorCanvas === null || trackpadLike);
-    const img = els.cursor.querySelector<HTMLElement>('[data-cursor-image]');
-    const fallback = els.cursor.querySelector<HTMLElement>('[data-cursor-fallback]');
-    if (img) img.style.display = showImage ? 'block' : 'none';
-    if (fallback) fallback.style.display = showFallback ? 'block' : 'none';
+
+    const img = (this.cursorImageEl ??=
+      els.cursor.querySelector<HTMLElement>('[data-cursor-image]'));
+    const fallback = (this.cursorFallbackEl ??=
+      els.cursor.querySelector<HTMLElement>('[data-cursor-fallback]'));
+
+    if (img && this.cursorLastShowImage !== showImage) {
+      this.cursorLastShowImage = showImage;
+      img.style.display = showImage ? 'block' : 'none';
+    }
+    if (fallback && this.cursorLastShowFallback !== showFallback) {
+      this.cursorLastShowFallback = showFallback;
+      fallback.style.display = showFallback ? 'block' : 'none';
+    }
+
     const remotePoint = this.lastMouse ?? this.pointer.getPointer(vp);
     const s = remoteToScreen(vp, remotePoint);
     const k = cursorDrawScale(scaleOf(vp)) * (this.settings.largeCursor ? LARGE_CURSOR_SCALE : 1);
     const hx = showImage ? this.cursorHotspot.x : 0;
     const hy = showImage ? this.cursorHotspot.y : 0;
     els.cursor.style.transform = `translate3d(${s.x - hx * k}px, ${s.y - hy * k}px, 0) scale(${k})`;
-    els.cursor.dataset.mode = trackpadLike ? 'trackpad' : mode;
-    els.cursor.dataset.large = this.settings.largeCursor ? 'true' : 'false';
+
+    const nextMode = trackpadLike ? 'trackpad' : mode;
+    if (this.cursorLastMode !== nextMode) {
+      this.cursorLastMode = nextMode;
+      els.cursor.dataset.mode = nextMode;
+    }
+    const nextLarge = this.settings.largeCursor ? 'true' : 'false';
+    if (this.cursorLastLarge !== nextLarge) {
+      this.cursorLastLarge = nextLarge;
+      els.cursor.dataset.large = nextLarge;
+    }
     // `inherit`, not `visible`: a session hidden behind the app's other screens is
     // `visibility: hidden` on an ancestor, and an explicit `visible` would show through it.
-    els.cursor.style.visibility = connected && mode !== 'touch' ? 'inherit' : 'hidden';
+    const nextVis = connected && mode !== 'touch' ? 'inherit' : 'hidden';
+    if (this.cursorLastVisibility !== nextVis) {
+      this.cursorLastVisibility = nextVis;
+      els.cursor.style.visibility = nextVis;
+    }
+  }
+
+  /** Blits a 3x local crop of the already-decoded remote canvas into the precision loupe. */
+  private renderLoupeNow(): void {
+    const loupe = this.els?.loupe;
+    if (!loupe) return;
+    if (!this.loupeVisible || !this.client || this.viewport.remote.width <= 0) {
+      loupe.style.visibility = 'hidden';
+      return;
+    }
+    const remotePoint = this.lastMouse ?? this.pointer.getPointer(this.viewport);
+    const screenPoint = this.loupeAnchor ?? remoteToScreen(this.viewport, remotePoint);
+    const placement = computeTouchLens({
+      screenPoint,
+      remotePoint,
+      viewportScale: scaleOf(this.viewport),
+      remoteSize: this.viewport.remote,
+      screenSize: this.viewport.screen,
+      insets: this.viewport.insets,
+      keyboardInset: this.viewport.keyboardInset,
+    });
+    if (!placement) {
+      loupe.style.visibility = 'hidden';
+      return;
+    }
+    const dpr = devicePixelRatio();
+    const px = Math.round(placement.diameterPx * dpr);
+    if (loupe.width !== px) loupe.width = px;
+    if (loupe.height !== px) loupe.height = px;
+    loupe.style.width = `${placement.diameterPx}px`;
+    loupe.style.height = `${placement.diameterPx}px`;
+    loupe.style.transform = `translate3d(${placement.left}px, ${placement.top}px, 0)`;
+    loupe.style.visibility = 'inherit';
+
+    const ctx = loupe.getContext('2d');
+    if (!ctx) return;
+    let src: HTMLCanvasElement | null = null;
+    let disposable = false;
+    try {
+      const captured = captureDisplayCanvas(this.client.getDisplay() as unknown as DisplayLike);
+      if (!captured) return;
+      src = captured.canvas;
+      disposable = captured.disposable;
+      const { x, y, width, height } = placement.sourceRect;
+      ctx.clearRect(0, 0, px, px);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(src, x, y, width, height, 0, 0, px, px);
+      // Crisp crosshair at exact remote target pixel.
+      const cx = placement.crosshairX * px;
+      const cy = placement.crosshairY * px;
+      const arm = Math.round(8 * dpr);
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.75)';
+      ctx.lineWidth = Math.max(2, Math.round(2.5 * dpr));
+      ctx.beginPath();
+      ctx.moveTo(cx - arm, cy);
+      ctx.lineTo(cx + arm, cy);
+      ctx.moveTo(cx, cy - arm);
+      ctx.lineTo(cx, cy + arm);
+      ctx.stroke();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = Math.max(1, Math.round(1.25 * dpr));
+      ctx.beginPath();
+      ctx.moveTo(cx - arm, cy);
+      ctx.lineTo(cx + arm, cy);
+      ctx.moveTo(cx, cy - arm);
+      ctx.lineTo(cx, cy + arm);
+      ctx.stroke();
+    } catch {
+      // ignore tainted/lost canvas
+    } finally {
+      if (src && disposable) {
+        src.width = 0;
+        src.height = 0;
+      }
+    }
   }
 
   // =====================================================================================
   // Sending
 
+  /** Transmit coalesced mouse/key instructions onto the Guacamole client wire. */
+  private emitCoalesced(instructions: readonly CoalescedInstruction[]): void {
+    const client = this.inputClient();
+    if (!client || instructions.length === 0) return;
+    for (const inst of instructions) {
+      if (inst.opcode === 'mouse') {
+        client.sendMouseState(
+          new Guacamole.Mouse.State({
+            x: inst.x,
+            y: inst.y,
+            left: (inst.buttonMask & GUAC_MOUSE_MASK.LEFT) !== 0,
+            middle: (inst.buttonMask & GUAC_MOUSE_MASK.MIDDLE) !== 0,
+            right: (inst.buttonMask & GUAC_MOUSE_MASK.RIGHT) !== 0,
+            up: (inst.buttonMask & GUAC_MOUSE_MASK.WHEEL_UP) !== 0,
+            down: (inst.buttonMask & GUAC_MOUSE_MASK.WHEEL_DOWN) !== 0,
+          }),
+          false,
+        );
+      } else {
+        client.sendKeyEvent(inst.pressed ? 1 : 0, inst.keysym);
+      }
+    }
+  }
+
   /**
-   * Send mouse states. Runs of `withShift` states (horizontal wheel) are wrapped in a
-   * Shift press/release, unless Shift is already held (sticky lock or hardware key).
+   * Send mouse states through `InputCoalescer`: pure moves coalesce to 1 per VSync tick,
+   * while button/wheel edges flush any pending move first and transmit immediately.
+   * Runs of `withShift` states (horizontal wheel) are wrapped in a Shift press/release.
    */
   private sendMouse(states: readonly MouseState[]): void {
     if (states.length === 0) return;
     const client = this.inputClient();
     let shiftPressed = false;
+    let clickedLeft = false;
+    let hadClickOrEdge = false;
     const shiftHeld = () => {
       const held = new Set([...this.keys.heldKeysyms(), ...this.hw.held()]);
       return held.has(KEYSYM.Shift_L) || held.has(KEYSYM.Shift_R);
     };
     for (const s of states) {
       const prev = this.lastMouse;
+      const leftPressed = s.left && !(prev?.left ?? false);
       const newBits =
         s.up ||
         s.down ||
-        (s.left && !(prev?.left ?? false)) ||
+        leftPressed ||
         (s.middle && !(prev?.middle ?? false)) ||
         (s.right && !(prev?.right ?? false));
+      if (leftPressed) clickedLeft = true;
       if (newBits) {
+        hadClickOrEdge = true;
         // Text held by commit-on-word goes first; lazy hardware Ctrl/Alt apply to the
         // click / drag / wheel (Ctrl+click, Ctrl+wheel, Alt+drag).
         this.flushText(false, 'tap');
@@ -1873,17 +2469,38 @@ export class SessionController {
         if (mods.length > 0) this.sendKeyEvents(mods);
       }
       if (s.withShift && !shiftPressed && !shiftHeld()) {
-        client?.sendKeyEvent(1, KEYSYM.Shift_L);
+        this.emitCoalesced(this.coalescer.enqueueKey(KEYSYM.Shift_L, true));
         shiftPressed = true;
       } else if (!s.withShift && shiftPressed) {
-        client?.sendKeyEvent(0, KEYSYM.Shift_L);
+        this.emitCoalesced(this.coalescer.enqueueKey(KEYSYM.Shift_L, false));
         shiftPressed = false;
       }
-      if (client) client.sendMouseState(new Guacamole.Mouse.State(toGuacMouseTemplate(s)), false);
+      if (client) {
+        const mask = mouseButtonsToMask(s);
+        const out = this.coalescer.enqueueMouse(s.x, s.y, mask);
+        if (out.length > 0) this.emitCoalesced(out);
+      }
       this.lastMouse = s;
     }
-    if (shiftPressed) client?.sendKeyEvent(0, KEYSYM.Shift_L);
-    this.updateCursor();
+    if (shiftPressed) this.emitCoalesced(this.coalescer.enqueueKey(KEYSYM.Shift_L, false));
+
+    if (hadClickOrEdge) {
+      this.echo.onClick(performance.now());
+      this.publish();
+    }
+    if (clickedLeft) {
+      const offerPill =
+        this.settings.ibeamTypePill &&
+        this.cursorClass === 'IBeam' &&
+        !this.fieldFocused() &&
+        !this.settings.viewOnly;
+      if (this.showTypePill !== offerPill) {
+        this.showTypePill = offerPill;
+        this.publish();
+      }
+    }
+    // Single rAF commit flushes coalesced pure move + updates cursor/loupe once per frame.
+    this.scheduleFrameCommit(false, true, this.loupeVisible);
   }
 
   /** The client for remote input, or null in view-only mode (nothing is sent). */
@@ -1911,22 +2528,59 @@ export class SessionController {
 
   sendKeyEvents(events: readonly KeyEvent[]): void {
     const client = this.inputClient();
-    if (client) for (const e of events) client.sendKeyEvent(e.pressed ? 1 : 0, e.keysym);
+    if (client && events.length > 0) {
+      this.damageTracker.onKeyInput(performance.now());
+      for (const e of events) {
+        this.emitCoalesced(this.coalescer.enqueueKey(e.keysym, e.pressed));
+      }
+    }
     this.publish();
+  }
+
+  /** Normalize a KeyBar key name or X11 keysym for PredictiveEcho suppression/editing. */
+  private notifyEchoKeyBar(
+    name: string | number,
+    modsBefore: Record<Modifier, ModifierState>,
+  ): void {
+    const ctrl = modsBefore.Ctrl !== 'off';
+    const alt = modsBefore.Alt !== 'off' || modsBefore.AltGr !== 'off';
+    const meta = modsBefore.Super !== 'off';
+    let key: string;
+    if (name === 'Esc' || name === 'Escape' || name === KEYSYM.Escape) key = 'Escape';
+    else if (name === 'Tab' || name === KEYSYM.Tab) key = 'Tab';
+    else if (name === 'Enter' || name === 'Return' || name === KEYSYM.Return) key = 'Enter';
+    else if (name === 'Backspace' || name === 'BackSpace' || name === KEYSYM.BackSpace) {
+      key = 'Backspace';
+    } else if (name === 'Ctrl' || name === 'Control') key = 'Control';
+    else if (name === 'Alt' || name === 'AltGr') key = 'Alt';
+    else if (name === 'Super' || name === 'Meta' || name === 'Win') key = 'Meta';
+    else key = typeof name === 'string' ? name : '';
+    this.echo.onKey(performance.now(), key, { ctrl, alt, meta });
   }
 
   /** Key bar / named key with sticky modifiers applied. */
   pressKey(name: string | number): void {
     this.flushText();
+    const modsBefore = this.keys.modifiers();
+    this.notifyEchoKeyBar(name, modsBefore);
     this.sendKeyEvents(this.keys.pressKey(name));
   }
 
   tapModifier(mod: Modifier): void {
+    if (mod !== 'Shift') {
+      const key = mod === 'Ctrl' ? 'Control' : mod === 'Super' ? 'Meta' : 'Alt';
+      this.echo.onKey(performance.now(), key, {
+        ctrl: mod === 'Ctrl',
+        alt: mod === 'Alt' || mod === 'AltGr',
+        meta: mod === 'Super',
+      });
+    }
     this.sendKeyEvents(this.keys.tapModifier(mod));
   }
 
   runCombo(combo: Combo): void {
     this.flushText();
+    this.echo.onKey(performance.now(), 'Escape', { ctrl: true });
     this.sendKeyEvents(this.keys.runCombo(combo));
   }
 
@@ -1938,6 +2592,8 @@ export class SessionController {
   runComboSteps(steps: readonly ComboStep[]): void {
     this.flushText();
     this.cancelCombo();
+    this.echo.onKey(performance.now(), 'Escape', { ctrl: true });
+    this.publish();
     const phases = comboSchedule(steps, this.keys.heldKeysyms());
     const run = (i: number) => {
       this.comboTimer = null;
@@ -2025,6 +2681,10 @@ export class SessionController {
   private applyPointerOutput(out: PointerOutput): void {
     this.sendMouse(out.mouse);
     if (out.viewport.length > 0) {
+      const userMovedView = out.viewport.some(
+        (c) => c.type === 'pan' || c.type === 'zoom' || c.type === 'fling',
+      );
+      if (userMovedView) this.damageTracker.onUserPan(performance.now());
       this.viewport = applyViewportCommands(this.viewport, out.viewport);
       this.render();
       if (isFlinging(this.viewport)) this.startFlingLoop();
@@ -2036,6 +2696,37 @@ export class SessionController {
   private handleGestures(gestures: readonly Gesture[], fromSurface = false): void {
     for (const g of gestures) {
       if (g.type === 'pending-tap' && g.phase === 'start') this.flushBeforeClick();
+      // SyncGovernor gesture-burst pacing: pace ACKs while pinching/panning, flush on settle.
+      if (
+        g.type === 'pinch' ||
+        (g.type === 'two-finger-pan' && this.settings.twoFingerDrag === 'pan')
+      ) {
+        if (g.phase === 'start') this.setGesturePacing(true);
+        else if (g.phase === 'end' && !isFlinging(this.viewport)) this.setGesturePacing(false);
+      }
+      // 3x Precision Optical Loupe: activates during long-press / drag when enabled in Settings.
+      if (!fromSurface && this.settings.precisionLoupe) {
+        if (
+          (g.type === 'long-press' && g.phase === 'start') ||
+          (g.type === 'long-press-drag' && g.phase !== 'end')
+        ) {
+          this.loupeAnchor = { x: g.x, y: g.y };
+          if (!this.loupeVisible) {
+            this.loupeVisible = true;
+            this.publish();
+          }
+          this.scheduleFrameCommit(false, false, true);
+        } else if (
+          (g.type === 'long-press' || g.type === 'long-press-drag') &&
+          g.phase === 'end' &&
+          this.loupeVisible
+        ) {
+          this.loupeVisible = false;
+          this.loupeAnchor = null;
+          this.scheduleFrameCommit(false, false, true);
+          this.publish();
+        }
+      }
       if (fromSurface) {
         // The trackpad surface does not zoom the display (its coordinates are not the
         // display's).
@@ -2127,6 +2818,7 @@ export class SessionController {
   showKeyboard(): void {
     const field = this.els?.field;
     if (!field) return;
+    this.showTypePill = false;
     // Re-focusing an already focused field (keyboard dismissed with the system back key)
     // does not raise the keyboard again; blur first.
     if (document.activeElement === field) field.blur();
@@ -2186,14 +2878,40 @@ export class SessionController {
     }
     // A sticky modifier turns the text into a shortcut (Ctrl+A): what the field holds no
     // longer mirrors the remote.
+    // Capture sticky modifier states BEFORE `textInputKeyEvents` disarms one-shot modifiers.
+    const modsBefore = this.keys.modifiers();
     const chord =
       keepContext &&
       (update.text !== '' || update.backspaces > 0) &&
-      Object.values(this.keys.modifiers()).some((m) => m !== 'off');
+      Object.values(modsBefore).some((m) => m !== 'off');
     const events = textInputKeyEvents(update, this.keys);
     this.baseline = update.baseline;
     if (update.reset) field.value = update.baseline;
     if (update.reset || !composing) caretToEnd(field);
+    if (
+      this.settings.predictiveEcho &&
+      !composing &&
+      (update.text !== '' || update.backspaces > 0)
+    ) {
+      const now = performance.now();
+      const hasCtrlAltMeta =
+        modsBefore.Ctrl !== 'off' ||
+        modsBefore.Alt !== 'off' ||
+        modsBefore.AltGr !== 'off' ||
+        modsBefore.Super !== 'off';
+      if (hasCtrlAltMeta) {
+        this.echo.onKey(now, 'Control', {
+          ctrl: modsBefore.Ctrl !== 'off',
+          alt: modsBefore.Alt !== 'off' || modsBefore.AltGr !== 'off',
+          meta: modsBefore.Super !== 'off',
+        });
+      } else {
+        for (let i = 0; i < update.backspaces; i++) this.echo.onKey(now, 'Backspace');
+        for (const ch of update.text) {
+          this.echo.onKey(now, ch === '\n' || ch === '\r' ? 'Enter' : ch);
+        }
+      }
+    }
     this.sendKeyEvents(events);
     if (chord && !composing) this.resetField('key');
   }
@@ -2301,10 +3019,13 @@ export class SessionController {
     if (!els) return;
     const layer = els.gestureLayer;
 
-    // ---- Pointer events on the gesture layer
+    // ---- Pointer events on the gesture layer (uses cached stageRect: zero layout thrash)
     const localPoint = (e: PointerEvent | WheelEvent) => {
-      const r = els.stage.getBoundingClientRect();
-      return { x: e.clientX - r.left, y: e.clientY - r.top };
+      if (this.stageRect === null) {
+        const r = els.stage.getBoundingClientRect();
+        this.stageRect = { left: r.left, top: r.top, width: r.width, height: r.height };
+      }
+      return { x: e.clientX - this.stageRect.left, y: e.clientY - this.stageRect.top };
     };
     const pointerHandler = (type: 'down' | 'move' | 'up' | 'cancel') => (e: PointerEvent) => {
       // Keep focus on the hidden field and stop browser gestures/selection.
@@ -2557,6 +3278,7 @@ export class SessionController {
   }
 
   private hardwareKey(e: KeyboardEvent, type: 'down' | 'up', fieldFocused: boolean): void {
+    const modsBefore = this.keys.modifiers();
     const r = this.hw.handle(
       {
         ...pickKey(e),
@@ -2580,6 +3302,13 @@ export class SessionController {
     if (r.events.length === 0) return;
     // A modifier alone (Shift for a capital) keeps the sentence the keyboard works with.
     if (type === 'down' && !r.toField) this.flushText(isModifierKey(e.key), 'hardware');
+    if (type === 'down' && this.settings.predictiveEcho) {
+      this.echo.onKey(performance.now(), e.key, {
+        ctrl: e.ctrlKey || modsBefore.Ctrl !== 'off',
+        alt: e.altKey || modsBefore.Alt !== 'off' || modsBefore.AltGr !== 'off',
+        meta: e.metaKey || modsBefore.Super !== 'off',
+      });
+    }
     this.sendKeyEvents(this.hwOut(r.events));
   }
 
@@ -2671,8 +3400,19 @@ export class SessionController {
     for (const c of this.surfaceCleanups.splice(0)) c();
     this.handleGestures(this.surfaceRecognizer.reset(performance.now()), true);
     this.surface = el;
+    this.surfaceRect = null;
     this.updateCursor();
     if (!el) return;
+    const refreshSurfaceRect = () => {
+      const r = el.getBoundingClientRect();
+      this.surfaceRect = { left: r.left, top: r.top, width: r.width, height: r.height };
+    };
+    refreshSurfaceRect();
+    if (typeof ResizeObserver === 'function') {
+      const sro = new ResizeObserver(refreshSurfaceRect);
+      sro.observe(el);
+      this.surfaceCleanups.push(() => sro.disconnect());
+    }
     const handler = (type: 'down' | 'move' | 'up' | 'cancel') => (e: PointerEvent) => {
       if (e.cancelable) e.preventDefault();
       if (!this.active) return;
@@ -2683,7 +3423,8 @@ export class SessionController {
           // ignore
         }
       }
-      const r = el.getBoundingClientRect();
+      if (this.surfaceRect === null) refreshSurfaceRect();
+      const r = this.surfaceRect ?? { left: 0, top: 0 };
       const p = { x: e.clientX - r.left, y: e.clientY - r.top };
       const kind = pointerKind(e.pointerType);
       if (kind === 'mouse') {
@@ -2795,16 +3536,31 @@ function caretToEnd(field: HTMLTextAreaElement): void {
   }
 }
 
-/** Whether every pixel of the cursor image is transparent (remote hid its cursor). */
-function isFullyTransparent(canvas: HTMLCanvasElement): boolean {
+/** Classify the remote cursor bitmap and detect fully transparent (hidden) cursors in one pass. */
+function classifyCursorCanvas(
+  canvas: HTMLCanvasElement | null,
+  hx: number,
+  hy: number,
+): { readonly transparent: boolean; readonly cursorClass: CursorClass } {
+  if (!canvas || canvas.width === 0 || canvas.height === 0) {
+    return { transparent: true, cursorClass: 'Unknown' };
+  }
   try {
     const ctx = canvas.getContext('2d');
-    if (!ctx || canvas.width === 0 || canvas.height === 0) return true;
+    if (!ctx) return { transparent: true, cursorClass: 'Unknown' };
     const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-    for (let i = 3; i < data.length; i += 4) if ((data[i] ?? 0) !== 0) return false;
-    return true;
+    let transparent = true;
+    for (let i = 3; i < data.length; i += 4) {
+      if ((data[i] ?? 0) !== 0) {
+        transparent = false;
+        break;
+      }
+    }
+    if (transparent) return { transparent: true, cursorClass: 'Unknown' };
+    const cls = classifyRgbaBitmap(data, canvas.width, canvas.height, hx, hy);
+    return { transparent: false, cursorClass: cls.cursorClass };
   } catch {
-    return false;
+    return { transparent: false, cursorClass: 'Unknown' };
   }
 }
 

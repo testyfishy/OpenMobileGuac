@@ -30,6 +30,10 @@ public:
         VoiceTrailingSpace,
         VoiceLiveDraft,
         VoiceTwoPass,
+        MagneticPrecision,
+        PrecisionLoupe,
+        SmartFollow,
+        PredictiveEcho,
     };
 
     VisualToggleCard(

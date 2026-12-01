@@ -268,6 +268,20 @@ TrackpadWidget::TrackpadWidget(QWidget* parent, bool compact)
         makeHoldButton(compact ? QStringLiteral("Mid") : QStringLiteral("Middle"), 2),
         compact ? 2 : 1);
     btnRow1->addWidget(makeHoldButton(QStringLiteral("Right"), 4), 3);
+
+    loupeButton_ = new QPushButton(QStringLiteral("🔍"), this);
+    loupeButton_->setObjectName(QStringLiteral("trackpadLoupeButton"));
+    loupeButton_->setToolTip(QStringLiteral("Toggle 3x Precision Loupe"));
+    loupeButton_->setFocusPolicy(Qt::NoFocus);
+    loupeButton_->setCheckable(true);
+    loupeButton_->setMinimumWidth(0);
+    loupeButton_->setMinimumHeight(primaryHeight);
+    loupeButton_->setStyleSheet(primaryFontStyle);
+    connect(loupeButton_, &QPushButton::toggled, this, [this](bool checked) {
+        HapticFeedback::instance().trigger(HapticStrength::Light);
+        setLoupeActive(checked);
+    });
+    btnRow1->addWidget(loupeButton_, compact ? 2 : 1);
     root->addLayout(btnRow1);
 
     // Optional auxiliary bar (Scroll buttons and/or Speed slider — hidden by default,
@@ -371,6 +385,24 @@ void TrackpadWidget::setDragLocked(bool locked)
     emit mouseButtonChanged(1, dragLocked_);
 }
 
+void TrackpadWidget::setCursorClass(CursorClassifier::CursorClass cursorClass) noexcept
+{
+    cursorClass_ = cursorClass;
+}
+
+void TrackpadWidget::setLoupeActive(bool active)
+{
+    if (loupeActive_ == active) {
+        return;
+    }
+    loupeActive_ = active;
+    if (loupeButton_ != nullptr && loupeButton_->isChecked() != active) {
+        const QSignalBlocker blocker(loupeButton_);
+        loupeButton_->setChecked(active);
+    }
+    emit loupeToggled(loupeActive_);
+}
+
 bool TrackpadWidget::isSpeedBarVisible() const noexcept
 {
     return settings_.showSpeedBar;
@@ -407,12 +439,17 @@ void TrackpadWidget::syncAuxBarVisibility()
 
 QPointF TrackpadWidget::scaleRelativeDelta(const QPointF& rawDelta) const noexcept
 {
-    if (!settings_.pointerAcceleration) {
-        return QPointF(rawDelta.x() * settings_.sensitivity, rawDelta.y() * settings_.sensitivity);
-    }
     const qreal dist = std::hypot(rawDelta.x(), rawDelta.y());
+    const qreal magnetic = settings_.magneticPrecision
+        ? static_cast<qreal>(CursorClassifier::magneticGain(cursorClass_, static_cast<double>(dist)))
+        : 1.0;
+
+    if (!settings_.pointerAcceleration) {
+        const qreal factor = settings_.sensitivity * magnetic;
+        return QPointF(rawDelta.x() * factor, rawDelta.y() * factor);
+    }
     const qreal accel = 1.0 + std::min(1.5, dist / 24.0);
-    const qreal factor = settings_.sensitivity * accel;
+    const qreal factor = settings_.sensitivity * accel * magnetic;
     return QPointF(rawDelta.x() * factor, rawDelta.y() * factor);
 }
 

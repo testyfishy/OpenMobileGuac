@@ -9,7 +9,7 @@ namespace duoguac {
 bool GuacDisplay::Frame::isReady() const
 {
     for (const Task& task : tasks) {
-        if (task.blocked && task.blocked->load()) {
+        if (task.blocked && task.blocked->load(std::memory_order_acquire)) {
             return false;
         }
     }
@@ -53,6 +53,58 @@ const GuacLayer* GuacDisplay::layer(int index) const
     return (it != layers_.end()) ? it->second.get() : nullptr;
 }
 
+QPoint GuacDisplay::mapLayerOriginToRoot(int layerIndex) const
+{
+    if (layerIndex <= 0) {
+        return {0, 0};
+    }
+    QPoint offset(0, 0);
+    int cur = layerIndex;
+    int guard = 0;
+    while (cur > 0 && guard < 64) {
+        const GuacLayer* l = layer(cur);
+        if (l == nullptr) {
+            break;
+        }
+        offset += QPoint(l->x, l->y);
+        if (l->parentIndex < 0 || l->parentIndex == cur) {
+            break;
+        }
+        cur = l->parentIndex;
+        ++guard;
+    }
+    return offset;
+}
+
+void GuacDisplay::markLayerDamage(int layerIndex, const QRect& localRect)
+{
+    if (layerIndex < 0 || localRect.width() <= 0 || localRect.height() <= 0) {
+        return;
+    }
+
+    const QPoint origin = mapLayerOriginToRoot(layerIndex);
+    QRect mapped = localRect.translated(origin);
+    if (!displaySize_.isEmpty()) {
+        mapped = mapped.intersected(QRect(QPoint(0, 0), displaySize_));
+    }
+    if (mapped.width() <= 0 || mapped.height() <= 0) {
+        return;
+    }
+
+    currentFrameDamageRects_.append(mapped);
+    dirtyCompositeRegion_ += mapped;
+    compositeDirty_ = true;
+}
+
+void GuacDisplay::markFullCompositeDirty()
+{
+    compositeDirty_ = true;
+    fullCompositeDirty_ = true;
+    if (!displaySize_.isEmpty()) {
+        dirtyCompositeRegion_ = QRegion(QRect(QPoint(0, 0), displaySize_));
+    }
+}
+
 void GuacDisplay::scheduleTask(
     std::function<void()> run,
     std::shared_ptr<std::atomic<bool>> blocked)
@@ -74,7 +126,7 @@ void GuacDisplay::flush(qint64 timestamp, int logicalFrames, std::function<void(
     frame.callback = std::move(onFlushed);
     pendingTasks_.clear();
 
-    pendingFrames_.append(std::move(frame));
+    pendingFrames_.push_back(std::move(frame));
     syncFlush();
 }
 
@@ -90,13 +142,14 @@ void GuacDisplay::syncFlush()
     flushing_ = true;
 
     const uint64_t gen = resetGen_;
-    while (!pendingFrames_.isEmpty() && resetGen_ == gen) {
-        if (!pendingFrames_.constFirst().isReady()) {
+    while (!pendingFrames_.empty() && resetGen_ == gen) {
+        if (!pendingFrames_.front().isReady()) {
             break;
         }
 
-        Frame frame = std::move(pendingFrames_.first());
-        pendingFrames_.removeFirst();
+        Frame frame = std::move(pendingFrames_.front());
+        pendingFrames_.pop_front();
+        currentFrameDamageRects_.clear();
 
         for (const Task& task : frame.tasks) {
             if (resetGen_ != gen) {
@@ -111,12 +164,18 @@ void GuacDisplay::syncFlush()
             break;
         }
 
+        lastFrameDamageRects_ = currentFrameDamageRects_;
+        if (compositeDirty_) {
+            ++compositeRevision_;
+        }
+
         if (frame.callback) {
             frame.callback();
         }
         if (resetGen_ != gen) {
             break;
         }
+        emit frameReadyWithDamage(frame.timestamp, lastFrameDamageRects_);
         emit frameReady(frame.timestamp);
     }
 }
@@ -126,6 +185,7 @@ void GuacDisplay::cancelPending()
     ++resetGen_;
     pendingTasks_.clear();
     pendingFrames_.clear();
+    currentFrameDamageRects_.clear();
 }
 
 void GuacDisplay::reset()
@@ -138,6 +198,13 @@ void GuacDisplay::reset()
     cursorHotspot_ = QPoint();
     cursorPos_ = QPoint();
     cursorVisible_ = false;
+    cursorClassification_ = {};
+    lastFrameDamageRects_.clear();
+    cachedComposite_ = QImage();
+    compositeDirty_ = true;
+    fullCompositeDirty_ = true;
+    dirtyCompositeRegion_ = QRegion();
+    compositeRevision_ = 0;
     ensureLayer(0);
 }
 
@@ -150,8 +217,11 @@ void GuacDisplay::resizeLayer(int layerIndex, int width, int height)
             const QSize nextSize(target.width(), target.height());
             if (displaySize_ != nextSize) {
                 displaySize_ = nextSize;
+                markFullCompositeDirty();
                 emit resized(displaySize_);
             }
+        } else if (layerIndex > 0) {
+            markFullCompositeDirty();
         }
     });
 }
@@ -173,7 +243,11 @@ void GuacDisplay::setMiterLimit(int layerIndex, qreal limit)
 void GuacDisplay::drawImage(int layerIndex, int x, int y, const QImage& img)
 {
     scheduleTask([this, layerIndex, x, y, img]() {
+        if (img.isNull()) {
+            return;
+        }
         ensureLayer(layerIndex).drawImage(x, y, img);
+        markLayerDamage(layerIndex, QRect(x, y, img.width(), img.height()));
     });
 }
 
@@ -188,6 +262,7 @@ void GuacDisplay::drawImageAsync(
         [this, layerIndex, x, y, decodedImage]() {
             if (decodedImage && !decodedImage->isNull()) {
                 ensureLayer(layerIndex).drawImage(x, y, *decodedImage);
+                markLayerDamage(layerIndex, QRect(x, y, decodedImage->width(), decodedImage->height()));
             }
         },
         std::move(blockedFlag));
@@ -207,6 +282,7 @@ void GuacDisplay::copy(
         GuacLayer& src = ensureLayer(srcLayerIndex);
         GuacLayer& dst = ensureLayer(dstLayerIndex);
         dst.copy(src, srcX, srcY, srcW, srcH, dstX, dstY);
+        markLayerDamage(dstLayerIndex, QRect(dstX, dstY, srcW, srcH));
     });
 }
 
@@ -224,6 +300,7 @@ void GuacDisplay::put(
         GuacLayer& src = ensureLayer(srcLayerIndex);
         GuacLayer& dst = ensureLayer(dstLayerIndex);
         dst.put(src, srcX, srcY, srcW, srcH, dstX, dstY);
+        markLayerDamage(dstLayerIndex, QRect(dstX, dstY, srcW, srcH));
     });
 }
 
@@ -243,6 +320,7 @@ void GuacDisplay::transfer(
             GuacLayer& src = ensureLayer(srcLayerIndex);
             GuacLayer& dst = ensureLayer(dstLayerIndex);
             dst.transfer(src, srcX, srcY, srcW, srcH, dstX, dstY, functionIndex);
+            markLayerDamage(dstLayerIndex, QRect(dstX, dstY, srcW, srcH));
         });
 }
 
@@ -320,14 +398,20 @@ void GuacDisplay::strokeColor(
     int a)
 {
     scheduleTask([this, layerIndex, capIndex, joinIndex, thickness, r, g, b, a]() {
-        ensureLayer(layerIndex).strokeColor(capIndex, joinIndex, thickness, r, g, b, a);
+        GuacLayer& target = ensureLayer(layerIndex);
+        const QRect bounds = target.currentPathBoundingRect(thickness * 0.5 + 1.0);
+        target.strokeColor(capIndex, joinIndex, thickness, r, g, b, a);
+        markLayerDamage(layerIndex, bounds);
     });
 }
 
 void GuacDisplay::fillColor(int layerIndex, int r, int g, int b, int a)
 {
     scheduleTask([this, layerIndex, r, g, b, a]() {
-        ensureLayer(layerIndex).fillColor(r, g, b, a);
+        GuacLayer& target = ensureLayer(layerIndex);
+        const QRect bounds = target.currentPathBoundingRect();
+        target.fillColor(r, g, b, a);
+        markLayerDamage(layerIndex, bounds);
     });
 }
 
@@ -341,7 +425,9 @@ void GuacDisplay::strokeLayer(
     scheduleTask([this, layerIndex, capIndex, joinIndex, thickness, srcLayerIndex]() {
         GuacLayer& dst = ensureLayer(layerIndex);
         GuacLayer& src = ensureLayer(srcLayerIndex);
+        const QRect bounds = dst.currentPathBoundingRect(thickness * 0.5 + 1.0);
         dst.strokeLayer(capIndex, joinIndex, thickness, src);
+        markLayerDamage(layerIndex, bounds);
     });
 }
 
@@ -350,7 +436,9 @@ void GuacDisplay::fillLayer(int layerIndex, int srcLayerIndex)
     scheduleTask([this, layerIndex, srcLayerIndex]() {
         GuacLayer& dst = ensureLayer(layerIndex);
         GuacLayer& src = ensureLayer(srcLayerIndex);
+        const QRect bounds = dst.currentPathBoundingRect();
         dst.fillLayer(src);
+        markLayerDamage(layerIndex, bounds);
     });
 }
 
@@ -397,10 +485,19 @@ void GuacDisplay::moveLayer(int layerIndex, int parentIndex, int x, int y, int z
     scheduleTask([this, layerIndex, parentIndex, x, y, z]() {
         ensureLayer(parentIndex);
         GuacLayer& target = ensureLayer(layerIndex);
+        const QRect oldBounds(mapLayerOriginToRoot(layerIndex), target.size());
         target.parentIndex = parentIndex;
         target.x = x;
         target.y = y;
         target.z = z;
+        const QRect newBounds(mapLayerOriginToRoot(layerIndex), target.size());
+        if (!oldBounds.isEmpty()) {
+            dirtyCompositeRegion_ += oldBounds;
+        }
+        if (!newBounds.isEmpty()) {
+            dirtyCompositeRegion_ += newBounds;
+        }
+        compositeDirty_ = true;
     });
 }
 
@@ -410,7 +507,20 @@ void GuacDisplay::shadeLayer(int layerIndex, int alpha)
         return;
     }
     scheduleTask([this, layerIndex, alpha]() {
-        ensureLayer(layerIndex).alpha = std::clamp(alpha, 0, 255);
+        GuacLayer& target = ensureLayer(layerIndex);
+        const int clamped = std::clamp(alpha, 0, 255);
+        if (target.alpha != clamped) {
+            target.alpha = clamped;
+            if (layerIndex == 0) {
+                markFullCompositeDirty();
+            } else {
+                const QRect bounds(mapLayerOriginToRoot(layerIndex), target.size());
+                if (!bounds.isEmpty()) {
+                    dirtyCompositeRegion_ += bounds;
+                }
+                compositeDirty_ = true;
+            }
+        }
     });
 }
 
@@ -421,6 +531,7 @@ void GuacDisplay::distortLayer(int layerIndex, qreal a, qreal b, qreal c, qreal 
     }
     scheduleTask([this, layerIndex, a, b, c, d, e, f]() {
         ensureLayer(layerIndex).distortTransform = QTransform(a, b, c, d, e, f);
+        markFullCompositeDirty();
     });
 }
 
@@ -430,6 +541,15 @@ void GuacDisplay::disposeLayer(int layerIndex)
         return;
     }
     scheduleTask([this, layerIndex]() {
+        if (layerIndex > 0) {
+            if (const GuacLayer* l = layer(layerIndex)) {
+                const QRect bounds(mapLayerOriginToRoot(layerIndex), l->size());
+                if (!bounds.isEmpty()) {
+                    dirtyCompositeRegion_ += bounds;
+                }
+                compositeDirty_ = true;
+            }
+        }
         layers_.erase(layerIndex);
     });
 }
@@ -451,7 +571,10 @@ void GuacDisplay::setCursor(
             cursorLayer_.setChannelMask(0xC);
             cursorLayer_.copy(*src, srcX, srcY, srcW, srcH, 0, 0);
         }
-        emit cursorChanged(cursorLayer_.toImage(), cursorHotspot_);
+        const QImage sprite = cursorLayer_.toImage();
+        cursorClassification_ = CursorClassifier::classifyImage(sprite, hotspotX, hotspotY);
+        emit cursorChanged(sprite, cursorHotspot_);
+        emit cursorClassified(cursorClassification_.cursorClass, cursorClassification_.confidence);
     });
 }
 
@@ -462,7 +585,11 @@ void GuacDisplay::showCursor(bool shown)
 
 void GuacDisplay::moveCursor(int x, int y)
 {
-    cursorPos_ = QPoint(x, y);
+    const QPoint next(x, y);
+    if (cursorPos_ == next) {
+        return;
+    }
+    cursorPos_ = next;
     emit cursorMoved(cursorPos_);
 }
 
@@ -471,6 +598,12 @@ QImage GuacDisplay::renderComposite() const
     const GuacLayer* root = layer(0);
     if (root == nullptr || root->width() <= 0 || root->height() <= 0) {
         return {};
+    }
+
+    if (!compositeDirty_ && !cachedComposite_.isNull()
+        && cachedComposite_.width() == root->width()
+        && cachedComposite_.height() == root->height()) {
+        return cachedComposite_;
     }
 
     bool hasVisibleChildren = false;
@@ -482,19 +615,58 @@ QImage GuacDisplay::renderComposite() const
     }
 
     if (!hasVisibleChildren) {
-        return root->toImage();
+        cachedComposite_ = root->toImage();
+        compositeDirty_ = false;
+        fullCompositeDirty_ = false;
+        dirtyCompositeRegion_ = QRegion();
+        return cachedComposite_;
     }
 
-    QImage output(root->width(), root->height(), QImage::Format_ARGB32_Premultiplied);
-    if (output.isNull()) {
-        return {};
-    }
-    output.fill(Qt::transparent);
+    const bool needFullRebuild = fullCompositeDirty_
+        || cachedComposite_.isNull()
+        || cachedComposite_.width() != root->width()
+        || cachedComposite_.height() != root->height()
+        || cachedComposite_.format() != QImage::Format_ARGB32_Premultiplied
+        || dirtyCompositeRegion_.isEmpty();
 
-    QPainter painter(&output);
-    QSet<int> visited;
-    compositeLayerRecursive(painter, *root, 0, 1.0, visited, 0);
-    return output;
+    if (needFullRebuild) {
+        if (cachedComposite_.width() != root->width()
+            || cachedComposite_.height() != root->height()
+            || cachedComposite_.format() != QImage::Format_ARGB32_Premultiplied
+            || !cachedComposite_.isDetached()) {
+            cachedComposite_ = QImage(root->width(), root->height(), QImage::Format_ARGB32_Premultiplied);
+        }
+        if (cachedComposite_.isNull()) {
+            return {};
+        }
+        cachedComposite_.fill(Qt::transparent);
+
+        QPainter painter(&cachedComposite_);
+        QSet<int> visited;
+        compositeLayerRecursive(painter, *root, 0, 1.0, visited, 0, nullptr);
+    } else {
+        if (!cachedComposite_.isDetached()) {
+            cachedComposite_.detach();
+        }
+        const QRegion clipped = dirtyCompositeRegion_.intersected(QRect(0, 0, root->width(), root->height()));
+        if (!clipped.isEmpty()) {
+            const QRect clipBounds = clipped.boundingRect();
+            QPainter painter(&cachedComposite_);
+            painter.setClipRegion(clipped);
+            painter.setCompositionMode(QPainter::CompositionMode_Source);
+            for (const QRect& r : clipped) {
+                painter.fillRect(r, Qt::transparent);
+            }
+            painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+            QSet<int> visited;
+            compositeLayerRecursive(painter, *root, 0, 1.0, visited, 0, &clipBounds);
+        }
+    }
+
+    compositeDirty_ = false;
+    fullCompositeDirty_ = false;
+    dirtyCompositeRegion_ = QRegion();
+    return cachedComposite_;
 }
 
 void GuacDisplay::compositeLayerRecursive(
@@ -503,7 +675,8 @@ void GuacDisplay::compositeLayerRecursive(
     int currentIndex,
     qreal inheritedAlpha,
     QSet<int>& visited,
-    int depth) const
+    int depth,
+    const QRect* clipBounds) const
 {
     if (depth > 64 || visited.contains(currentIndex)) {
         return;
@@ -527,7 +700,14 @@ void GuacDisplay::compositeLayerRecursive(
         const QImage img = current.toImage();
         if (!img.isNull()) {
             painter.setOpacity(effectiveAlpha);
-            painter.drawImage(0, 0, img);
+            if (clipBounds != nullptr && currentIndex == 0 && current.distortTransform.isIdentity()) {
+                const QRect srcRect = clipBounds->intersected(img.rect());
+                if (!srcRect.isEmpty()) {
+                    painter.drawImage(srcRect.topLeft(), img, srcRect);
+                }
+            } else {
+                painter.drawImage(0, 0, img);
+            }
         }
     }
 
@@ -550,7 +730,7 @@ void GuacDisplay::compositeLayerRecursive(
     });
 
     for (const ChildEntry& child : children) {
-        compositeLayerRecursive(painter, *child.ptr, child.index, effectiveAlpha, visited, depth + 1);
+        compositeLayerRecursive(painter, *child.ptr, child.index, effectiveAlpha, visited, depth + 1, clipBounds);
     }
 
     painter.restore();

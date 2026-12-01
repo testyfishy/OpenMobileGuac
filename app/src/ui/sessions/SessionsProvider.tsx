@@ -50,6 +50,7 @@ import {
   type OpenSession,
 } from './sessionModel.ts';
 import { SessionsContext, type SessionsApi } from './SessionsContext.ts';
+import { CanvasHibernationCoordinator, type HibernatableSession } from './CanvasHibernation.ts';
 import { askInUseToStore, decideTap, liveInAppCount, planInUse, type InUsePlan } from './inUse.ts';
 import { IN_USE_CHECK_TIMEOUT_MS, checkServerUse } from './inUseCheck.ts';
 
@@ -122,6 +123,29 @@ export function SessionsProvider({ children }: { children: ReactNode }) {
   const tapSeq = useRef(0);
   const stateRef = useRef(state);
   const settingsRef = useRef(settings);
+  const hibernationRef = useRef<CanvasHibernationCoordinator | null>(null);
+  hibernationRef.current ??= new CanvasHibernationCoordinator();
+
+  const registerHibernation = useCallback((handle: HibernatableSession) => {
+    const coord = (hibernationRef.current ??= new CanvasHibernationCoordinator());
+    return coord.register(handle);
+  }, []);
+
+  // Track active/hidden transitions & periodically hibernate long-hidden canvases when >1 session is open.
+  useEffect(() => {
+    const coord = hibernationRef.current;
+    if (!coord) return;
+    const now = Date.now();
+    for (const s of state.sessions) {
+      coord.setSessionActive(s.id, s.id === state.activeId, now);
+    }
+    if (state.sessions.length <= 1) return undefined;
+    const timer = setInterval(() => {
+      coord.sweep(Date.now());
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [state.sessions, state.activeId]);
+
   useEffect(() => {
     stateRef.current = state;
     settingsRef.current = settings;
@@ -851,6 +875,7 @@ export function SessionsProvider({ children }: { children: ReactNode }) {
       needsSignIn,
       switcherOpen,
       setSwitcherOpen,
+      registerHibernation,
     }),
     [
       state,
@@ -868,6 +893,7 @@ export function SessionsProvider({ children }: { children: ReactNode }) {
       recoverSignIn,
       needsSignIn,
       switcherOpen,
+      registerHibernation,
     ],
   );
 
