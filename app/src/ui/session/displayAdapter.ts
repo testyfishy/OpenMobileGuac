@@ -88,6 +88,7 @@ interface PendingDecode {
   cancelled: boolean;
   image: CloseableImage | null;
   closeImage(): void;
+  cancel?: () => void;
 }
 
 interface QueuedFrame {
@@ -258,16 +259,18 @@ export class SafeDisplayAdapter {
       const targetDamage = this.openDamage;
       this.openOps.push(() => {
         if (slot.image) {
-          try {
-            this.origDrawImage(layer, x, y, slot.image);
-          } finally {
-            slot.closeImage();
-          }
+          this.origDrawImage(layer, x, y, slot.image);
         }
       });
       if (typeof Image === 'function') {
         const img = new Image();
+        slot.cancel = () => {
+          img.onload = null;
+          img.onerror = null;
+        };
         const finish = (ok: boolean) => {
+          img.onload = null;
+          img.onerror = null;
           if (ok && !slot.cancelled && img.width > 0 && img.height > 0) {
             slot.image = img as unknown as CloseableImage;
             this.decodedFrames++;
@@ -275,7 +278,7 @@ export class SafeDisplayAdapter {
               const off = layerOffset(layer);
               targetDamage.push({ x: x + off.x, y: y + off.y, w: img.width, h: img.height });
             }
-          } else if (!ok) {
+          } else if (!ok && !slot.cancelled) {
             this.decodeErrors++;
             this.opts.onDecodeError?.('data-uri', new Error('Image load failed'));
           }
@@ -378,35 +381,49 @@ export class SafeDisplayAdapter {
       const targetDamage = this.openDamage;
       this.openOps.push(() => {
         if (slot.image) {
-          try {
-            this.origDrawImage(layer, x, y, slot.image);
-          } finally {
-            slot.closeImage();
-          }
+          this.origDrawImage(layer, x, y, slot.image);
         }
       });
 
+      let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+      let streamClosed = false;
+      const closeStreamOnce = (err?: unknown) => {
+        if (streamClosed) return;
+        streamClosed = true;
+        stream.onblob = null;
+        stream.onend = null;
+        const ctrl = streamController;
+        streamController = null;
+        if (!ctrl) return;
+        try {
+          if (err !== undefined) ctrl.error(err);
+          else ctrl.close();
+        } catch {
+          // ignore already closed/errored stream
+        }
+      };
+
       const readable = new ReadableStream<Uint8Array>({
         start: (controller) => {
+          streamController = controller;
           stream.onblob = (b64) => {
+            if (streamClosed || slot.cancelled || this.disposed) return;
             try {
               const bytes = base64ToBytes(b64);
               if (bytes.byteLength > 0) controller.enqueue(bytes);
             } catch (err) {
-              try {
-                controller.error(err);
-              } catch {
-                // ignore already closed stream
-              }
+              closeStreamOnce(err);
             }
           };
           stream.onend = () => {
-            try {
-              controller.close();
-            } catch {
-              // ignore already closed stream
-            }
+            closeStreamOnce();
           };
+        },
+        cancel: () => {
+          streamClosed = true;
+          streamController = null;
+          stream.onblob = null;
+          stream.onend = null;
         },
       });
 
@@ -414,12 +431,26 @@ export class SafeDisplayAdapter {
       try {
         activeDecoder = new DecoderCtor({ type: mimetype, data: readable });
       } catch (err) {
+        closeStreamOnce();
         this.decodeErrors++;
         this.opts.onDecodeError?.(mimetype, err);
         slot.settled = true;
         this.tryFlush();
         return;
       }
+
+      let decoderClosed = false;
+      const closeDecoderOnce = () => {
+        if (decoderClosed) return;
+        decoderClosed = true;
+        safeCloseResource(activeDecoder);
+        this.closedResources++;
+      };
+
+      slot.cancel = () => {
+        closeStreamOnce();
+        closeDecoderOnce();
+      };
 
       void activeDecoder
         .decode({ completeFramesOnly: true })
@@ -441,12 +472,14 @@ export class SafeDisplayAdapter {
           }
         })
         .catch((err) => {
-          this.decodeErrors++;
-          this.opts.onDecodeError?.(mimetype, err);
+          if (!slot.cancelled) {
+            this.decodeErrors++;
+            this.opts.onDecodeError?.(mimetype, err);
+          }
         })
         .finally(() => {
-          safeCloseResource(activeDecoder);
-          this.closedResources++;
+          closeStreamOnce();
+          closeDecoderOnce();
           slot.settled = true;
           this.tryFlush();
         });
@@ -459,17 +492,18 @@ export class SafeDisplayAdapter {
     const targetDamage = this.openDamage;
     this.openOps.push(() => {
       if (slot.image) {
-        try {
-          this.origDrawImage(layer, x, y, slot.image);
-        } finally {
-          slot.closeImage();
-        }
+        this.origDrawImage(layer, x, y, slot.image);
       }
     });
 
     if (createBitmap && typeof Blob === 'function') {
       const chunks: Uint8Array<ArrayBuffer>[] = [];
       let badChunk = false;
+      slot.cancel = () => {
+        stream.onblob = null;
+        stream.onend = null;
+        chunks.length = 0;
+      };
       stream.onblob = (b64) => {
         if (badChunk || slot.cancelled) return;
         try {
@@ -482,6 +516,8 @@ export class SafeDisplayAdapter {
         }
       };
       stream.onend = () => {
+        stream.onblob = null;
+        stream.onend = null;
         if (badChunk || slot.cancelled || this.disposed) {
           slot.settled = true;
           this.tryFlush();
@@ -495,17 +531,30 @@ export class SafeDisplayAdapter {
 
     // Data-URI fallback (e.g. older WebViews without createImageBitmap).
     const parts: string[] = [];
+    slot.cancel = () => {
+      stream.onblob = null;
+      stream.onend = null;
+      parts.length = 0;
+    };
     stream.onblob = (b64) => {
       if (!slot.cancelled) parts.push(b64);
     };
     stream.onend = () => {
+      stream.onblob = null;
+      stream.onend = null;
       if (slot.cancelled || this.disposed || typeof Image !== 'function') {
         slot.settled = true;
         this.tryFlush();
         return;
       }
       const img = new Image();
+      slot.cancel = () => {
+        img.onload = null;
+        img.onerror = null;
+      };
       const finish = (ok: boolean) => {
+        img.onload = null;
+        img.onerror = null;
         if (ok && !slot.cancelled && img.width > 0 && img.height > 0) {
           slot.image = img as unknown as CloseableImage;
           this.decodedFrames++;
@@ -513,7 +562,7 @@ export class SafeDisplayAdapter {
             const off = layerOffset(layer);
             targetDamage.push({ x: x + off.x, y: y + off.y, w: img.width, h: img.height });
           }
-        } else if (!ok) {
+        } else if (!ok && !slot.cancelled) {
           this.decodeErrors++;
           this.opts.onDecodeError?.(mimetype, new Error('Data-URI image decode failed'));
         }
@@ -538,11 +587,7 @@ export class SafeDisplayAdapter {
     const targetDamage = this.openDamage;
     this.openOps.push(() => {
       if (slot.image) {
-        try {
-          this.origDrawImage(layer, x, y, slot.image);
-        } finally {
-          slot.closeImage();
-        }
+        this.origDrawImage(layer, x, y, slot.image);
       }
     });
 
@@ -557,9 +602,22 @@ export class SafeDisplayAdapter {
       typeof Image === 'function'
     ) {
       const url = URL.createObjectURL(blob);
-      const img = new Image();
-      const finish = (ok: boolean) => {
+      let revoked = false;
+      const revokeOnce = () => {
+        if (revoked) return;
+        revoked = true;
         URL.revokeObjectURL(url);
+      };
+      const img = new Image();
+      slot.cancel = () => {
+        img.onload = null;
+        img.onerror = null;
+        revokeOnce();
+      };
+      const finish = (ok: boolean) => {
+        img.onload = null;
+        img.onerror = null;
+        revokeOnce();
         if (ok && !slot.cancelled && img.width > 0 && img.height > 0) {
           slot.image = img as unknown as CloseableImage;
           this.decodedFrames++;
@@ -567,7 +625,7 @@ export class SafeDisplayAdapter {
             const off = layerOffset(layer);
             targetDamage.push({ x: x + off.x, y: y + off.y, w: img.width, h: img.height });
           }
-        } else if (!ok) {
+        } else if (!ok && !slot.cancelled) {
           this.decodeErrors++;
           this.opts.onDecodeError?.(mimetype, new Error('Blob image decode failed'));
         }
@@ -680,33 +738,45 @@ export class SafeDisplayAdapter {
       if (!ready) break;
 
       this.frames.shift();
-      for (const op of head.ops) op();
 
       const flushCb = head.callback;
       const ts = head.timestamp;
       const lf = head.logicalFrames;
       const damage = head.damage;
 
-      this.origFlush(
-        () => {
-          this.opts.onFrameFlushed?.(ts, damage);
-          if (flushCb) {
-            if (this.opts.onSyncReady) {
-              this.opts.onSyncReady(flushCb, ts, lf);
-            } else {
-              flushCb();
-            }
+      // Keep decoded VideoFrame/ImageBitmap resources open until `origFlush` executes the
+      // queued `layer.drawImage(...)` tasks, then guarantee `.close()` in `finally` even on throw.
+      let flushDelivered = false;
+      const deliverFlush = () => {
+        if (flushDelivered) return;
+        flushDelivered = true;
+        this.opts.onFrameFlushed?.(ts, damage);
+        if (flushCb) {
+          if (this.opts.onSyncReady) {
+            this.opts.onSyncReady(flushCb, ts, lf);
+          } else {
+            flushCb();
           }
-        },
-        ts,
-        lf,
-      );
+        }
+      };
+
+      try {
+        for (const op of head.ops) op();
+        this.origFlush(deliverFlush, ts, lf);
+      } catch (err) {
+        this.decodeErrors++;
+        this.opts.onDecodeError?.('draw', err);
+        deliverFlush();
+      } finally {
+        for (const dec of head.decodes) dec.closeImage();
+      }
     }
   }
 
   private cancelPending(): void {
     for (const dec of this.openDecodes) {
       dec.cancelled = true;
+      dec.cancel?.();
       dec.closeImage();
     }
     this.openOps = [];
@@ -717,6 +787,7 @@ export class SafeDisplayAdapter {
       frame.cancelled = true;
       for (const dec of frame.decodes) {
         dec.cancelled = true;
+        dec.cancel?.();
         dec.closeImage();
       }
     }

@@ -20,8 +20,18 @@ import {
   type StreamLike,
 } from './displayAdapter.ts';
 
-function makeFakeDisplay() {
-  const drawn: { layer: LayerLike; x: number; y: number; image: unknown }[] = [];
+interface TrackableCloseableImage extends CloseableImage {
+  closed?: boolean;
+}
+
+function makeFakeDisplay(opts: { throwOnDraw?: boolean } = {}) {
+  const drawn: {
+    layer: LayerLike;
+    x: number;
+    y: number;
+    image: unknown;
+    wasOpenAtDraw: boolean;
+  }[] = [];
   const defaultCanvas = { width: 1280, height: 720 } as HTMLCanvasElement;
   const defaultLayer: LayerLike = {
     width: 1280,
@@ -31,6 +41,8 @@ function makeFakeDisplay() {
     children: {},
     getCanvas: () => defaultCanvas,
   };
+  // Mirror real Guacamole.Display: drawImage queues a task that executes ONLY during flush().
+  let queuedTasks: (() => void)[] = [];
   let flattenCalls = 0;
   const display: DisplayLike = {
     getDefaultLayer: () => defaultLayer,
@@ -44,12 +56,27 @@ function makeFakeDisplay() {
     drawBlob: () => undefined,
     draw: () => undefined,
     drawImage: (layer, x, y, image) => {
-      drawn.push({ layer, x, y, image });
+      queuedTasks.push(() => {
+        const trackable = image as TrackableCloseableImage | null | undefined;
+        const wasOpenAtDraw = trackable?.closed !== true;
+        if (!wasOpenAtDraw) {
+          throw new Error('InvalidStateError: VideoFrame/ImageBitmap closed before drawImage!');
+        }
+        if (opts.throwOnDraw) {
+          throw new Error('Synthetic canvas drawImage failure');
+        }
+        drawn.push({ layer, x, y, image, wasOpenAtDraw });
+      });
     },
     flush: (cb) => {
+      const tasks = queuedTasks;
+      queuedTasks = [];
+      for (const task of tasks) task();
       cb?.();
     },
-    cancel: () => undefined,
+    cancel: () => {
+      queuedTasks = [];
+    },
     rect: () => undefined,
     copy: () => undefined,
   };
@@ -88,13 +115,16 @@ describe('Pillar 5: Failure-mode & chaos hardening', () => {
             return Promise.reject(new Error('Corrupt WebP stream'));
           }
           const frameId = `frame-${this.id}`;
-          return Promise.resolve({
-            image: {
-              displayWidth: 32,
-              displayHeight: 24,
-              close: () => closedFrames.push(frameId),
+          const img: TrackableCloseableImage = {
+            displayWidth: 32,
+            displayHeight: 24,
+            closed: false,
+            close: () => {
+              img.closed = true;
+              closedFrames.push(frameId);
             },
-          });
+          };
+          return Promise.resolve({ image: img });
         }
         close(): void {
           closedDecoders.push(this.id);
@@ -132,9 +162,125 @@ describe('Pillar 5: Failure-mode & chaos hardening', () => {
         { ts: 1016, damageCount: 1 },
       ]);
       expect(drawn).toHaveLength(1);
+      expect(drawn[0]?.wasOpenAtDraw).toBe(true);
+      expect((drawn[0]?.image as TrackableCloseableImage | undefined)?.closed).toBe(true);
       expect(closedDecoders).toEqual(['dec-1-image/webp', 'dec-2-image/png']);
       expect(closedFrames).toEqual(['frame-dec-2-image/png']);
       expect(adapter.pendingFrameCount).toBe(0);
+    });
+
+    it('keeps ImageBitmap open during deferred flush draw and still closes it if drawImage throws', async () => {
+      const { display, defaultLayer } = makeFakeDisplay({ throwOnDraw: true });
+      const bmp: TrackableCloseableImage = {
+        width: 48,
+        height: 48,
+        closed: false,
+        close: () => {
+          bmp.closed = true;
+        },
+      };
+      const errors: string[] = [];
+      const adapter = new SafeDisplayAdapter(display, {
+        imageDecoderCtor: null,
+        createImageBitmapFn: () => Promise.resolve(bmp),
+        onDecodeError: (mime) => errors.push(mime),
+      });
+
+      const blob = new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' });
+      display.drawBlob(defaultLayer, 0, 0, blob);
+      const ackFn = vi.fn();
+      display.flush(ackFn, 100, 1);
+      await flushMicrotasks();
+
+      expect(bmp.closed).toBe(true);
+      expect(adapter.decodeErrors).toBe(1);
+      expect(errors).toEqual(['draw']);
+      expect(ackFn).toHaveBeenCalledTimes(1);
+      expect(adapter.pendingFrameCount).toBe(0);
+    });
+
+    it('closes ImageDecoder and aborts ReadableStream immediately on mid-stream cancel() without double-closing', async () => {
+      const { display, defaultLayer } = makeFakeDisplay();
+      let decoderCloseCount = 0;
+      let rejectDecode!: (err: unknown) => void;
+
+      class HangingImageDecoder {
+        constructor(_init: { type: string; data: ReadableStream<Uint8Array> | BufferSource }) {
+          void _init;
+        }
+        decode(): Promise<{ image: CloseableImage }> {
+          return new Promise((_, rej) => {
+            rejectDecode = rej;
+          });
+        }
+        close(): void {
+          decoderCloseCount++;
+        }
+      }
+
+      const adapter = new SafeDisplayAdapter(display, {
+        imageDecoderCtor: HangingImageDecoder as unknown as ImageDecoderCtor,
+      });
+
+      const stream: StreamLike = { onblob: null, onend: null };
+      display.drawStream(defaultLayer, 0, 0, stream, 'image/webp');
+      stream.onblob?.('AAAA'); // stream.onend has NOT arrived yet!
+      display.flush(() => undefined, 500, 1);
+      expect(decoderCloseCount).toBe(0);
+
+      // Cancel mid-stream: must close decoder immediately and detach stream callbacks.
+      display.cancel();
+      expect(decoderCloseCount).toBe(1);
+      expect(stream.onblob).toBeNull();
+      expect(stream.onend).toBeNull();
+      expect(adapter.pendingFrameCount).toBe(0);
+
+      // Late decode rejection after cancel must NOT double-close or increment decodeErrors.
+      rejectDecode(new Error('aborted'));
+      await flushMicrotasks();
+      expect(decoderCloseCount).toBe(1);
+      expect(adapter.decodeErrors).toBe(0);
+    });
+
+    it('revokes object URL immediately if blob fallback is cancelled before load/error', () => {
+      const { display, defaultLayer } = makeFakeDisplay();
+      const revoked: string[] = [];
+      const g = globalThis as Record<string, unknown>;
+      const prevImage = g['Image'];
+      const origCreate = URL.createObjectURL;
+      const origRevoke = URL.revokeObjectURL;
+
+      URL.createObjectURL = () => 'blob:fake-url-1';
+      URL.revokeObjectURL = (u: string) => {
+        revoked.push(u);
+      };
+      g['Image'] = class FakeImage {
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        src = '';
+      };
+
+      try {
+        new SafeDisplayAdapter(display, {
+          imageDecoderCtor: null,
+          createImageBitmapFn: null,
+        });
+        display.drawBlob(
+          defaultLayer,
+          0,
+          0,
+          new Blob([new Uint8Array([1])], { type: 'image/png' }),
+        );
+        display.flush(() => undefined, 600, 1);
+        expect(revoked).toEqual([]);
+
+        display.cancel();
+        expect(revoked).toEqual(['blob:fake-url-1']);
+      } finally {
+        URL.createObjectURL = origCreate;
+        URL.revokeObjectURL = origRevoke;
+        g['Image'] = prevImage;
+      }
     });
 
     it('closes late-resolving ImageBitmap when display.cancel() fires mid-decode (zero leaks)', async () => {
@@ -619,6 +765,136 @@ describe('Pillar 5: Failure-mode & chaos hardening', () => {
         g['document'] = prevDocument;
         g['getComputedStyle'] = prevGetComputedStyle;
         g['ResizeObserver'] = prevResizeObserver;
+        g['requestAnimationFrame'] = prevRaf;
+        g['cancelAnimationFrame'] = prevCaf;
+      }
+    });
+  });
+
+  describe('SessionController: PredictiveEcho sticky modifiers, KeyBar suppression, publish, & SyncGovernor <=200ms timer', () => {
+    it('suppresses PredictiveEcho on sticky Ctrl+key, KeyBar Tab/Esc/Combo, click, and TTL expiry with immediate publish', () => {
+      vi.useFakeTimers();
+      const g = globalThis as Record<string, unknown>;
+      const prevDocument = g['document'];
+      const prevRaf = g['requestAnimationFrame'];
+      const prevCaf = g['cancelAnimationFrame'];
+      g['document'] = { activeElement: null };
+      g['requestAnimationFrame'] = () => 1;
+      g['cancelAnimationFrame'] = () => undefined;
+      try {
+        const controller = new SessionController({
+          ...DEFAULT_SESSION_SETTINGS,
+          predictiveEcho: true,
+        });
+        // Configure high RTT (> 60 ms) so echo is active, using internal echo state via public APIs.
+        const internals = controller as unknown as {
+          echo: PredictiveEcho;
+          els: {
+            field: {
+              value: string;
+              selectionStart: number;
+              selectionEnd: number;
+              setSelectionRange: () => void;
+            };
+          };
+          baseline: string;
+          processField: (composing: boolean, flush?: boolean) => void;
+          sendMouse: (states: readonly unknown[]) => void;
+          startGovernorWatchdog: (live: () => boolean) => void;
+          stopGovernorWatchdog: () => void;
+          governor: SyncGovernor;
+          pendingSyncAck: (() => void) | null;
+          scheduleSyncAck: (delayMs: number, live: () => boolean) => void;
+        };
+
+        const fakeField = {
+          value: '\u200B',
+          selectionStart: 1,
+          selectionEnd: 1,
+          setSelectionRange: () => undefined,
+        };
+        internals.els = { field: fakeField };
+        internals.baseline = '\u200B';
+        internals.echo.setRtt(150);
+
+        // 1. Normal typing populates predictiveEchoText in snapshot.
+        fakeField.value = '\u200Bhi';
+        internals.processField(false);
+        expect(controller.getSnapshot().predictiveEchoText).toBe('hi');
+
+        // 2. Sticky Ctrl (one-shot) + typing 'c' must NOT leak 'c' and must clear & suppress echo!
+        controller.tapModifier('Ctrl');
+        expect(controller.getSnapshot().predictiveEchoText).toBe('');
+        // Even if a sync cleared suppression right after tapping Ctrl, the armed one-shot Ctrl
+        // must STILL be read BEFORE textInputKeyEvents consumes it:
+        internals.echo.onSync(performance.now(), false);
+        fakeField.value = '\u200Bc';
+        internals.baseline = '\u200B';
+        internals.processField(false);
+        expect(controller.getSnapshot().predictiveEchoText).toBe('');
+        expect(internals.echo.suppressed).toBe(true);
+
+        // 3. KeyBar Tab wipes buffer and suppresses subsequent typing (e.g. tabbing into password box).
+        internals.echo.onSync(performance.now(), false);
+        fakeField.value = '\u200Buser';
+        internals.baseline = '\u200B';
+        internals.processField(false);
+        expect(controller.getSnapshot().predictiveEchoText).toBe('user');
+        controller.pressKey('Tab');
+        expect(controller.getSnapshot().predictiveEchoText).toBe('');
+        expect(internals.echo.suppressed).toBe(true);
+
+        // 4. KeyBar runCombo wipes buffer & suppresses echo.
+        internals.echo.onSync(performance.now(), false);
+        fakeField.value = '\u200Bab';
+        internals.baseline = '\u200B';
+        internals.processField(false);
+        expect(controller.getSnapshot().predictiveEchoText).toBe('ab');
+        controller.runCombo({ steps: [['Ctrl', 'c']] });
+        expect(controller.getSnapshot().predictiveEchoText).toBe('');
+        expect(internals.echo.suppressed).toBe(true);
+
+        // 5. Click immediately publishes cleared predictiveEchoText.
+        internals.echo.onSync(performance.now(), false);
+        fakeField.value = '\u200Bxy';
+        internals.baseline = '\u200B';
+        internals.processField(false);
+        expect(controller.getSnapshot().predictiveEchoText).toBe('xy');
+        internals.sendMouse([
+          { x: 10, y: 10, left: true, middle: false, right: false, up: false, down: false },
+        ]);
+        expect(controller.getSnapshot().predictiveEchoText).toBe('');
+
+        // 6. TTL expiry publishes cleared predictiveEchoText via watchdog tick.
+        internals.echo.onSync(performance.now(), false);
+        fakeField.value = '\u200Bzz';
+        internals.baseline = '\u200B';
+        internals.processField(false);
+        expect(controller.getSnapshot().predictiveEchoText).toBe('zz');
+        internals.startGovernorWatchdog(() => true);
+        vi.advanceTimersByTime(1750);
+        expect(controller.getSnapshot().predictiveEchoText).toBe('');
+        internals.stopGovernorWatchdog();
+
+        // 7. Dedicated syncAckTimer flushes deferred SyncGovernor ACK within <=200ms (before 250ms watchdog).
+        internals.governor.reset();
+        internals.governor.onRttSample(400);
+        internals.governor.setGestureActive(true, performance.now());
+        const d = internals.governor.onSyncPresented(999, performance.now());
+        expect(d.action).toBe('defer');
+        if (d.action === 'defer') {
+          expect(d.delayMs).toBeLessThanOrEqual(200);
+          const sendAck = vi.fn();
+          internals.pendingSyncAck = sendAck;
+          internals.scheduleSyncAck(d.delayMs, () => true);
+          vi.advanceTimersByTime(d.delayMs - 1);
+          expect(sendAck).not.toHaveBeenCalled();
+          vi.advanceTimersByTime(2);
+          expect(sendAck).toHaveBeenCalledTimes(1);
+        }
+      } finally {
+        vi.useRealTimers();
+        g['document'] = prevDocument;
         g['requestAnimationFrame'] = prevRaf;
         g['cancelAnimationFrame'] = prevCaf;
       }
