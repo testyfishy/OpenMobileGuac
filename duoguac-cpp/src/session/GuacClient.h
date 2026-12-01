@@ -144,6 +144,7 @@ private:
 
     int allocateStreamIndex();
     void releaseStreamIndex(int index);
+    void insertIncomingStream(int streamIdx, IncomingStream stream);
     void sendBlobEncodedText(int streamIndex, const QString& text);
 
     GuacTunnel* tunnel_ = nullptr;
@@ -174,6 +175,7 @@ private:
     std::unordered_map<int, std::unique_ptr<GuacAudioPlayer>> audioPlayers_;
     std::unordered_map<int, std::shared_ptr<GuacParser>> nestedParsers_;
     QSet<int> activeOutputStreams_;
+    int nextStreamIndex_ = 0;
 };
 
 } // namespace duoguac

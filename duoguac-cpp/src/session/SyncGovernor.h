@@ -68,11 +68,13 @@ public:
     SyncDecision onSyncPresented(int64_t timestamp, int64_t nowMs) noexcept;
     SyncDecision setGestureActive(bool active, int64_t nowMs) noexcept;
     PollResult poll(int64_t nowMs) noexcept;
+    [[nodiscard]] std::optional<int64_t> pollDeferredAck(int64_t nowMs) noexcept;
     void reset() noexcept;
 
     [[nodiscard]] LinkQuality linkQuality() const noexcept;
     [[nodiscard]] bool isGestureActive() const noexcept { return gestureActive_; }
     [[nodiscard]] bool hasPendingAck() const noexcept { return pendingSyncTs_.has_value(); }
+    [[nodiscard]] int64_t scheduledAckAtMs() const noexcept { return scheduledAtMs_; }
     [[nodiscard]] const Config& config() const noexcept { return config_; }
 
 private:

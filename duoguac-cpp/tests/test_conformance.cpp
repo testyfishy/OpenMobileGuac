@@ -1040,6 +1040,105 @@ private slots:
         QVERIFY2(sawNopProbe, "Expected proactive 'nop;' liveness probe before zombie transition");
         tunnel.closeSilently();
     }
+
+    void regressionDeferredSyncEarlyWakeupAndLivenessIsolation()
+    {
+        // 1) pollDeferredAck MUST NOT mutate liveness probe state when idle >= probeIdleThresholdMs
+        SyncGovernor gov;
+        gov.onInboundActivity(1000);
+        gov.setGestureActive(true, 1000);
+        const auto d = gov.onSyncPresented(50001, 1010);
+        QCOMPARE(d.action, SyncGovernor::SyncAction::Defer);
+        QCOMPARE(gov.scheduledAckAtMs(), int64_t{1110});
+
+        // Early wakeup before scheduledAtMs returns nullopt and keeps pending ACK intact
+        QVERIFY(!gov.pollDeferredAck(1109).has_value());
+        QVERIFY(gov.hasPendingAck());
+
+        // Polling deferred ACK past probeIdleThresholdMs consumes ACK without stealing shouldProbe
+        const auto ackTs = gov.pollDeferredAck(4000);
+        QVERIFY(ackTs.has_value());
+        QCOMPARE(*ackTs, int64_t{50001});
+        QVERIFY(!gov.hasPendingAck());
+
+        const auto livePoll = gov.poll(4000);
+        QCOMPARE(livePoll.liveness, SyncGovernor::Liveness::Probing);
+        QVERIFY(livePoll.shouldProbe);
+
+        // 2) Headless GuacClient (tunnel_ == nullptr) MUST reliably fire deferred gesture sync <= 200ms
+        GuacClient client;
+        QVector<qint64> sentSyncs;
+        client.setSendCallback([&](const QString& op, const QStringList& args) {
+            if (op == QLatin1String("sync") && !args.isEmpty()) {
+                sentSyncs.append(args.at(0).toLongLong());
+            }
+        });
+        client.setGestureActive(true);
+        client.processInstruction({QStringLiteral("sync"), {QStringLiteral("77777")}});
+        QVERIFY(sentSyncs.isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(sentSyncs.size(), 1, 500);
+        QCOMPARE(sentSyncs.at(0), qint64{77777});
+    }
+
+    void regressionDuplicateImgStreamIndexNeverDeadlocks()
+    {
+        GuacClient client;
+        client.setAsyncImageDecode(true);
+
+        QVector<qint64> synced;
+        connect(&client, &GuacClient::synced, this, [&](qint64 ts) { synced.append(ts); });
+
+        client.processInstruction({QStringLiteral("size"), {QStringLiteral("0"), QStringLiteral("32"), QStringLiteral("32")}});
+
+        // Open img stream 5 WITHOUT sending 'end', then flush frame 1
+        client.processInstruction({QStringLiteral("img"), {QStringLiteral("5"), QStringLiteral("14"), QStringLiteral("0"), QStringLiteral("image/png"), QStringLiteral("0"), QStringLiteral("0")}});
+        client.processInstruction({QStringLiteral("sync"), {QStringLiteral("3001")}});
+        QVERIFY(synced.isEmpty());
+
+        // Server reuses stream index 5 for a second valid img stream without closing the first
+        const QByteArray greenPng = makeSolidPng(8, 8, QColor(20, 230, 80, 255));
+        client.processInstruction({QStringLiteral("img"), {QStringLiteral("5"), QStringLiteral("14"), QStringLiteral("0"), QStringLiteral("image/png"), QStringLiteral("4"), QStringLiteral("4")}});
+        client.processInstruction({QStringLiteral("blob"), {QStringLiteral("5"), QString::fromLatin1(greenPng.toBase64())}});
+        client.processInstruction({QStringLiteral("end"), {QStringLiteral("5")}});
+        client.processInstruction({QStringLiteral("sync"), {QStringLiteral("3002")}});
+
+        // Both frames MUST unblock and flush cleanly without deadlock!
+        QTRY_COMPARE_WITH_TIMEOUT(synced.size(), 2, 5000);
+        QCOMPARE(synced, (QVector<qint64>{3001, 3002}));
+        QCOMPARE(client.display().renderComposite().pixelColor(6, 6), QColor(20, 230, 80, 255));
+    }
+
+    void regressionUnpacedStreamIndexNeverInterleaves()
+    {
+        GuacClient client;
+        client.setOutboundAckPacing(false);
+
+        QVector<QPair<QString, QString>> opsAndStream;
+        client.setSendCallback([&](const QString& op, const QStringList& args) {
+            opsAndStream.append({op, args.isEmpty() ? QString() : args.at(0)});
+        });
+
+        // Two consecutive multi-blob argv streams in the same tick must receive distinct stream IDs
+        const QString bigVal(14000, QLatin1Char('A'));
+        client.sendArgumentValue(QStringLiteral("param1"), bigVal);
+        client.sendArgumentValue(QStringLiteral("param2"), bigVal);
+
+        QVERIFY(opsAndStream.size() >= 8);
+        QCOMPARE(opsAndStream.at(0).first, QStringLiteral("argv"));
+        QCOMPARE(opsAndStream.at(0).second, QStringLiteral("0"));
+
+        int secondArgvIdx = -1;
+        for (int i = 1; i < opsAndStream.size(); ++i) {
+            if (opsAndStream.at(i).first == QLatin1String("argv")) {
+                secondArgvIdx = i;
+                break;
+            }
+        }
+        QVERIFY(secondArgvIdx > 0);
+        QCOMPARE(opsAndStream.at(secondArgvIdx).second, QStringLiteral("1"));
+        QCOMPARE(opsAndStream.at(secondArgvIdx - 1).first, QStringLiteral("end"));
+        QCOMPARE(opsAndStream.at(secondArgvIdx - 1).second, QStringLiteral("0"));
+    }
 };
 
 QTEST_MAIN(TestConformance)

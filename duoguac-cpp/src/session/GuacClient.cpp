@@ -314,6 +314,7 @@ GuacClient::GuacClient(QObject* parent)
     decodePool_.setMaxThreadCount(std::clamp(ideal > 0 ? ideal / 2 : 2, 2, 4));
 
     deferredSyncTimer_.setSingleShot(true);
+    deferredSyncTimer_.setTimerType(Qt::PreciseTimer);
     connect(&deferredSyncTimer_, &QTimer::timeout, this, &GuacClient::onDeferredSyncTimeout);
 
     presentationFallbackTimer_.setSingleShot(true);
@@ -460,9 +461,13 @@ void GuacClient::setGestureActive(bool active)
 
 void GuacClient::onDeferredSyncTimeout()
 {
-    const SyncGovernor::PollResult poll = activeSyncGovernor().poll(nowMonotonicMs());
-    if (poll.ackTimestamp.has_value()) {
-        emitSyncAckNow(static_cast<qint64>(*poll.ackTimestamp));
+    const int64_t now = nowMonotonicMs();
+    SyncGovernor& gov = activeSyncGovernor();
+    if (const auto ackTs = gov.pollDeferredAck(now); ackTs.has_value()) {
+        emitSyncAckNow(static_cast<qint64>(*ackTs));
+    } else if (gov.hasPendingAck()) {
+        const int remaining = std::max<int>(1, static_cast<int>(gov.scheduledAckAtMs() - now));
+        deferredSyncTimer_.start(remaining);
     }
 }
 
@@ -502,6 +507,7 @@ void GuacClient::reset()
     }
     nestedParsers_.clear();
     activeOutputStreams_.clear();
+    nextStreamIndex_ = 0;
     connectionName_.clear();
     lastSyncedTimestamp_ = -1;
     display_.reset();
@@ -531,17 +537,37 @@ void GuacClient::sendBulkInstruction(const QString& opcode, const QStringList& a
 
 int GuacClient::allocateStreamIndex()
 {
-    int idx = 0;
+    int idx = nextStreamIndex_;
     while (activeOutputStreams_.contains(idx)) {
-        ++idx;
+        idx = (idx + 1) & 0x3FFFFFFF;
     }
     activeOutputStreams_.insert(idx);
+    nextStreamIndex_ = (idx + 1) & 0x3FFFFFFF;
     return idx;
 }
 
 void GuacClient::releaseStreamIndex(int index)
 {
     activeOutputStreams_.remove(index);
+}
+
+void GuacClient::insertIncomingStream(int streamIdx, IncomingStream stream)
+{
+    bool needUnblock = false;
+    auto existing = incomingStreams_.find(streamIdx);
+    if (existing != incomingStreams_.end()) {
+        if (existing->blockedFlag) {
+            existing->blockedFlag->store(false, std::memory_order_release);
+            needUnblock = true;
+        }
+        if (existing->kind == IncomingStream::Kind::Audio) {
+            audioPlayers_.erase(streamIdx);
+        }
+    }
+    incomingStreams_.insert(streamIdx, std::move(stream));
+    if (needUnblock) {
+        display_.notifyTaskUnblocked();
+    }
 }
 
 void GuacClient::sendBlobEncodedText(int streamIndex, const QString& text)
@@ -590,15 +616,19 @@ void GuacClient::sendKeyEvents(const QVector<KeyEvent>& events)
 int GuacClient::sendClipboardText(const QString& text, const QString& mimetype)
 {
     const int streamIdx = allocateStreamIndex();
-    sendInstruction(
-        QStringLiteral("clipboard"),
-        {QString::number(streamIdx), mimetype});
 
     if (!outboundAckPacing_) {
+        sendBulkInstruction(
+            QStringLiteral("clipboard"),
+            {QString::number(streamIdx), mimetype});
         sendBlobEncodedText(streamIdx, text);
         emit clipboardStreamFinished(streamIdx, true);
         return streamIdx;
     }
+
+    sendInstruction(
+        QStringLiteral("clipboard"),
+        {QString::number(streamIdx), mimetype});
 
     OutboundPacedStream paced;
     paced.streamIndex = streamIdx;
@@ -705,7 +735,7 @@ void GuacClient::onAckWatchdogTick()
 void GuacClient::sendArgumentValue(const QString& name, const QString& value)
 {
     const int streamIdx = allocateStreamIndex();
-    sendInstruction(
+    sendBulkInstruction(
         QStringLiteral("argv"),
         {QString::number(streamIdx), QStringLiteral("text/plain"), name});
     sendBlobEncodedText(streamIdx, value);
@@ -773,7 +803,7 @@ void GuacClient::processInstruction(const GuacInstruction& instruction)
         stream.buffer.reserve(kMaxBlobBytes);
         stream.decodedImage = decoded;
         stream.blockedFlag = blocked;
-        incomingStreams_.insert(streamIdx, std::move(stream));
+        insertIncomingStream(streamIdx, std::move(stream));
 
         display_.setChannelMask(layerIdx, channelMask);
         display_.drawImageAsync(layerIdx, x, y, decoded, blocked);
@@ -1142,7 +1172,7 @@ void GuacClient::processInstruction(const GuacInstruction& instruction)
         IncomingStream stream;
         stream.kind = IncomingStream::Kind::Clipboard;
         stream.mimetype = mime;
-        incomingStreams_.insert(streamIdx, std::move(stream));
+        insertIncomingStream(streamIdx, std::move(stream));
         sendAck(streamIdx, QStringLiteral("OK"), GuacStatusCode::Success);
         return;
     }
@@ -1157,11 +1187,11 @@ void GuacClient::processInstruction(const GuacInstruction& instruction)
         }
         player->setMuted(audioMuted_);
         player->setNetworkJitterMs(lastNetworkJitterMs_);
-        audioPlayers_[streamIdx] = std::move(player);
         IncomingStream stream;
         stream.kind = IncomingStream::Kind::Audio;
         stream.mimetype = mime;
-        incomingStreams_.insert(streamIdx, std::move(stream));
+        insertIncomingStream(streamIdx, std::move(stream));
+        audioPlayers_[streamIdx] = std::move(player);
         sendAck(streamIdx, QStringLiteral("OK"), GuacStatusCode::Success);
         return;
     }
@@ -1178,7 +1208,7 @@ void GuacClient::processInstruction(const GuacInstruction& instruction)
         stream.kind = IncomingStream::Kind::Argv;
         stream.mimetype = mime;
         stream.name = name;
-        incomingStreams_.insert(streamIdx, std::move(stream));
+        insertIncomingStream(streamIdx, std::move(stream));
         sendAck(streamIdx, QStringLiteral("OK"), GuacStatusCode::Success);
         return;
     }

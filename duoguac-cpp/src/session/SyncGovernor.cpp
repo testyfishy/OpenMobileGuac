@@ -118,14 +118,20 @@ SyncGovernor::SyncDecision SyncGovernor::setGestureActive(bool active, int64_t n
     return SyncDecision{SyncAction::None, 0, 0, 0};
 }
 
+std::optional<int64_t> SyncGovernor::pollDeferredAck(int64_t nowMs) noexcept
+{
+    if (pendingSyncTs_.has_value() && nowMs >= scheduledAtMs_) {
+        const int64_t ts = *pendingSyncTs_;
+        clearDeferred();
+        return ts;
+    }
+    return std::nullopt;
+}
+
 SyncGovernor::PollResult SyncGovernor::poll(int64_t nowMs) noexcept
 {
     PollResult out;
-
-    if (pendingSyncTs_.has_value() && nowMs >= scheduledAtMs_) {
-        out.ackTimestamp = *pendingSyncTs_;
-        clearDeferred();
-    }
+    out.ackTimestamp = pollDeferredAck(nowMs);
 
     if (probeSentAtMs_.has_value()) {
         if ((nowMs - *probeSentAtMs_) >= config_.probeResponseTimeoutMs) {
