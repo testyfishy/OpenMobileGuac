@@ -201,6 +201,19 @@ export class SyncGovernor {
     return { ackTimestamp, liveness: this.liveness, shouldProbe };
   }
 
+  /**
+   * Check and consume only a due deferred `sync` ACK without mutating liveness probe state.
+   * Use this from dedicated deadline timers so `shouldProbe` is never swallowed.
+   */
+  pollDeferredAck(nowMs: number): number | null {
+    if (this.pendingSyncTs !== null && this.scheduledAtMs !== null && nowMs >= this.scheduledAtMs) {
+      const ts = this.pendingSyncTs;
+      this.clearDeferred();
+      return ts;
+    }
+    return null;
+  }
+
   /** Next timestamp (ms) at which a deferred ACK is due, or null if none pending. */
   nextAckDeadlineMs(): number | null {
     return this.scheduledAtMs;

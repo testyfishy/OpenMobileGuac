@@ -498,6 +498,7 @@ export class SessionController {
   private readonly echo = new PredictiveEcho();
   private displayAdapter: SafeDisplayAdapter | null = null;
   private pendingSyncAck: (() => void) | null = null;
+  private syncAckTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSyncAckSentAt = 0;
   private probeSentAt = 0;
   private governorTimer: ReturnType<typeof setInterval> | null = null;
@@ -1284,11 +1285,13 @@ export class SessionController {
         }
         const decision = this.governor.onSyncPresented(timestamp, now);
         if (decision.action === 'ack_now') {
+          this.clearSyncAckTimer();
           this.pendingSyncAck = null;
           this.lastSyncAckSentAt = now;
           sendAck();
         } else {
           this.pendingSyncAck = sendAck;
+          this.scheduleSyncAck(decision.delayMs, live);
         }
       },
       onDecodeError: (mimetype) => {
@@ -1370,6 +1373,7 @@ export class SessionController {
     this.setViewers(null);
     this.displayAdapter?.dispose();
     this.displayAdapter = null;
+    this.clearSyncAckTimer();
     this.pendingSyncAck = null;
     this.lastSyncAckSentAt = 0;
     this.probeSentAt = 0;
@@ -1430,6 +1434,35 @@ export class SessionController {
   // =====================================================================================
   // SyncGovernor watchdog & Thumbnails, statistics, info
 
+  private scheduleSyncAck(delayMs: number, live: () => boolean): void {
+    this.clearSyncAckTimer();
+    const waitMs = Math.max(0, Math.ceil(delayMs));
+    this.syncAckTimer = setTimeout(() => {
+      this.syncAckTimer = null;
+      if (!live() || this.pendingSyncAck === null) return;
+      const now = performance.now();
+      const ackTs = this.governor.pollDeferredAck(now);
+      if (ackTs !== null) {
+        const ack = this.pendingSyncAck;
+        this.pendingSyncAck = null;
+        this.lastSyncAckSentAt = now;
+        ack();
+        return;
+      }
+      const deadline = this.governor.nextAckDeadlineMs();
+      if (deadline !== null) {
+        this.scheduleSyncAck(Math.max(1, deadline - now), live);
+      }
+    }, waitMs);
+  }
+
+  private clearSyncAckTimer(): void {
+    if (this.syncAckTimer !== null) {
+      clearTimeout(this.syncAckTimer);
+      this.syncAckTimer = null;
+    }
+  }
+
   private startGovernorWatchdog(live: () => boolean): void {
     this.stopGovernorWatchdog();
     this.governor.onInboundActivity(performance.now());
@@ -1437,8 +1470,10 @@ export class SessionController {
       if (!live()) return;
       const now = performance.now();
       this.echo.tick(now);
+      this.publish();
       const res = this.governor.poll(now);
       if (res.ackTimestamp !== null && this.pendingSyncAck !== null) {
+        this.clearSyncAckTimer();
         const ack = this.pendingSyncAck;
         this.pendingSyncAck = null;
         this.lastSyncAckSentAt = now;
@@ -1464,6 +1499,7 @@ export class SessionController {
   }
 
   private stopGovernorWatchdog(): void {
+    this.clearSyncAckTimer();
     if (this.governorTimer !== null) {
       clearInterval(this.governorTimer);
       this.governorTimer = null;
@@ -2150,6 +2186,7 @@ export class SessionController {
     const now = performance.now();
     const res = this.governor.setGestureActive(active, now);
     if (res.action === 'ack_now' && this.pendingSyncAck !== null) {
+      this.clearSyncAckTimer();
       const ack = this.pendingSyncAck;
       this.pendingSyncAck = null;
       this.lastSyncAckSentAt = now;
@@ -2449,6 +2486,7 @@ export class SessionController {
 
     if (hadClickOrEdge) {
       this.echo.onClick(performance.now());
+      this.publish();
     }
     if (clickedLeft) {
       const offerPill =
@@ -2499,18 +2537,50 @@ export class SessionController {
     this.publish();
   }
 
+  /** Normalize a KeyBar key name or X11 keysym for PredictiveEcho suppression/editing. */
+  private notifyEchoKeyBar(
+    name: string | number,
+    modsBefore: Record<Modifier, ModifierState>,
+  ): void {
+    const ctrl = modsBefore.Ctrl !== 'off';
+    const alt = modsBefore.Alt !== 'off' || modsBefore.AltGr !== 'off';
+    const meta = modsBefore.Super !== 'off';
+    let key: string;
+    if (name === 'Esc' || name === 'Escape' || name === KEYSYM.Escape) key = 'Escape';
+    else if (name === 'Tab' || name === KEYSYM.Tab) key = 'Tab';
+    else if (name === 'Enter' || name === 'Return' || name === KEYSYM.Return) key = 'Enter';
+    else if (name === 'Backspace' || name === 'BackSpace' || name === KEYSYM.BackSpace) {
+      key = 'Backspace';
+    } else if (name === 'Ctrl' || name === 'Control') key = 'Control';
+    else if (name === 'Alt' || name === 'AltGr') key = 'Alt';
+    else if (name === 'Super' || name === 'Meta' || name === 'Win') key = 'Meta';
+    else key = typeof name === 'string' ? name : '';
+    this.echo.onKey(performance.now(), key, { ctrl, alt, meta });
+  }
+
   /** Key bar / named key with sticky modifiers applied. */
   pressKey(name: string | number): void {
     this.flushText();
+    const modsBefore = this.keys.modifiers();
+    this.notifyEchoKeyBar(name, modsBefore);
     this.sendKeyEvents(this.keys.pressKey(name));
   }
 
   tapModifier(mod: Modifier): void {
+    if (mod !== 'Shift') {
+      const key = mod === 'Ctrl' ? 'Control' : mod === 'Super' ? 'Meta' : 'Alt';
+      this.echo.onKey(performance.now(), key, {
+        ctrl: mod === 'Ctrl',
+        alt: mod === 'Alt' || mod === 'AltGr',
+        meta: mod === 'Super',
+      });
+    }
     this.sendKeyEvents(this.keys.tapModifier(mod));
   }
 
   runCombo(combo: Combo): void {
     this.flushText();
+    this.echo.onKey(performance.now(), 'Escape', { ctrl: true });
     this.sendKeyEvents(this.keys.runCombo(combo));
   }
 
@@ -2522,6 +2592,8 @@ export class SessionController {
   runComboSteps(steps: readonly ComboStep[]): void {
     this.flushText();
     this.cancelCombo();
+    this.echo.onKey(performance.now(), 'Escape', { ctrl: true });
+    this.publish();
     const phases = comboSchedule(steps, this.keys.heldKeysyms());
     const run = (i: number) => {
       this.comboTimer = null;
@@ -2806,20 +2878,33 @@ export class SessionController {
     }
     // A sticky modifier turns the text into a shortcut (Ctrl+A): what the field holds no
     // longer mirrors the remote.
+    // Capture sticky modifier states BEFORE `textInputKeyEvents` disarms one-shot modifiers.
+    const modsBefore = this.keys.modifiers();
     const chord =
       keepContext &&
       (update.text !== '' || update.backspaces > 0) &&
-      Object.values(this.keys.modifiers()).some((m) => m !== 'off');
+      Object.values(modsBefore).some((m) => m !== 'off');
     const events = textInputKeyEvents(update, this.keys);
     this.baseline = update.baseline;
     if (update.reset) field.value = update.baseline;
     if (update.reset || !composing) caretToEnd(field);
-    if (this.settings.predictiveEcho && !composing) {
+    if (
+      this.settings.predictiveEcho &&
+      !composing &&
+      (update.text !== '' || update.backspaces > 0)
+    ) {
       const now = performance.now();
-      const mods = this.keys.modifiers();
-      const hasCtrlAltMeta = mods.Ctrl !== 'off' || mods.Alt !== 'off' || mods.Super !== 'off';
+      const hasCtrlAltMeta =
+        modsBefore.Ctrl !== 'off' ||
+        modsBefore.Alt !== 'off' ||
+        modsBefore.AltGr !== 'off' ||
+        modsBefore.Super !== 'off';
       if (hasCtrlAltMeta) {
-        this.echo.onKey(now, 'Control', { ctrl: true });
+        this.echo.onKey(now, 'Control', {
+          ctrl: modsBefore.Ctrl !== 'off',
+          alt: modsBefore.Alt !== 'off' || modsBefore.AltGr !== 'off',
+          meta: modsBefore.Super !== 'off',
+        });
       } else {
         for (let i = 0; i < update.backspaces; i++) this.echo.onKey(now, 'Backspace');
         for (const ch of update.text) {
@@ -3193,6 +3278,7 @@ export class SessionController {
   }
 
   private hardwareKey(e: KeyboardEvent, type: 'down' | 'up', fieldFocused: boolean): void {
+    const modsBefore = this.keys.modifiers();
     const r = this.hw.handle(
       {
         ...pickKey(e),
@@ -3218,9 +3304,9 @@ export class SessionController {
     if (type === 'down' && !r.toField) this.flushText(isModifierKey(e.key), 'hardware');
     if (type === 'down' && this.settings.predictiveEcho) {
       this.echo.onKey(performance.now(), e.key, {
-        ctrl: e.ctrlKey,
-        alt: e.altKey,
-        meta: e.metaKey,
+        ctrl: e.ctrlKey || modsBefore.Ctrl !== 'off',
+        alt: e.altKey || modsBefore.Alt !== 'off' || modsBefore.AltGr !== 'off',
+        meta: e.metaKey || modsBefore.Super !== 'off',
       });
     }
     this.sendKeyEvents(this.hwOut(r.events));
