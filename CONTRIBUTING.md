@@ -1,43 +1,37 @@
 # Contributing to OpenMobileGuac
 
-Thanks for your interest. Bug reports, testing on real devices, translations and code are
-all welcome. The project is in early development, so expect things to move.
+Thanks for your interest. **Issues are the only way to send requests to this project.** Please
+do not open pull requests: only the maintainer (`@testyfishy`) changes the code, and pull
+requests from other accounts are closed automatically
+([`.github/workflows/restrict-external-prs.yml`](.github/workflows/restrict-external-prs.yml)).
+The project is in early development, so expect things to move.
 
-## Ways to help
+## How to help
 
-- **Report a bug or ask for a feature:** open an issue at
-  <https://github.com/testyfishy/OpenMobileGuac/issues>. Say which device, OS version, app
-  version and Guacamole server version you use. Leave out server addresses, user names and
-  anything personal.
-- **Test on a device:** the checklists in [docs/checklists/](docs/checklists/README.md) list
+All of these go in an issue at <https://github.com/testyfishy/OpenMobileGuac/issues>.
+
+- **Report a bug or ask for a feature.** Say which device, OS version, app version and
+  Guacamole server version you use. Leave out server addresses, user names and anything
+  personal.
+- **Test on a device.** The checklists in [docs/checklists/](docs/checklists/README.md) list
   what still needs a real phone. Results in an issue are very useful.
-- **Translate:** see [docs/TRANSLATING.md](docs/TRANSLATING.md).
+- **Suggest a fix or a translation.** Describe it in an issue, with a snippet or the strings
+  if that helps; the maintainer makes the change. [docs/TRANSLATING.md](docs/TRANSLATING.md)
+  shows where the strings live.
 - **Security problems:** do not open a public issue; see [SECURITY.md](SECURITY.md).
-- **Code:** read on.
 
-## Licence of contributions
+## Forks
 
-OpenMobileGuac is licensed under GPL-3.0-or-later with an additional permission for app
+Forks are welcome under the licence: GPL-3.0-or-later with an additional permission for app
 stores ([LICENSE](LICENSE), [LICENSE-APP-STORE-EXCEPTION](LICENSE-APP-STORE-EXCEPTION)).
-
-By sending a contribution you agree that it is licensed under the same terms: GPL-3.0-or-later
-**including that additional permission** (inbound = outbound). This lets the maintainer, and
-anyone who forks the project and publishes their source, keep shipping the app through the
-App Store and Google Play.
-
-There is no contributor licence agreement and no Developer Certificate of Origin sign-off.
-Only send work you have the right to contribute.
-
 Commits published before the licence change were released under Apache-2.0 and remain
 available under it. The vendored `guacamole-common-js` in `app/src/vendor` keeps its own
 Apache-2.0 licence. It is copied unmodified from `apache/guacamole-client` 1.6.0 (see its
 README), so fixes to the library itself belong upstream.
 
-## Before you start
-
-- Read [docs/SPEC.md](docs/SPEC.md) and [docs/PLAN.md](docs/PLAN.md). Work is organised
-  as tasks in the plan; open an issue before starting anything large.
-- Building and running: [docs/BUILDING.md](docs/BUILDING.md).
+The rest of this page is how the code is built and the rules it follows, for the maintainer
+and for anyone running a fork. Background: [docs/SPEC.md](docs/SPEC.md),
+[docs/PLAN.md](docs/PLAN.md) and [docs/BUILDING.md](docs/BUILDING.md).
 
 ## Development setup
 
@@ -55,9 +49,9 @@ cp .env.example .env.local   # git-ignored; point at a test Guacamole server
 
 ## Checks
 
-`npm run check` must pass in `app/` before a change is merged. It runs typecheck, lint,
-format check, unit tests and the production build. CI runs the same command on every pull
-request. Use `npm run format` to apply Prettier.
+`npm run check` must pass in `app/` before a change goes in. It runs typecheck, lint,
+format check, unit tests and the production build. CI runs the same command on every push
+to `main`. Use `npm run format` to apply Prettier.
 
 ## Rules
 

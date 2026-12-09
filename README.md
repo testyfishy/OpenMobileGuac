@@ -206,7 +206,9 @@ Android and iOS builds, including your own signing, see [docs/BUILDING.md](docs/
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+Issues only: report bugs, test results and ideas in an
+[issue](https://github.com/testyfishy/OpenMobileGuac/issues). Pull requests are not accepted and
+are closed automatically. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
 
