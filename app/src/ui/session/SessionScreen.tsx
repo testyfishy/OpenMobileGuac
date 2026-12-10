@@ -95,6 +95,7 @@ import { splitTabletRails } from './keyBarLayout.ts';
 import { ViewMenu } from './ViewMenu.tsx';
 import {
   cutoutFrom,
+  isMultiWindow,
   readWindowShape,
   sameFold,
   sameShape,
@@ -452,11 +453,22 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       hibernate: () => controller.hibernateCanvas(),
       restore: () => controller.restoreCanvas(),
     });
-    const kb = onNativeKeyboard((open, height) => {
-      nativeKeyboardRef.current = open;
-      controller.setNativeKeyboard(open, height);
+    const kb = onNativeKeyboard((open, height, phase) => {
+      // Only let active-window keyboard events guard window-shape classification;
+      // background Stage Manager scenes ignore other apps' keyboards.
+      const focused =
+        typeof document === 'undefined' ||
+        (document.visibilityState !== 'hidden' &&
+          (typeof document.hasFocus !== 'function' || document.hasFocus()));
+      nativeKeyboardRef.current = open && focused && height >= 120;
+      controller.setNativeKeyboard(open, height, phase);
     });
+    const clearNativeKb = () => {
+      nativeKeyboardRef.current = false;
+    };
+    window.addEventListener('blur', clearNativeKb);
     return () => {
+      window.removeEventListener('blur', clearNativeKb);
       unregHibernation?.();
       kb.dispose();
       controller.detach();
@@ -537,6 +549,11 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   // `native` resize) only changes the height and is ignored; a width change while it is up
   // (a rotation or a fold) applies at once (classifyWindow).
   const [shape, setShape] = useState<WindowShape>(() => shapeOf(readWindowSize()));
+  const [multiWindow, setMultiWindow] = useState<boolean>(() =>
+    typeof screen !== 'undefined'
+      ? isMultiWindow(readWindowSize(), { width: screen.width, height: screen.height })
+      : false,
+  );
   const shapeRef = useRef<WindowShape>(shape);
   const seenSizes = useRef(new Map<number, { width: number; height: number }>());
   const [cutout, setCutout] = useState<CutoutSide>(() => readCutout(null));
@@ -563,6 +580,10 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       if (!sameShape(next, shapeRef.current)) {
         shapeRef.current = next;
         setShape(next);
+      }
+      if (typeof screen !== 'undefined') {
+        const mw = isMultiWindow(size, { width: screen.width, height: screen.height });
+        setMultiWindow((prev) => (prev === mw ? prev : mw));
       }
       setCutout(readCutout(probeRef.current));
     };
@@ -596,11 +617,14 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     phone,
     split,
   });
+  // On iPad landscape, show the 2-row bottom deck automatically while no soft keyboard is
+  // open and no hardware keyboard is actively being typed on (1 tap on Keys always overrides).
   const keyBarVisible =
     split ||
     (!promptOpen &&
       (keyBarMode === 'shown' ||
-        (keyBarMode === 'auto' && (tabletRails ? !keyboardActive : keyboardActive))));
+        (keyBarMode === 'auto' &&
+          (tabletRails ? !keyboardActive && !snap.hardwareKeyboard : keyboardActive))));
   const toolbarStyle = effectiveToolbarStyle(
     settings.toolbarStyle,
     landscape,
@@ -1131,6 +1155,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         data-toolbar={toolbarStyle}
         data-keybar={tabletRails ? 'deck' : (keyColumn ?? 'bottom')}
         data-tablet-deck={tabletRails ? (tabletDeckShown ? 'on' : 'hidden') : 'off'}
+        data-multiwindow={multiWindow ? 'true' : 'false'}
         data-cutout={landscape ? cutout : 'unknown'}
         data-active={active ? 'true' : 'false'}
         aria-hidden={active ? undefined : true}

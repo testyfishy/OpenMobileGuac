@@ -131,6 +131,23 @@ export function sameShape(a: WindowShape, b: WindowShape): boolean {
 }
 
 /**
+ * True when the app window is noticeably smaller than the physical display (iPadOS Stage
+ * Manager or Split View multi-window), so controls can stay clear of the bottom-right
+ * resize handle and adapt to narrower widths cleanly. Pure.
+ */
+export function isMultiWindow(windowSize: Size, screenSize: Size | null | undefined): boolean {
+  if (!screenSize || !ok(windowSize.width) || !ok(windowSize.height)) return false;
+  if (!ok(screenSize.width) || !ok(screenSize.height)) return false;
+  const winLong = Math.max(windowSize.width, windowSize.height);
+  const winShort = Math.min(windowSize.width, windowSize.height);
+  const scrLong = Math.max(screenSize.width, screenSize.height);
+  const scrShort = Math.min(screenSize.width, screenSize.height);
+  // Only consider non-phone screens (tablets/desktops) where Stage Manager / Split View exists.
+  if (scrShort <= COMPACT_SHORT_SIDE) return false;
+  return winLong < scrLong - 24 || winShort < scrShort - 24;
+}
+
+/**
  * Which side has the camera cutout in landscape. The safe area is the better witness where it
  * is asymmetric (Android cutouts; iPhone Duo puts the camera and status bar on one side): the
  * wider inset is the camera side. Equal insets (iPhone landscape reports both sides) fall

@@ -122,10 +122,16 @@ import { SessionAudio } from './audio.ts';
 import { SessionMicrophone, type MicProblem, type MicState } from './microphone.ts';
 import { readTextStream, writeTextStream } from './clipboardText.ts';
 import { createFileReceiver, type StreamRequest } from './fileSave.ts';
-import { isOnline, onAppResume, onNetworkChange } from './platform.ts';
+import { isOnline, onAppActiveChange, onAppResume, onNetworkChange } from './platform.ts';
 import { sessionStrings } from './sessionStrings.ts';
 import { TransferManager } from './transfers.ts';
-import { computeLayout, cursorDrawScale, splitKeyboard, visualViewportInset } from './layout.ts';
+import {
+  computeLayout,
+  cursorDrawScale,
+  resolveNativeKeyboard,
+  splitKeyboard,
+  visualViewportInset,
+} from './layout.ts';
 import {
   gestureConfigFromSettings,
   normalizeSessionSettings,
@@ -476,6 +482,8 @@ export class SessionController {
   private rootStable: Size | null = null;
   private nativeKeyboardOpen = false;
   private nativeKeyboardHeight = 0;
+  private appWindowFocused = true;
+  private penHovering = false;
   private webKeyboardSeen = false;
   private keyBarHeight = 0;
   /** Space a docked toolbar takes at each edge (merged into the safe-area insets). */
@@ -2316,7 +2324,8 @@ export class SessionController {
     const vp = this.viewport;
     const connected = this.client !== null && vp.remote.width > 0;
     const mode = this.effectiveMode();
-    const trackpadLike = mode === 'trackpad' || this.surface !== null || this.pointerLocked;
+    const trackpadLike =
+      mode === 'trackpad' || this.surface !== null || this.pointerLocked || this.penHovering;
     const showImage = this.cursorCanvas !== null && !this.cursorHidden;
     const showFallback = !showImage && (this.cursorCanvas === null || trackpadLike);
 
@@ -2341,7 +2350,7 @@ export class SessionController {
     const hy = showImage ? this.cursorHotspot.y : 0;
     els.cursor.style.transform = `translate3d(${s.x - hx * k}px, ${s.y - hy * k}px, 0) scale(${k})`;
 
-    const nextMode = trackpadLike ? 'trackpad' : mode;
+    const nextMode = this.penHovering ? 'pen' : trackpadLike ? 'trackpad' : mode;
     if (this.cursorLastMode !== nextMode) {
       this.cursorLastMode = nextMode;
       els.cursor.dataset.mode = nextMode;
@@ -2866,6 +2875,7 @@ export class SessionController {
     const field = this.els?.field;
     if (!field) return;
     this.showTypePill = false;
+    this.hardwareKeyboardSeen = false;
     // Re-focusing an already focused field (keyboard dismissed with the system back key)
     // does not raise the keyboard again; blur first.
     if (document.activeElement === field) field.blur();
@@ -3106,14 +3116,21 @@ export class SessionController {
         return;
       }
       if (kind === 'pen') {
-        // Stylus: a precise absolute pointer in every mode (hover moves, tip = left,
-        // barrel = right).
+        // Stylus (Apple Pencil hover & tip): precise absolute pointer in every mode
+        // (hover moves with visible cursor, tip = left, barrel = right).
+        if (!this.penHovering) {
+          this.penHovering = true;
+        }
         const b = penButtons(type === 'cancel' || type === 'up' ? 0 : e.buttons);
         if (b.left || b.right) this.flushBeforeClick();
         this.applyPointerOutput(
           this.pointer.handleHardwareMouse({ ...localPoint(e), ...b }, this.viewport),
         );
         return;
+      }
+      if (type === 'down' && this.penHovering) {
+        this.penHovering = false;
+        this.updateCursor();
       }
       if (this.effectiveMode() === 'touch') {
         const p = localPoint(e);
@@ -3139,6 +3156,12 @@ export class SessionController {
     this.on(layer, 'pointermove', pointerHandler('move'));
     this.on(layer, 'pointerup', pointerHandler('up'));
     this.on(layer, 'pointercancel', pointerHandler('cancel'));
+    this.on(layer, 'pointerleave', (e: PointerEvent) => {
+      if (pointerKind(e.pointerType) === 'pen' && this.penHovering) {
+        this.penHovering = false;
+        this.updateCursor();
+      }
+    });
     // Non-passive listeners, so preventDefault works (React's touch/wheel listeners are passive).
     const prevent = (e: Event) => {
       if (e.cancelable) e.preventDefault();
@@ -3279,21 +3302,43 @@ export class SessionController {
       document.removeEventListener('keyup', keyup, true);
     });
 
-    // ---- Focus loss: release everything so nothing stays stuck on the remote
-    this.onWindow('blur', () => this.releaseInputs());
+    // ---- Focus loss & Stage Manager / Split View scene deactivation:
+    // release remote inputs AND clear any stale native keyboard inset so an unfocused
+    // background iPad window never keeps its bottom toolbar floating in mid-screen.
+    const onDeactivate = () => {
+      this.appWindowFocused = false;
+      this.penHovering = false;
+      this.releaseInputs();
+      this.clearNativeKeyboardState();
+    };
+    const onActivate = () => {
+      this.appWindowFocused = true;
+      this.stageRect = null;
+      this.measure();
+    };
+    this.onWindow('blur', onDeactivate);
+    this.onWindow('focus', onActivate);
+    const appActive = onAppActiveChange((isActive) => {
+      if (isActive) onActivate();
+      else onDeactivate();
+    });
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
         this.hiddenAt = Date.now();
-        this.releaseInputs();
+        onDeactivate();
       } else {
         // Visible again: start the quiet window before any queued close event runs.
         this.quietUntil = Date.now() + QUIET_RECONNECT_MS;
+        onActivate();
       }
       this.syncMicrophone();
       this.syncPip();
     };
     document.addEventListener('visibilitychange', onVisibility);
-    this.cleanups.push(() => document.removeEventListener('visibilitychange', onVisibility));
+    this.cleanups.push(
+      () => appActive.dispose(),
+      () => document.removeEventListener('visibilitychange', onVisibility),
+    );
 
     // ---- Network and app lifecycle (DSP-9): reconnect at once when the network returns
     const net = onNetworkChange((online) => this.onNetwork(online));
@@ -3509,11 +3554,56 @@ export class SessionController {
     if (this.effectiveMode() !== 'trackpad') this.bringPointerIntoView();
   }
 
-  /** Native keyboard events (Capacitor Keyboard plugin). */
-  setNativeKeyboard(open: boolean, height: number): void {
-    this.nativeKeyboardOpen = open;
-    this.nativeKeyboardHeight = open ? Math.max(0, height) : 0;
-    if (!open) {
+  private clearNativeKeyboardState(): void {
+    const wasOpen = this.nativeKeyboardOpen || this.nativeKeyboardHeight > 0;
+    this.nativeKeyboardOpen = false;
+    this.nativeKeyboardHeight = 0;
+    this.stageRect = null;
+    const field = this.els?.field;
+    if (field && document.activeElement === field) field.blur();
+    if (wasOpen || this.keyboardCover > 0) this.measure();
+  }
+
+  /** Native keyboard events (Capacitor Keyboard plugin), gated for iPad multi-window safety. */
+  setNativeKeyboard(open: boolean, height: number, phase: 'will' | 'did' = 'did'): void {
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const inputFocused =
+      (this.els !== null && activeEl === this.els.field) ||
+      activeEl instanceof HTMLInputElement ||
+      activeEl instanceof HTMLTextAreaElement ||
+      (activeEl instanceof HTMLElement && activeEl.isContentEditable);
+    const windowFocused =
+      this.appWindowFocused && (typeof document.hasFocus !== 'function' || document.hasFocus());
+    const documentVisible =
+      typeof document === 'undefined' || document.visibilityState !== 'hidden';
+    // Measure actual viewport shrink / visualViewport coverage so floating/undocked iPad
+    // keyboards (which cover 0 px of the bottom edge on `didShow`) don't lift the dock.
+    let viewportCoveredPx: number | undefined;
+    if (open && phase === 'did' && this.els) {
+      const rect = this.els.stage.getBoundingClientRect();
+      const vv = window.visualViewport;
+      const vvInset = vv ? visualViewportInset(rect.bottom, vv.offsetTop, vv.height) : 0;
+      const shrink = this.stable ? Math.max(0, this.stable.height - rect.height) : 0;
+      viewportCoveredPx = Math.max(shrink, vvInset);
+    }
+    const gated = resolveNativeKeyboard({
+      open,
+      height,
+      phase,
+      windowFocused,
+      documentVisible,
+      inputFocused,
+      tablet: this.fitAboveKeyboard,
+      ...(viewportCoveredPx !== undefined ? { viewportCoveredPx } : {}),
+    });
+    // On an unfocused background Stage Manager window, ignore another app's `open` event
+    // completely without disturbing current state unless we still had stale keyboard state.
+    if (open && !gated.open && !this.nativeKeyboardOpen && this.keyboardCover === 0) {
+      return;
+    }
+    this.nativeKeyboardOpen = gated.open;
+    this.nativeKeyboardHeight = gated.height;
+    if (!gated.open && !open) {
       // The user dismissed the keyboard (back key / swipe): drop focus so the keyboard
       // button reflects it and can raise it again.
       const field = this.els?.field;

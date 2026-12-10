@@ -116,14 +116,29 @@ function handles(promises: Promise<PluginListenerHandle>[]): Disposable {
   };
 }
 
-/** Native keyboard show/hide with its height (CSS px). No-op on the web. */
-export function onNativeKeyboard(cb: (open: boolean, height: number) => void): Disposable {
+/** Native keyboard show/hide with its height (CSS px) and phase (`will` | `did`). No-op on web. */
+export function onNativeKeyboard(
+  cb: (open: boolean, height: number, phase: 'will' | 'did') => void,
+): Disposable {
   if (!isPluginAvailable('Keyboard')) return { dispose() {} };
   return handles([
-    Keyboard.addListener('keyboardWillShow', (info) => cb(true, info.keyboardHeight)),
-    Keyboard.addListener('keyboardDidShow', (info) => cb(true, info.keyboardHeight)),
-    Keyboard.addListener('keyboardWillHide', () => cb(false, 0)),
+    Keyboard.addListener('keyboardWillShow', (info) => cb(true, info.keyboardHeight, 'will')),
+    Keyboard.addListener('keyboardDidShow', (info) => cb(true, info.keyboardHeight, 'did')),
+    Keyboard.addListener('keyboardWillHide', () => cb(false, 0, 'will')),
+    Keyboard.addListener('keyboardDidHide', () => cb(false, 0, 'did')),
   ]);
+}
+
+/** App active/inactive transitions (native scene deactivation in iPadOS Stage Manager / Split View). */
+export function onAppActiveChange(cb: (active: boolean) => void): Disposable {
+  if (isPluginAvailable('App')) {
+    return handles([
+      App.addListener('appStateChange', (s) => {
+        cb(s.isActive);
+      }),
+    ]);
+  }
+  return { dispose() {} };
 }
 
 /** Ask the native layer to show the keyboard (Android only; iOS needs a focused field). */

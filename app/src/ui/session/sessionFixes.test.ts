@@ -7,7 +7,7 @@ import {
   splitLayoutFor,
   type WindowShape,
 } from './deviceShape.ts';
-import { computeLayout, splitKeyboard, type LayoutInput } from './layout.ts';
+import { computeLayout, resolveNativeKeyboard, splitKeyboard, type LayoutInput } from './layout.ts';
 import { PIP_OPEN_FAIL_MS, pipOpenFailed, pipOpenRefused } from './pipFeed.ts';
 import { isTopmostLayer } from './sheetBack.ts';
 
@@ -229,5 +229,76 @@ describe('pipOpenFailed', () => {
     expect(pipOpenFailed('failed', 1001 + PIP_OPEN_FAIL_MS, 1000)).toBe(false);
     expect(pipOpenFailed('failed', 2000, 0)).toBe(false);
     expect(pipOpenFailed('possible', 1500, 1000)).toBe(false);
+  });
+});
+
+describe('resolveNativeKeyboard (iPadOS Stage Manager, floating & hardware keyboards)', () => {
+  const base = {
+    open: true,
+    height: 360,
+    phase: 'will' as const,
+    windowFocused: true,
+    documentVisible: true,
+    inputFocused: true,
+    tablet: true,
+    viewportCoveredPx: 360,
+  };
+
+  it('accepts a full docked software keyboard when the session window is active and focused', () => {
+    expect(resolveNativeKeyboard(base)).toEqual({ open: true, height: 360 });
+    expect(resolveNativeKeyboard({ ...base, phase: 'did' })).toEqual({ open: true, height: 360 });
+  });
+
+  it('ignores keyboard show events when OMG is unfocused in Stage Manager or backgrounded', () => {
+    expect(resolveNativeKeyboard({ ...base, windowFocused: false })).toEqual({
+      open: false,
+      height: 0,
+    });
+    expect(resolveNativeKeyboard({ ...base, documentVisible: false })).toEqual({
+      open: false,
+      height: 0,
+    });
+    expect(resolveNativeKeyboard({ ...base, inputFocused: false })).toEqual({
+      open: false,
+      height: 0,
+    });
+  });
+
+  it('ignores iPadOS hardware-keyboard shortcut pill bars (< 120 px)', () => {
+    expect(resolveNativeKeyboard({ ...base, height: 55, viewportCoveredPx: 55 })).toEqual({
+      open: false,
+      height: 0,
+    });
+    expect(resolveNativeKeyboard({ ...base, height: 119, viewportCoveredPx: 119 })).toEqual({
+      open: false,
+      height: 0,
+    });
+  });
+
+  it('ignores floating/undocked iPad keyboards once keyboardDidShow confirms zero viewport overlap', () => {
+    // will-phase fires before visualViewport shrinks, so it passes through
+    expect(resolveNativeKeyboard({ ...base, phase: 'will', viewportCoveredPx: 0 })).toEqual({
+      open: true,
+      height: 360,
+    });
+    // did-phase confirms the viewport was NOT occluded (floating pill keyboard)
+    expect(resolveNativeKeyboard({ ...base, phase: 'did', viewportCoveredPx: 0 })).toEqual({
+      open: false,
+      height: 0,
+    });
+    // On a phone (tablet: false), full keyboard events are kept even if visualViewport hasn't shifted
+    expect(
+      resolveNativeKeyboard({ ...base, tablet: false, phase: 'did', viewportCoveredPx: 0 }),
+    ).toEqual({
+      open: true,
+      height: 360,
+    });
+  });
+
+  it('always clears when open is false', () => {
+    expect(resolveNativeKeyboard({ ...base, open: false, height: 0 })).toEqual({
+      open: false,
+      height: 0,
+    });
   });
 });

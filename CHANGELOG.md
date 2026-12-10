@@ -11,6 +11,8 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-10
+
 ### Added
 
 - **iPad landscape multi-layered bottom deck + top-anchored full-width display**
@@ -28,6 +30,19 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
   typing since iPadOS already provides Tab/Shift/Enter/Backspace) so nothing at the bottom of
   the remote screen is buried behind the keyboard; dismissing the keyboard snaps right back
   to full width.
+- **iPadOS Stage Manager, Split View, Magic Keyboard & Apple Pencil polish**:
+  - Multi-window keyboard isolation: ignores native keyboard show events broadcast to
+    unfocused/background OMG scenes when another app opens the keyboard, listens to
+    `keyboardDidHide`, and clears keyboard state immediately on window `blur` / scene
+    deactivation so the bottom bar never gets stuck mid-screen.
+  - Floating / undocked iPad keyboard and hardware-keyboard shortcut-bar (`< 120 px`)
+    filtering so neither lifts the bottom bar or shrinks the desktop.
+  - Attached hardware keyboard (Magic Keyboard / Bluetooth) auto-tucks the on-screen 2-row
+    key deck until `Keys` is tapped, maximizing remote desktop height.
+  - Narrow Stage Manager windows keep the toolbar scrollable with `More` pinned and add
+    corner clearance away from iPadOS's bottom-right window-resize grab handle.
+  - Apple Pencil hover shows a full-contrast live cursor (`data-mode="pen"`) while hovering
+    above the screen even in Direct touch mode.
 - **New default `Essentials` key set** (`builtin:essentials`): puts `Ctrl+C`, `Ctrl+V`,
   `Ctrl+X`, `Enter`, `Backspace`, `Tab`, `Esc`, modifiers, and `Alt+Tab` up front with no
   arrow-key clutter (`General` and all other built-in sets remain available in the switcher).
@@ -52,7 +67,7 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
   and 0→255 LCD ghosting; transitions tighten to `75 ms` without live-video
   `backdrop-filter` blur smear; settled viewport transforms snap to physical Retina device
   pixels (`0.5 px` at 2× DPR) to keep remote text razor-sharp.
-- Version bumped to `1.2.1` (untagged pre-release on TestFlight, Build `89`).
+- Release `1.2.1` (tagged `v1.2.1`).
 
 ### Fixed
 
@@ -245,6 +260,7 @@ First public version.
   planned, but release signing has not run yet, so none is attached to the release.)
 - iOS builds uploaded to TestFlight from `main` by the public workflow.
 
+[1.2.1]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v1.2.1
 [1.1.1]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v1.1.1
 [1.1.0]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v1.1.0
 [1.0.1]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v1.0.1

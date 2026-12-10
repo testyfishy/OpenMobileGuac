@@ -208,6 +208,11 @@
   opacity: 0.55;
 }
 
+/* Apple Pencil hover: crisp full-contrast pointer so hover targeting feels effortless. */
+.omg-cursor[data-mode='pen'] {
+  opacity: 1;
+}
+
 .omg-cursor [data-cursor-image] canvas {
   display: block;
 }
@@ -2657,4 +2662,26 @@
   border-left: 1px solid var(--_border);
   padding-left: 10px;
   border-radius: var(--_radius);
+}
+
+/* iPadOS Stage Manager / Split View multi-window polish:
+   keep bottom-right controls clear of iPadOS's curved resize grab handle, and let the
+   scrollable tool strip flex cleanly inside narrow multi-window panes so More never clips. */
+.omg-session[data-multiwindow='true'] .omg-toolbar--dock-bottom {
+  padding-right: calc(env(safe-area-inset-right, 0px) + 22px);
+}
+
+.omg-session[data-multiwindow='true'] .omg-toolbar--dock-bottom .omg-toolbar__scroll {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: safe center;
+}
+
+.omg-session[data-multiwindow='true'] .omg-toolbar--dock-bottom .omg-tool {
+  flex: 0 0 auto;
+  min-width: 60px;
+}
+
+.omg-session[data-multiwindow='true'] .omg-toolbar--dock-bottom .omg-tool--more {
+  flex: none;
 }

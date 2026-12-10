@@ -3,6 +3,7 @@ import {
   classifyWindow,
   cutoutFrom,
   foldFromSignals,
+  isMultiWindow,
   NO_FOLD,
   sameShape,
   shapeOf,
@@ -217,5 +218,21 @@ describe('foldFromSignals', () => {
 
   it('posture "continuous": no fold', () => {
     expect(foldFromSignals({ ...base, posture: 'continuous', angle: 90 })).toEqual(NO_FOLD);
+  });
+});
+
+describe('isMultiWindow (iPadOS Stage Manager / Split View)', () => {
+  const IPAD_13 = { width: 1366, height: 1024 };
+  const IPHONE = { width: 852, height: 393 };
+
+  it('detects Stage Manager and Split View windows on iPad', () => {
+    expect(isMultiWindow({ width: 650, height: 1024 }, IPAD_13)).toBe(true);
+    expect(isMultiWindow({ width: 1050, height: 860 }, IPAD_13)).toBe(true);
+  });
+
+  it('is false for full-screen iPad windows (either orientation) and phones', () => {
+    expect(isMultiWindow(IPAD_13, IPAD_13)).toBe(false);
+    expect(isMultiWindow({ width: 1024, height: 1366 }, IPAD_13)).toBe(false);
+    expect(isMultiWindow({ width: 393, height: 800 }, IPHONE)).toBe(false);
   });
 });

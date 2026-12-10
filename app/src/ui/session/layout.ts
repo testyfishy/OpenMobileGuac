@@ -123,3 +123,59 @@ export function visualViewportInset(
   const visibleBottom = visualTop + visualHeight;
   return nn(containerBottom - visibleBottom);
 }
+
+/**
+ * Tallest iPadOS hardware-keyboard shortcut/autocorrect pill bar (typically 50–69 px).
+ * Docked software keyboards on phones and tablets are always ≥ 200 px, so anything below
+ * this threshold is a hardware-keyboard accessory bar rather than a full soft keyboard.
+ */
+export const MIN_FULL_SOFTWARE_KEYBOARD_PX = 120;
+
+export interface NativeKeyboardGateInput {
+  readonly open: boolean;
+  readonly height: number;
+  /** `will` before the show animation completes, `did` once layout has settled. */
+  readonly phase?: 'will' | 'did';
+  /** False for unfocused background windows in iPadOS Stage Manager / Split View. */
+  readonly windowFocused: boolean;
+  /** False when the document is hidden/backgrounded. */
+  readonly documentVisible: boolean;
+  /** True when an editable input inside this app currently holds focus. */
+  readonly inputFocused: boolean;
+  /** True on non-phone tablets (iPad 11"/13"). */
+  readonly tablet?: boolean;
+  /**
+   * Measured bottom area currently covered by the keyboard after layout (`max(shrink, vvInset)`).
+   * On `did` show on a tablet, a 0 px value means an undocked / floating iPad keyboard (or a
+   * phantom event from another Stage Manager window), so the dock should stay at the bottom.
+   */
+  readonly viewportCoveredPx?: number;
+}
+
+/**
+ * Filter native Capacitor Keyboard events so background Stage Manager windows, iPadOS
+ * hardware-keyboard shortcut bars (< 120 px), and floating/undocked iPad keyboards never
+ * lift the bottom toolbar into mid-air or shrink the remote desktop. Pure.
+ */
+export function resolveNativeKeyboard(input: NativeKeyboardGateInput): {
+  readonly open: boolean;
+  readonly height: number;
+} {
+  if (!input.open) return { open: false, height: 0 };
+  if (!input.windowFocused || !input.documentVisible || !input.inputFocused) {
+    return { open: false, height: 0 };
+  }
+  const h = nn(input.height);
+  if (h > 0 && h < MIN_FULL_SOFTWARE_KEYBOARD_PX) {
+    return { open: false, height: 0 };
+  }
+  if (
+    input.phase === 'did' &&
+    input.tablet === true &&
+    input.viewportCoveredPx !== undefined &&
+    input.viewportCoveredPx < 20
+  ) {
+    return { open: false, height: 0 };
+  }
+  return { open: true, height: h };
+}
