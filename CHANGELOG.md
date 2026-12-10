@@ -11,6 +11,50 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ## [Unreleased]
 
+### Added
+
+- **iPad landscape dual-rail U-frame** (`Settings › Toolbar & layout › Tablet side rails`,
+  default `Auto (tablets)`): on wide landscape tablets (iPad Air 13", iPad 11", iPad mini
+  landscape), flanks the remote desktop with a **Left thumb rail** (`Tab`, `Esc`, `Ctrl`,
+  `Shift`, `Alt`, `Win`, `Alt+Tab`, plus key-set switcher) and a **Right thumb rail**
+  (`Ctrl+C`, `Ctrl+V`, `Ctrl+X`, `Enter`, `Backspace` with subtle action sublabels) above
+  the centered bottom toolbar. Both rails and the bottom dock reserve exact insets via
+  `ResizeObserver` so the remote desktop frames cleanly in the center with zero occluded
+  pixels and toggles off in one tap via the toolbar's Extra keys button.
+- **New default `Essentials` key set** (`builtin:essentials`): puts `Ctrl+C`, `Ctrl+V`,
+  `Ctrl+X`, `Enter`, `Backspace`, `Tab`, `Esc`, modifiers, and `Alt+Tab` up front with no
+  arrow-key clutter (`General` and all other built-in sets remain available in the switcher).
+- **Visual tap contact ring** on the remote stage (accent ring for left-click, amber ring
+  for right-click when haptic feedback is enabled) for immediate on-glass click confirmation
+  on iPads without a Taptic Engine (respects `prefers-reduced-motion`).
+- **Core protocol, precision & recovery redesign** (PR #18 across mobile `app/` and
+  `duoguac-cpp/`): closed-loop `SyncGovernor` with input-first outbound scheduling and
+  zombie-tunnel probe, cursor-bitmap semantics (magnetic micro-precision on resize borders
+  and links, non-intrusive 1-tap `Type` pill on I-beam cursors, damage-guided viewport
+  follow when zoomed, optional 3× optical precision loupe), high-RTT (>60 ms) password-safe
+  speculative local typing echo, frozen-frame reconnect hold, multi-session background
+  canvas hibernation, and a shared 94-vector `protocol-conformance/` test suite.
+
+### Changed
+
+- **60 Hz IPS display & tactile UI optimizations** across both the session chrome and app
+  shell: `ChromeButton` holds a 90 ms (~5–6 frame at 60 Hz) multi-frame tactile press latch
+  with instant `0 ms` press-in; keycaps, toolbar controls, and shell buttons use raised
+  keycap relief and high-contrast press rims; dark theme and session stage backdrop are
+  calibrated to neutral dark slate (`#12151b`) instead of pure `#000` to reduce IPS glow
+  and 0→255 LCD ghosting; transitions tighten to `75 ms` without live-video
+  `backdrop-filter` blur smear; settled viewport transforms snap to physical Retina device
+  pixels (`0.5 px` at 2× DPR) to keep remote text razor-sharp.
+- Version bumped to `1.2.1` (untagged pre-release on TestFlight, Build `87`).
+
+### Fixed
+
+- `SafeDisplayAdapter` eliminates `ImageDecoder`/`ImageBitmap`/`VideoFrame` leaks and
+  deferred-queue deadlocks without modifying upstream `guacamole-common-js`, paired with
+  `FastGuacParser` and `InputCoalescer` pointer wire-rate reduction.
+- `duoguac-cpp`: off-GUI-thread `QThreadPool` tile decode, dirty-region cached compositor
+  with cursor-only fast path, and frame-aligned stereo L16 audio ring buffer.
+
 ## [1.1.1] - 2026-11-21
 
 ### Fixed
