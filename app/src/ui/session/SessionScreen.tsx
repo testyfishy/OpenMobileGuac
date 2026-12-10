@@ -362,8 +362,6 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const keyBarRef = useRef<HTMLDivElement>(null);
   const dockRef = useRef<HTMLDivElement>(null);
   const keyColRef = useRef<HTMLDivElement>(null);
-  const leftRailRef = useRef<HTMLDivElement>(null);
-  const rightRailRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
   /** A soft keyboard is open by the native events (any field's, not only the hidden one). */
@@ -611,20 +609,29 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   );
   const docked = toolbarStyle !== 'floating';
   const dockBottom = toolbarStyle === 'dock-bottom';
-  const [reserve, setReserve] = useState<Edges>(NO_EDGES);
-  const [liveDockBottom, setLiveDockBottom] = useState(0);
+  const tabletDeckShown = tabletRails && keyBarVisible && active;
+  // On landscape tablets with the bottom deck active, anchor the remote desktop flush to
+  // the top margin so a 16:9 desktop spans 100% width with all spare height reclaimed below.
   useEffect(() => {
-    const el = toolbarRef.current;
-    if (!docked || !el || !active) {
+    controller.setDisplayAlignY(tabletRails && !split ? 'top' : 'center');
+  }, [controller, tabletRails, split]);
+  const [reserve, setReserve] = useState<Edges>(NO_EDGES);
+  useEffect(() => {
+    // When the multi-row tablet bottom deck is shown above a bottom-docked toolbar, reserve
+    // the entire bottom dock height so the top-aligned desktop never goes behind the keys.
+    const measureEl =
+      dockBottom && tabletDeckShown ? (dockRef.current ?? toolbarRef.current) : toolbarRef.current;
+    if (!docked || !measureEl || !active) {
       setReserve((r) => (sameEdges(r, NO_EDGES) ? r : NO_EDGES));
-      setLiveDockBottom(0);
       return;
     }
     const report = () => {
-      // Docked at the bottom, the toolbar rides above the keyboard and drops its safe-area
+      // Docked at the bottom, the dock rides above the keyboard and drops its safe-area
       // padding: keep the keyboard-closed reserve so the desktop does not rescale.
-      const next = dockReserve(toolbarStyle, { width: el.offsetWidth, height: el.offsetHeight });
-      setLiveDockBottom(dockBottom ? next.bottom : 0);
+      const next = dockReserve(toolbarStyle, {
+        width: measureEl.offsetWidth,
+        height: measureEl.offsetHeight,
+      });
       setReserve((r) => {
         const keepBottom =
           dockBottom && keyboardActive && r.bottom > 0 && r.top + r.left + r.right === 0;
@@ -632,10 +639,10 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       });
     };
     const ro = new ResizeObserver(report);
-    ro.observe(el);
+    ro.observe(measureEl);
     report();
     return () => ro.disconnect();
-  }, [docked, dockBottom, toolbarStyle, active, keyboardActive]);
+  }, [docked, dockBottom, toolbarStyle, active, keyboardActive, tabletDeckShown]);
   // ---- Key column (landscape phones): the key bar at a side, in the spare width. Its space
   // is reserved like a side toolbar's (added to it when both share a side), so the desktop is
   // fitted beside it and nothing is pushed up; the column is not part of the keyboard inset.
@@ -695,37 +702,10 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   }).set;
   const sets = switchableSets(library, legacy);
   const tabletSplit = tabletRails ? splitTabletRails(activeSet.rows, tabletFnOn) : null;
-  const tabletRailsShown = tabletRails && keyBarVisible && active;
-  const hasLeftRail = tabletRailsShown && (tabletSplit?.left.length ?? 0) > 0;
-  const hasRightRail = tabletRailsShown && (tabletSplit?.right.length ?? 0) > 0;
-  const [railReserve, setRailReserve] = useState<Edges>(NO_EDGES);
-  useEffect(() => {
-    const leftEl = hasLeftRail ? leftRailRef.current : null;
-    const rightEl = hasRightRail ? rightRailRef.current : null;
-    if (!leftEl && !rightEl) return;
-    const report = () => {
-      const leftW = leftEl ? leftEl.offsetWidth : 0;
-      const rightW = rightEl ? rightEl.offsetWidth : 0;
-      const next: Edges = {
-        top: 0,
-        bottom: 0,
-        left: Number.isFinite(leftW) && leftW > 0 ? Math.round(leftW) : 0,
-        right: Number.isFinite(rightW) && rightW > 0 ? Math.round(rightW) : 0,
-      };
-      setRailReserve((r) => (sameEdges(r, next) ? r : next));
-    };
-    const ro = new ResizeObserver(report);
-    if (leftEl) ro.observe(leftEl);
-    if (rightEl) ro.observe(rightEl);
-    report();
-    return () => ro.disconnect();
-  }, [hasLeftRail, hasRightRail]);
-
-  const activeRailReserve = hasLeftRail || hasRightRail ? railReserve : NO_EDGES;
-  const totalReserve = useMemo(
-    () => addEdges(addEdges(reserve, colReserve), activeRailReserve),
-    [reserve, colReserve, activeRailReserve],
-  );
+  // Multi-row bottom deck order: primary editing actions (Ctrl+C/V/X, Enter, Backspace) on top,
+  // modifiers & window switching (Tab, Esc, Ctrl, Shift, Alt, Win, Alt+Tab) directly below.
+  const tabletDeckRows = tabletSplit ? [...tabletSplit.right, ...tabletSplit.left] : null;
+  const totalReserve = useMemo(() => addEdges(reserve, colReserve), [reserve, colReserve]);
   useEffect(() => {
     // Split layout: the stage ends above the trackpad, so a bottom dock covers only that.
     controller.setReservedInsets(split ? { ...totalReserve, bottom: 0 } : totalReserve);
@@ -963,11 +943,10 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     '--omg-split-display': splitDisplay,
     '--omg-dock-top': `${reserve.top}px`,
     '--omg-dock-bottom': `${reserve.bottom}px`,
-    '--omg-rail-bottom': `${liveDockBottom}px`,
-    // Side toolbar + key column / tablet rails: what sheets, pills and toasts keep clear of.
+    // Side toolbar + key column: what sheets, pills and toasts keep clear of.
     '--omg-dock-left': `${totalReserve.left}px`,
     '--omg-dock-right': `${totalReserve.right}px`,
-    // The toolbar alone: a key column or tablet rail on its side sits next to it.
+    // The toolbar alone: a key column on its side sits next to it.
     '--omg-toolbar-left': `${reserve.left}px`,
     '--omg-toolbar-right': `${reserve.right}px`,
   } as CSSProperties;
@@ -1084,10 +1063,18 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         },
       }
     : {};
-  const keyBar = !tabletRails && keyBarVisible && (
+  const keyBar = keyBarVisible && (
     <KeyBar
       modifiers={snap.modifiers}
       layout={activeSet.rows}
+      {...(tabletRails && tabletDeckRows
+        ? {
+            tabletDeck: true,
+            railGroups: tabletDeckRows,
+            fnOn: tabletFnOn,
+            onFnToggle: () => setTabletFnOn((v) => !v),
+          }
+        : {})}
       onKey={(name) => controller.pressKey(name)}
       onModifier={(mod) => controller.tapModifier(mod)}
       onCombo={runComboText}
@@ -1109,59 +1096,6 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       {...(keyColumn ? { column: keyColumn } : {})}
     />
   );
-  const leftRailBar = hasLeftRail && tabletSplit && (
-    <KeyBar
-      modifiers={snap.modifiers}
-      layout={activeSet.rows}
-      railGroups={tabletSplit.left}
-      tabletRail
-      column="left"
-      ariaLabel={t.keyBar.leftRail}
-      fnOn={tabletFnOn}
-      onFnToggle={() => setTabletFnOn((v) => !v)}
-      onKey={(name) => controller.pressKey(name)}
-      onModifier={(mod) => controller.tapModifier(mod)}
-      onCombo={runComboText}
-      onText={(text) => controller.typeText(text)}
-      onSaved={runSaved}
-      combos={library.combos}
-      setName={keySetName(activeSet)}
-      onNextSet={() => chooseSet(stepSet(sets, activeSet.id, 1).id, true)}
-      {...(settings.keySetLongPress ? { onPickSet: () => setMenu('keypicker') } : {})}
-      {...keyBarSwipeHandler}
-    />
-  );
-  const rightRailBar = hasRightRail && tabletSplit && (
-    <KeyBar
-      modifiers={snap.modifiers}
-      layout={activeSet.rows}
-      railGroups={tabletSplit.right}
-      tabletRail
-      column="right"
-      ariaLabel={t.keyBar.rightRail}
-      fnOn={tabletFnOn}
-      onFnToggle={() => setTabletFnOn((v) => !v)}
-      onKey={(name) => controller.pressKey(name)}
-      onModifier={(mod) => controller.tapModifier(mod)}
-      onCombo={runComboText}
-      onText={(text) => controller.typeText(text)}
-      onSaved={runSaved}
-      combos={library.combos}
-      {...(!hasLeftRail
-        ? {
-            setName: keySetName(activeSet),
-            onNextSet: () => chooseSet(stepSet(sets, activeSet.id, 1).id, true),
-            ...(settings.keySetLongPress ? { onPickSet: () => setMenu('keypicker') } : {}),
-          }
-        : {})}
-      onCollapse={
-        split || !settings.keyBarCollapseButton ? undefined : () => setKeyBarMode('hidden')
-      }
-      keyboardActive={keyboardActive}
-      onHideKeyboard={toggleKeyboard}
-      {...keyBarSwipeHandler}
-    />
-  );
   const keyBarSlot = (
     <div ref={keyBarRef} className="omg-keybar-slot">
       {textBarVisible && (
@@ -1176,7 +1110,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
           }}
         />
       )}
-      {!keyColumn && !tabletRails && keyBar}
+      {!keyColumn && keyBar}
     </div>
   );
 
@@ -1191,8 +1125,8 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         data-split={split ? 'on' : 'off'}
         data-immersive={settings.immersive ? 'on' : 'off'}
         data-toolbar={toolbarStyle}
-        data-keybar={tabletRails ? 'rails' : (keyColumn ?? 'bottom')}
-        data-tablet-rails={tabletRails ? (tabletRailsShown ? 'on' : 'hidden') : 'off'}
+        data-keybar={tabletRails ? 'deck' : (keyColumn ?? 'bottom')}
+        data-tablet-deck={tabletRails ? (tabletDeckShown ? 'on' : 'hidden') : 'off'}
         data-cutout={landscape ? cutout : 'unknown'}
         data-active={active ? 'true' : 'false'}
         aria-hidden={active ? undefined : true}
@@ -1272,24 +1206,6 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                   data-edge={toolbarStyle === `dock-${keyColumn}` ? 'inner' : 'outer'}
                 >
                   {keyBar}
-                </div>
-              )}
-              {hasLeftRail && (
-                <div
-                  ref={leftRailRef}
-                  className="omg-keycol omg-keycol--left omg-rail omg-rail--left"
-                  data-edge={toolbarStyle === 'dock-left' ? 'inner' : 'outer'}
-                >
-                  {leftRailBar}
-                </div>
-              )}
-              {hasRightRail && (
-                <div
-                  ref={rightRailRef}
-                  className="omg-keycol omg-keycol--right omg-rail omg-rail--right"
-                  data-edge={toolbarStyle === 'dock-right' ? 'inner' : 'outer'}
-                >
-                  {rightRailBar}
                 </div>
               )}
               <div ref={dockRef} className="omg-dock">

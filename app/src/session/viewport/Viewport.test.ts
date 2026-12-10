@@ -7,6 +7,7 @@ import {
   clampToRemotePixel,
   createViewport,
   setAlignX,
+  setAlignY,
   ensureVisible,
   fitScreenScale,
   isFlinging,
@@ -340,6 +341,24 @@ describe('Viewport coordinate mapping', () => {
     expect(toCssTransform(settled)).toBe('translate3d(-10.5px, -20.5px, 0) scale(1)');
     const flinging = { ...settled, velocityX: -0.5, velocityY: 0 };
     expect(toCssTransform(flinging)).toBe('translate3d(-10.37px, -20.61px, 0) scale(1)');
+  });
+
+  it('anchors a full-width 16:9 desktop flush to the top safe-area margin when alignY is top', () => {
+    // iPad Air 13" landscape (1366×1024), 24px top status bar, 174px bottom deck reserve.
+    const vp13 = createViewport({
+      remote: { width: 1920, height: 1080 },
+      screen: { width: 1366, height: 1024 },
+      insets: { top: 24, right: 0, bottom: 174, left: 0 },
+      alignY: 'top',
+      mode: 'fit-screen',
+      pixelRatio: 2,
+    });
+    expect(vp13.offsetX).toBe(0);
+    expect(vp13.offsetY).toBe(24);
+    expect(scaleOf(vp13)).toBeCloseTo(1366 / 1920, 5);
+    // Switching back to center re-centres the shorter desktop vertically in the remaining area.
+    const centered = setAlignY(vp13, 'center');
+    expect(centered.offsetY).toBeGreaterThan(24);
   });
 });
 

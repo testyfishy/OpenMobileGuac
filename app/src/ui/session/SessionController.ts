@@ -84,6 +84,7 @@ import {
   applyViewportCommands,
   createViewport,
   setAlignX,
+  setAlignY,
   ensureVisible,
   isFlinging,
   isZoomedIn,
@@ -100,6 +101,7 @@ import {
   type Insets,
   type Size,
   type ViewportState,
+  type AlignY,
 } from '../../session/viewport/Viewport.ts';
 import {
   extraButtonCombo,
@@ -1878,6 +1880,16 @@ export class SessionController {
    * Space a docked toolbar takes at the edges (CSS px, its safe-area padding included). The
    * desktop is fitted into what is left, so the toolbar never covers it.
    */
+  private alignY: AlignY = 'center';
+
+  /** Anchor shorter remote desktops to the top margin (tablet bottom deck) or centre. */
+  setDisplayAlignY(alignY: AlignY): void {
+    if (this.alignY === alignY) return;
+    this.alignY = alignY;
+    this.setViewport(setAlignY(this.viewport, alignY));
+  }
+
+  /** Space taken by a docked toolbar; subtracted from the screen so the desktop fits beside it. */
   setReservedInsets(edges: Insets): void {
     const r = {
       top: Math.max(0, Math.round(edges.top)),
@@ -2080,6 +2092,7 @@ export class SessionController {
         insets,
         frame,
         alignX: this.settings.displayAlign,
+        alignY: this.alignY,
         keyboardInset,
         mode: this.settings.fitMode,
         pixelRatio: devicePixelRatio(),
@@ -2107,6 +2120,7 @@ export class SessionController {
             insets: prev.insets,
             ...(prev.frame ? { frame: prev.frame } : {}),
             alignX: this.settings.displayAlign,
+            alignY: this.alignY,
             keyboardInset: prev.keyboardInset,
             mode: this.settings.fitMode,
             pixelRatio: devicePixelRatio(),

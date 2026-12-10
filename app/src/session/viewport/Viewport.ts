@@ -43,6 +43,9 @@ export const FIT_MODES: readonly FitMode[] = [
 export type AlignX = 'left' | 'center' | 'right';
 export const ALIGN_X: readonly AlignX[] = ['left', 'center', 'right'];
 
+/** Where content shorter than the free height sits (`top` for tablet landscape bottom deck). */
+export type AlignY = 'top' | 'center';
+
 export interface Point {
   readonly x: number;
   readonly y: number;
@@ -102,6 +105,8 @@ export interface ViewportState {
   readonly frame?: Insets;
   /** Horizontal position of content narrower than the free width. Absent: centre. */
   readonly alignX?: AlignX;
+  /** Vertical position of content shorter than the free height. Absent: centre. */
+  readonly alignY?: AlignY;
   readonly mode: FitMode;
   /** Device pixels per CSS pixel (`window.devicePixelRatio`); used by `one-to-one`. */
   readonly pixelRatio: number;
@@ -123,6 +128,7 @@ export interface CreateViewportOptions {
   readonly keyboardInset?: number;
   readonly frame?: Insets;
   readonly alignX?: AlignX;
+  readonly alignY?: AlignY;
   readonly mode?: FitMode;
   /** Default 1. */
   readonly pixelRatio?: number;
@@ -380,6 +386,7 @@ export function offsetBounds(state: ViewportState): { x: AxisBounds; y: AxisBoun
       vis.height,
       f.top,
       Math.max(0, state.screen.height - f.top - fBottom),
+      state.alignY === 'top' ? 'left' : 'center',
     ),
   };
 }
@@ -414,6 +421,7 @@ export function createViewport(options: CreateViewportOptions): ViewportState {
     keyboardInset: nonNegative(options.keyboardInset ?? 0),
     ...(options.frame ? { frame: sanitizeInsets(options.frame) } : {}),
     ...(options.alignX ? { alignX: options.alignX } : {}),
+    ...(options.alignY ? { alignY: options.alignY } : {}),
     mode: options.mode ?? 'fit-screen',
     pixelRatio:
       options.pixelRatio !== undefined &&
@@ -444,6 +452,11 @@ export function resetToMode(state: ViewportState): ViewportState {
 /** Change where narrow content sits; the view is re-clamped (no zoom change). */
 export function setAlignX(state: ViewportState, alignX: AlignX): ViewportState {
   return clampPan({ ...state, alignX });
+}
+
+/** Change where short content sits vertically (`top` anchors to the top margin). */
+export function setAlignY(state: ViewportState, alignY: AlignY): ViewportState {
+  return clampPan({ ...state, alignY });
 }
 
 export function setMode(state: ViewportState, mode: FitMode): ViewportState {

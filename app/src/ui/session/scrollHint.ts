@@ -20,9 +20,20 @@ export function scrollMore(offset: number, max: number): ScrollMore {
 export function scrollHint(el: HTMLElement | null): (() => void) | undefined {
   if (!el) return undefined;
   const update = () => {
+    const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+    const isColumn =
+      cs?.flexDirection === 'column' ||
+      (cs?.overflowX === 'hidden' && (cs?.overflowY === 'auto' || cs?.overflowY === 'scroll'));
     const maxX = el.scrollWidth - el.clientWidth;
     const maxY = el.scrollHeight - el.clientHeight;
-    const vertical = maxY > 1 && maxX <= 1;
+    // Never misclassify a horizontal scroll row (e.g. bottom toolbar with 1–2 px shadow/subpixel
+    // overflow) as vertically scrollable: doing so applies a 28 px bottom fade mask over labels.
+    const vertical =
+      isColumn ||
+      (maxY > 1 &&
+        maxX <= 1 &&
+        cs?.overflowY !== 'hidden' &&
+        !cs?.flexDirection?.startsWith('row'));
     el.dataset['axis'] = vertical ? 'y' : 'x';
     el.dataset['more'] = vertical
       ? scrollMore(el.scrollTop, maxY)

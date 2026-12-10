@@ -383,9 +383,9 @@ export const sessionEs: SessionStrings = {
       left: 'Lado izquierdo',
       right: 'Lado derecho',
     },
-    tabletRails: 'Barras laterales de tableta (iPad en horizontal)',
+    tabletRails: 'Panel inferior de tableta (iPad en horizontal)',
     tabletRailsHint:
-      'En pantallas anchas en horizontal (iPad 11"/13"), coloca modificadores y Tab en el lateral izquierdo y Copiar/Pegar/Cortar/Enter/Retroceso en el derecho, sobre la barra inferior, sin tapar el escritorio remoto.',
+      'En tabletas anchas en horizontal (iPad 11"/13"), fija el escritorio remoto a todo lo ancho en el borde superior y apila Copiar/Pegar/Cortar/Enter/Retroceso y modificadores/Tab en el espacio inferior sobre la barra.',
     tabletRailsOptions: {
       auto: 'Auto (tabletas)',
       on: 'Siempre',

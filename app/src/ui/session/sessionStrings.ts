@@ -386,9 +386,9 @@ export const sessionStringsEn = {
       left: 'Left side',
       right: 'Right side',
     },
-    tabletRails: 'Tablet side rails (iPad landscape)',
+    tabletRails: 'Tablet bottom deck (iPad landscape)',
     tabletRailsHint:
-      'On wide landscape screens (iPad 11"/13"), place modifiers & Tab on the left rail and Copy/Paste/Cut/Enter/Backspace on the right rail above the bottom toolbar so the extra screen space works for you without covering the remote desktop.',
+      'On wide landscape tablets (iPad 11"/13"), anchor the full-width remote desktop to the top margin and stack Copy/Paste/Cut/Enter/Backspace and modifiers/Tab cleanly in the bottom space above the toolbar.',
     tabletRailsOptions: {
       auto: 'Auto (tablets)',
       on: 'Always',

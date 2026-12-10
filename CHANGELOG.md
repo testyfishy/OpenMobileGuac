@@ -13,14 +13,15 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ### Added
 
-- **iPad landscape dual-rail U-frame** (`Settings › Toolbar & layout › Tablet side rails`,
-  default `Auto (tablets)`): on wide landscape tablets (iPad Air 13", iPad 11", iPad mini
-  landscape), flanks the remote desktop with a **Left thumb rail** (`Tab`, `Esc`, `Ctrl`,
-  `Shift`, `Alt`, `Win`, `Alt+Tab`, plus key-set switcher) and a **Right thumb rail**
-  (`Ctrl+C`, `Ctrl+V`, `Ctrl+X`, `Enter`, `Backspace` with subtle action sublabels) above
-  the centered bottom toolbar. Both rails and the bottom dock reserve exact insets via
-  `ResizeObserver` so the remote desktop frames cleanly in the center with zero occluded
-  pixels and toggles off in one tap via the toolbar's Extra keys button.
+- **iPad landscape multi-layered bottom deck + top-anchored full-width display**
+  (`Settings › Toolbar & layout › Tablet bottom deck`, default `Auto (tablets)`): on wide
+  landscape tablets (iPad Air 13", iPad 11", iPad mini landscape), gives the remote desktop
+  100% full horizontal width anchored flush to the top margin (`alignY: 'top'`) and uses the
+  reclaimed vertical space underneath for a centered 2-row key deck — **Row 1:** `Ctrl+C`
+  (`Copy`), `Ctrl+V` (`Paste`), `Ctrl+X` (`Cut`), `Enter`, `Backspace`; **Row 2:** `Tab`,
+  `Esc`, `Ctrl`, `Shift`, `Alt`, `Win`, `Alt+Tab` (`Switch`) + set switcher — sitting cleanly
+  above the centered bottom toolbar (`Keys` toggles the key deck in one tap; exact bottom
+  insets reserved via `ResizeObserver` so zero desktop pixels are covered).
 - **New default `Essentials` key set** (`builtin:essentials`): puts `Ctrl+C`, `Ctrl+V`,
   `Ctrl+X`, `Enter`, `Backspace`, `Tab`, `Esc`, modifiers, and `Alt+Tab` up front with no
   arrow-key clutter (`General` and all other built-in sets remain available in the switcher).
@@ -45,9 +46,14 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
   and 0→255 LCD ghosting; transitions tighten to `75 ms` without live-video
   `backdrop-filter` blur smear; settled viewport transforms snap to physical Retina device
   pixels (`0.5 px` at 2× DPR) to keep remote text razor-sharp.
-- Version bumped to `1.2.1` (untagged pre-release on TestFlight, Build `87`).
+- Version bumped to `1.2.1` (untagged pre-release on TestFlight, Build `88`).
 
 ### Fixed
+
+- Fixed hazy bottom toolbar text on iPad/mobile where `scrollHint` could misclassify a
+  horizontal toolbar with 1–2 px shadow/subpixel vertical overflow as vertically scrollable
+  and apply a 28 px fade mask across the bottom labels; raised bottom toolbar labels to crisp
+  high-contrast `12 px` semibold with non-glaring active pills.
 
 - `SafeDisplayAdapter` eliminates `ImageDecoder`/`ImageBitmap`/`VideoFrame` leaks and
   deferred-queue deadlocks without modifying upstream `guacamole-common-js`, paired with

@@ -380,6 +380,7 @@
   display: flex;
   gap: 2px;
   overflow-x: auto;
+  overflow-y: hidden;
   scrollbar-width: none;
   overscroll-behavior: contain;
 }
@@ -428,20 +429,26 @@
 }
 
 .omg-tool__label {
-  font-size: 11px;
-  color: var(--_muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--_text);
   white-space: nowrap;
+  -webkit-font-smoothing: subpixel-antialiased;
 }
 
 .omg-tool--on,
 .omg-tool--mode-trackpad {
-  background: var(--_accent);
-  color: var(--_accent-text);
+  background: color-mix(in srgb, var(--_accent) 20%, var(--_surface-2));
+  border-color: var(--_accent);
+  color: var(--_accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--_accent) 35%, transparent);
 }
 
 .omg-tool--on .omg-tool__label,
 .omg-tool--mode-trackpad .omg-tool__label {
-  color: var(--_accent-text);
+  color: var(--_text);
+  font-weight: 700;
 }
 
 .omg-tool--danger {
@@ -515,6 +522,7 @@
   display: flex;
   gap: 4px;
   overflow-x: auto;
+  overflow-y: hidden;
   /* Vertical moves stay with the bar (swipe down to hide the keyboard). */
   touch-action: pan-x;
   scrollbar-width: none;
@@ -2475,49 +2483,64 @@
   overflow: hidden;
 }
 
-/* ---- Tablet / iPad landscape dual-rail U-frame -------------------------------------------- */
+/* ---- Tablet / iPad landscape multi-layered bottom deck (top-anchored full-width screen) --- */
 
-.omg-rail {
-  bottom: calc(var(--_kb) + var(--omg-rail-bottom, 0px));
+.omg-keybar--tablet-deck {
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 8px calc(env(safe-area-inset-right, 0px) + 12px) 6px
+    calc(env(safe-area-inset-left, 0px) + 12px);
+  background: var(--omg-surface, #1a1f28);
+  border-top: 1px solid var(--_border);
 }
 
-.omg-keybar--tablet-rail {
-  padding: calc(env(safe-area-inset-top, 0px) + 8px) 6px 8px;
-  background: var(--omg-surface, #1c1f26);
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
+.omg-keybar--tablet-deck .omg-keybar__rows {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
 }
 
-/* When resting directly on a docked bottom bar, the bottom bar already handles the home-bar
-   safe area, so the rails stop flush at its top border without extra bottom padding. */
-.omg-session[data-toolbar='dock-bottom'][data-keyboard='closed']
-  .omg-rail
-  .omg-keybar--tablet-rail {
-  padding-bottom: 8px;
-}
-
-.omg-keybar--tablet-rail .omg-keybar__col {
-  gap: 8px;
+.omg-keybar--tablet-deck .omg-keybar__row {
   justify-content: safe center;
+  padding: 1px 0 3px;
 }
 
-.omg-keybar--tablet-rail .omg-key {
-  width: 62px;
-  min-height: 50px;
-  padding: 4px 3px;
-  border-radius: 12px;
-  font-size: 13px;
+.omg-keybar__row--deck-primary {
+  gap: 10px;
+}
+
+.omg-keybar__row--deck-secondary {
+  gap: 8px;
+}
+
+.omg-keybar--tablet-deck .omg-key {
+  min-width: 72px;
+  min-height: 44px;
+  padding: 4px 12px;
+  border-radius: 11px;
+  font-size: 13.5px;
   font-weight: 600;
   line-height: 1.15;
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.14),
-    0 2.5px 0 rgba(0, 0, 0, 0.48);
+    0 2px 0 rgba(0, 0, 0, 0.45);
 }
 
-.omg-keybar--tablet-rail .omg-key:active:not(:disabled),
-.omg-keybar--tablet-rail .omg-key[data-pressed='true']:not(:disabled),
-.omg-keybar--tablet-rail .omg-key[data-tactile='true']:not(:disabled) {
-  transform: translateY(2px);
+.omg-keybar__row--deck-primary .omg-key {
+  min-width: 92px;
+  min-height: 48px;
+  padding: 4px 14px;
+  font-size: 14px;
+}
+
+.omg-keybar--tablet-deck .omg-key:active:not(:disabled),
+.omg-keybar--tablet-deck .omg-key[data-pressed='true']:not(:disabled),
+.omg-keybar--tablet-deck .omg-key[data-tactile='true']:not(:disabled) {
+  transform: translateY(1.5px);
   border-color: var(--_accent);
   background: color-mix(in srgb, var(--_accent) 26%, var(--_surface-2));
   box-shadow:
@@ -2538,8 +2561,8 @@
 }
 
 .omg-key__sub {
-  font-size: 10px;
-  font-weight: 500;
+  font-size: 10.5px;
+  font-weight: 600;
   color: var(--_muted);
   line-height: 1;
   letter-spacing: 0.01em;
@@ -2547,50 +2570,91 @@
 
 .omg-key--locked .omg-key__sub {
   color: var(--_accent-text);
-  opacity: 0.88;
+  opacity: 0.9;
 }
 
-.omg-keybar--tablet-rail .omg-keybar__pinned {
+.omg-keybar--tablet-deck .omg-keybar__pinned {
+  align-self: stretch;
+  flex-direction: column;
+  justify-content: center;
   gap: 6px;
-  padding-top: 8px;
+  padding-left: 10px;
+  border-left: 1px solid var(--_border);
 }
 
-@media (min-width: 1200px) {
-  /* iPad Air 13" / iPad Pro 13": slightly roomier thumb keycaps while still leaving >88% width. */
-  .omg-keybar--tablet-rail .omg-key {
-    width: 68px;
-    min-height: 54px;
-    font-size: 13.5px;
+.omg-keybar--tablet-deck .omg-key--set {
+  min-width: 84px;
+  min-height: 44px;
+}
+
+/* Compact vertical profile on shorter landscape tablets (e.g. iPad 11" / mini) or keyboard open. */
+@media (max-height: 880px) {
+  .omg-keybar--tablet-deck {
+    padding-top: 6px;
+    padding-bottom: 4px;
+  }
+
+  .omg-keybar--tablet-deck .omg-keybar__rows {
+    gap: 5px;
+  }
+
+  .omg-keybar--tablet-deck .omg-key {
+    min-height: 38px;
+    min-width: 66px;
+    font-size: 13px;
+  }
+
+  .omg-keybar__row--deck-primary .omg-key {
+    min-height: 42px;
+    min-width: 84px;
   }
 }
 
-/* Keep the bottom toolbar sleek and centered on wide tablets instead of stretching buttons. */
-.omg-session[data-tablet-rails='on'] .omg-toolbar--dock-bottom .omg-toolbar__scroll,
-.omg-session[data-tablet-rails='hidden'] .omg-toolbar--dock-bottom .omg-toolbar__scroll {
+.omg-session[data-keyboard='open'] .omg-keybar--tablet-deck {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.omg-session[data-keyboard='open'] .omg-keybar--tablet-deck .omg-key {
+  min-height: 36px;
+}
+
+@media (min-width: 1200px) and (min-height: 900px) {
+  /* iPad Air 13" / iPad Pro 13": generous multi-row bottom deck in the reclaimed 4:3 space. */
+  .omg-keybar__row--deck-primary .omg-key {
+    min-width: 108px;
+    min-height: 50px;
+  }
+
+  .omg-keybar__row--deck-secondary .omg-key {
+    min-width: 82px;
+    min-height: 44px;
+  }
+}
+
+/* Keep the bottom toolbar sleek and centered on wide tablets (More stays next to View). */
+.omg-session[data-tablet-deck='on'] .omg-toolbar--dock-bottom,
+.omg-session[data-tablet-deck='hidden'] .omg-toolbar--dock-bottom {
   justify-content: center;
-  gap: 6px;
+  gap: 8px;
 }
 
-.omg-session[data-tablet-rails='on'] .omg-toolbar--dock-bottom .omg-tool,
-.omg-session[data-tablet-rails='hidden'] .omg-toolbar--dock-bottom .omg-tool {
-  flex: 0 1 108px;
-  min-width: 72px;
+.omg-session[data-tablet-deck='on'] .omg-toolbar--dock-bottom .omg-toolbar__scroll,
+.omg-session[data-tablet-deck='hidden'] .omg-toolbar--dock-bottom .omg-toolbar__scroll {
+  flex: 0 1 auto;
+  justify-content: center;
+  gap: 8px;
 }
 
-/* Center overlays (sheets, pills, badge, toasts) inside the framed desktop between both rails. */
-.omg-session[data-tablet-rails='on'] .omg-sheet-layer,
-.omg-session[data-tablet-rails='on'] .omg-pills,
-.omg-session[data-tablet-rails='on'] .omg-toast-region {
-  left: var(--omg-dock-left, 0px);
-  right: var(--omg-dock-right, 0px);
+.omg-session[data-tablet-deck='on'] .omg-toolbar--dock-bottom .omg-tool,
+.omg-session[data-tablet-deck='hidden'] .omg-toolbar--dock-bottom .omg-tool {
+  flex: 0 1 112px;
+  min-width: 80px;
 }
 
-.omg-session[data-tablet-rails='on'] .omg-badge {
-  left: calc(var(--omg-dock-left, 0px) + 8px);
-}
-
-/* Floating toolbar (if chosen alongside tablet rails) stays clear of the side rails too. */
-.omg-session[data-tablet-rails='on'][data-toolbar='floating'] .omg-dock {
-  left: var(--omg-dock-left, 0px);
-  right: var(--omg-dock-right, 0px);
+.omg-session[data-tablet-deck='on'] .omg-toolbar--dock-bottom .omg-tool--more,
+.omg-session[data-tablet-deck='hidden'] .omg-toolbar--dock-bottom .omg-tool--more {
+  border-left: 1px solid var(--_border);
+  padding-left: 10px;
+  border-radius: var(--_radius);
 }

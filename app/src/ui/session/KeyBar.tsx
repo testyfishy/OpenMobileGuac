@@ -55,12 +55,13 @@ export interface KeyBarProps {
    */
   readonly column?: 'left' | 'right';
   /**
-   * Landscape tablets (iPad 11"/13"): pre-split vertical groups for a left or right thumb
-   * rail, paired with generous touch targets and subtle action sublabels.
+   * Landscape tablets (iPad 11"/13"): pre-split groups for either a multi-layered horizontal
+   * bottom deck (`tabletDeck`) or a side rail (`tabletRail` + `column`).
    */
   readonly railGroups?: readonly (readonly string[])[];
   readonly tabletRail?: boolean;
-  /** Optional controlled Fn toggle state (used when dual tablet rails share one key set). */
+  readonly tabletDeck?: boolean;
+  /** Optional controlled Fn toggle state (used when tablet layouts share one key set). */
   readonly fnOn?: boolean;
   readonly onFnToggle?: () => void;
   /** Optional accessible toolbar label override (e.g. left vs right tablet rail). */
@@ -112,6 +113,7 @@ export function KeyBar({
   column,
   railGroups,
   tabletRail,
+  tabletDeck,
   fnOn: controlledFnOn,
   onFnToggle,
   ariaLabel,
@@ -287,7 +289,7 @@ export function KeyBar({
         </ChromeButton>
       );
     }
-    const hint = tabletRail ? tokenRailHint(token) : undefined;
+    const hint = tabletRail || tabletDeck ? tokenRailHint(token) : undefined;
     if (t.kind === 'combo') {
       return (
         <ChromeButton
@@ -351,10 +353,12 @@ export function KeyBar({
   };
 
   const colGroups = column ? (railGroups ?? columnGroups(layout, fnOn)) : null;
+  const deckRows = !column && tabletDeck && railGroups ? railGroups : null;
   const barCls = [
     'omg-keybar',
     column ? `omg-keybar--column omg-keybar--col-${column}` : '',
     tabletRail ? 'omg-keybar--tablet-rail' : '',
+    tabletDeck ? 'omg-keybar--tablet-deck' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -384,6 +388,20 @@ export function KeyBar({
               </Fragment>
             ))}
           </div>
+        ) : deckRows ? (
+          deckRows.map((row, ri) => (
+            <div
+              key={`${ri}:${row.join(',')}`}
+              ref={scrollHint}
+              className={
+                ri === 0
+                  ? 'omg-keybar__row omg-keybar__row--deck-primary omg-scrollhint'
+                  : 'omg-keybar__row omg-keybar__row--deck-secondary omg-scrollhint'
+              }
+            >
+              {row.map(renderKey)}
+            </div>
+          ))
         ) : (
           rows.map((row, ri) => (
             <div

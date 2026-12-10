@@ -82,26 +82,29 @@ describe('tablet dual-rail split and rendering (iPad landscape)', () => {
     expect(on.right.flat()).not.toContain('F1');
   });
 
-  it('renders tablet rail keycaps with action hints and distinct accessible labels', () => {
+  it('renders a multi-layered horizontal tablet bottom deck with primary actions on top and modifiers below', () => {
     const essentials = BUILTIN_KEY_SETS.find((s) => s.id === ESSENTIALS_SET_ID);
     const split = splitTabletRails(essentials?.rows ?? [], false);
-    const rightHtml = render({
-      column: 'right',
-      tabletRail: true,
-      railGroups: split.right,
-      ariaLabel: 'Right key rail',
-      setName: undefined,
-      onNextSet: undefined,
+    const deckHtml = render({
+      tabletDeck: true,
+      railGroups: [...split.right, ...split.left],
+      setName: 'Essentials',
     });
-    expect(rightHtml).toContain('omg-keybar--tablet-rail');
-    expect(rightHtml).toContain('aria-label="Right key rail"');
-    expect(rightHtml).toContain('omg-key--hinted');
-    expect(rightHtml).toContain('>Copy<');
-    expect(rightHtml).toContain('>Paste<');
-    expect(rightHtml).toContain('>Cut<');
-    expect(rightHtml).toContain('>Enter<');
-    expect(rightHtml).toContain('>Back<');
-    expect(rightHtml).not.toContain('data-set-switch');
+    expect(deckHtml).toContain('omg-keybar--tablet-deck');
+    expect(deckHtml).toContain('aria-orientation="horizontal"');
+    expect(deckHtml).toContain('omg-keybar__row--deck-primary');
+    expect(deckHtml).toContain('omg-keybar__row--deck-secondary');
+    expect(deckHtml).toContain('omg-key--hinted');
+    expect(deckHtml).toContain('>Copy<');
+    expect(deckHtml).toContain('>Paste<');
+    expect(deckHtml).toContain('>Cut<');
+    expect(deckHtml).toContain('>Enter<');
+    expect(deckHtml).toContain('>Back<');
+    expect(deckHtml).toContain('data-set-switch');
+    // Primary action row appears before the secondary modifier row.
+    expect(deckHtml.indexOf('omg-keybar__row--deck-primary')).toBeLessThan(
+      deckHtml.indexOf('omg-keybar__row--deck-secondary'),
+    );
   });
 
   it('keeps a multi-frame 60 Hz IPS tactile flash duration and renders ChromeButton cleanly', () => {
