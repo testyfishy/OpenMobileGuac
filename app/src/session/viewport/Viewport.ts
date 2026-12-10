@@ -303,10 +303,25 @@ export function toTransform(state: ViewportState): Transform {
   return { translateX: state.offsetX, translateY: state.offsetY, scale: scaleOf(state) };
 }
 
-/** CSS transform string for `toTransform` (requires `transform-origin: 0 0`). */
+/** Snap a CSS coordinate to the physical device-pixel grid to keep Retina IPS text crisp. */
+function snapDevicePixel(v: number, pixelRatio: number): number {
+  const dpr = Number.isFinite(pixelRatio) && pixelRatio > 0 ? pixelRatio : 1;
+  const snapped = Math.round(v * dpr) / dpr;
+  return snapped === 0 ? 0 : snapped;
+}
+
+/**
+ * CSS transform string for `toTransform` (requires `transform-origin: 0 0`).
+ * When settled (not actively flinging), translations are snapped to physical device-pixel
+ * increments (`1 / pixelRatio`, e.g. `0.5px` on 2× Liquid Retina IPS) to prevent half-pixel
+ * bilinear text blur without changing sub-pixel fling smoothness.
+ */
 export function toCssTransform(state: ViewportState): string {
   const t = toTransform(state);
-  return `translate3d(${t.translateX}px, ${t.translateY}px, 0) scale(${t.scale})`;
+  const settled = state.velocityX === 0 && state.velocityY === 0;
+  const x = settled ? snapDevicePixel(t.translateX, state.pixelRatio) : t.translateX;
+  const y = settled ? snapDevicePixel(t.translateY, state.pixelRatio) : t.translateY;
+  return `translate3d(${x}px, ${y}px, 0) scale(${t.scale})`;
 }
 
 // ---------------------------------------------------------------------------------------

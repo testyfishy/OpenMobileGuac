@@ -15,5 +15,5 @@ export function resolveTheme(pref: ThemePreference, systemPrefersDark: boolean):
 /** Status-bar / theme-color background per theme; keep in sync with `--omg-bg` in index.css. */
 export const THEME_BACKGROUND: Readonly<Record<ResolvedTheme, string>> = {
   light: '#f5f6f8',
-  dark: '#0f1115',
+  dark: '#12151b',
 };

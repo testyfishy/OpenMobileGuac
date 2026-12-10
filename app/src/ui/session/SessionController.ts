@@ -157,6 +157,8 @@ export interface SessionElements {
   readonly chromeRoot: HTMLElement;
   /** Optional 3x local precision optical loupe canvas. */
   readonly loupe?: HTMLCanvasElement | null;
+  /** Optional zero-ghosting visual tap contact ring for devices without a haptic motor (iPad). */
+  readonly tapRing?: HTMLElement | null;
 }
 
 export interface SessionSnapshot {
@@ -2678,6 +2680,21 @@ export class SessionController {
     });
   }
 
+  private tapRingToggle = false;
+
+  private pulseTapRing(kind: 'click' | 'right-click'): void {
+    const ring = this.els?.tapRing;
+    if (!ring) return;
+    const remotePoint = this.lastMouse ?? this.pointer.getPointer(this.viewport);
+    const s = remoteToScreen(this.viewport, remotePoint);
+    if (!Number.isFinite(s.x) || !Number.isFinite(s.y)) return;
+    this.tapRingToggle = !this.tapRingToggle;
+    ring.style.setProperty('--_tap-x', `${Math.round(s.x * 2) / 2}px`);
+    ring.style.setProperty('--_tap-y', `${Math.round(s.y * 2) / 2}px`);
+    ring.dataset.kind = kind;
+    ring.dataset.pulse = this.tapRingToggle ? 'a' : 'b';
+  }
+
   private applyPointerOutput(out: PointerOutput): void {
     this.sendMouse(out.mouse);
     if (out.viewport.length > 0) {
@@ -2690,7 +2707,12 @@ export class SessionController {
       if (isFlinging(this.viewport)) this.startFlingLoop();
       this.publish();
     }
-    if (this.settings.haptics) for (const h of out.haptics) this.opts?.haptic(h);
+    if (this.settings.haptics) {
+      for (const h of out.haptics) {
+        this.opts?.haptic(h);
+        if (h === 'click' || h === 'right-click') this.pulseTapRing(h);
+      }
+    }
   }
 
   private handleGestures(gestures: readonly Gesture[], fromSurface = false): void {

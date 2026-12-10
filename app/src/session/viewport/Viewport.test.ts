@@ -328,6 +328,19 @@ describe('Viewport coordinate mapping', () => {
     expect(toTransform(s)).toEqual({ translateX: 0, translateY: 0, scale: 1 });
     expect(toCssTransform(panBy(s, -10, -20))).toBe('translate3d(-10px, -20px, 0) scale(1)');
   });
+
+  it('snaps settled CSS translations to device-pixel boundaries for Retina IPS sharpness while keeping active flings smooth', () => {
+    const s2x = createViewport({
+      remote: { width: 1920, height: 1080 },
+      screen: { width: 1366, height: 1024 },
+      mode: 'css-pixels',
+      pixelRatio: 2,
+    });
+    const settled = panBy(s2x, -10.37, -20.61);
+    expect(toCssTransform(settled)).toBe('translate3d(-10.5px, -20.5px, 0) scale(1)');
+    const flinging = { ...settled, velocityX: -0.5, velocityY: 0 };
+    expect(toCssTransform(flinging)).toBe('translate3d(-10.37px, -20.61px, 0) scale(1)');
+  });
 });
 
 describe('Viewport keyboard inset and ensureVisible (DSP-5)', () => {

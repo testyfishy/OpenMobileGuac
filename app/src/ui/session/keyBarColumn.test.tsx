@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { ChromeButton, TACTILE_FLASH_MS } from './ChromeButton.tsx';
 import { KeyBar, type KeyBarProps } from './KeyBar.tsx';
 import { BUILTIN_KEY_SETS, ESSENTIALS_SET_ID, GENERAL_SET_ID } from '../../session/keys/KeySets.ts';
 import { columnGroups, splitTabletRails } from './keyBarLayout.ts';
@@ -101,5 +102,14 @@ describe('tablet dual-rail split and rendering (iPad landscape)', () => {
     expect(rightHtml).toContain('>Enter<');
     expect(rightHtml).toContain('>Back<');
     expect(rightHtml).not.toContain('data-set-switch');
+  });
+
+  it('keeps a multi-frame 60 Hz IPS tactile flash duration and renders ChromeButton cleanly', () => {
+    // At 60 Hz (16.67 ms/frame), >= 80 ms guarantees ~5 frames of visible press feedback.
+    expect(TACTILE_FLASH_MS).toBeGreaterThanOrEqual(80);
+    expect(TACTILE_FLASH_MS).toBeLessThanOrEqual(120);
+    const html = renderToStaticMarkup(<ChromeButton className="omg-key">Ctrl+C</ChromeButton>);
+    expect(html).toContain('class="omg-btn omg-key"');
+    expect(html).toContain('>Ctrl+C<');
   });
 });

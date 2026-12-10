@@ -355,6 +355,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const gestureRef = useRef<HTMLDivElement>(null);
   const cursorRef = useRef<HTMLDivElement>(null);
   const loupeRef = useRef<HTMLCanvasElement>(null);
+  const tapRingRef = useRef<HTMLDivElement>(null);
   const fieldRef = useRef<HTMLTextAreaElement>(null);
   const probeRef = useRef<HTMLDivElement>(null);
   const chromeRef = useRef<HTMLDivElement>(null);
@@ -443,6 +444,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       safeAreaProbe,
       chromeRoot,
       loupe: loupeRef.current,
+      tapRing: tapRingRef.current,
     });
     const unregHibernation = latest.current.onRegisterHibernation?.({
       isLive: () => controller.isConnected(),
@@ -1206,6 +1208,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
               aria-hidden="true"
             />
           )}
+          <div ref={tapRingRef} className="omg-tap-ring" aria-hidden="true" />
           <div ref={cursorRef} className="omg-cursor" aria-hidden="true">
             <div data-cursor-image="" />
             <div data-cursor-fallback="">

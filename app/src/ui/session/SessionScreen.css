@@ -4,25 +4,27 @@
  */
 
 .omg-session {
-  --_bg: var(--omg-bg, #0d0f12);
-  --_surface: var(--omg-surface, rgba(28, 31, 38, 0.92));
-  --_surface-2: var(--omg-surface-2, rgba(48, 53, 64, 0.95));
-  --_text: var(--omg-text, #f1f3f6);
-  --_muted: var(--omg-text-muted, #a7aebb);
-  --_accent: var(--omg-accent, #4c8dff);
-  --_accent-text: var(--omg-accent-text, #ffffff);
-  --_border: var(--omg-border, rgba(255, 255, 255, 0.14));
+  --_bg: var(--omg-bg, #12151b);
+  --_surface: var(--omg-surface, #1a1f28);
+  --_surface-2: var(--omg-surface-2, #252c38);
+  --_text: var(--omg-text, #f0f3f8);
+  --_muted: var(--omg-text-muted, #a8b2c4);
+  --_accent: var(--omg-accent, #5cc8a8);
+  --_accent-text: var(--omg-accent-text, #06231b);
+  --_border: var(--omg-border, rgba(255, 255, 255, 0.16));
   --_danger: var(--omg-danger, #ff5d5d);
   /* Fill behind white text ("Tap again"): the dark theme's light red is too pale for it. */
   --_danger-fill: var(--omg-danger-strong, #b3261e);
   --_radius: var(--omg-radius, 12px);
   --_kb: var(--omg-kb-cover, 0px);
-  --_dur: 160ms;
+  /* Snappy 75ms release (~4 frames at 60 Hz IPS): crisp, zero LCD ghosting trail. */
+  --_dur: 75ms;
 
   position: fixed;
   inset: 0;
   overflow: hidden;
-  background: #000;
+  /* Calibrated dark slate instead of #000: avoids IPS backlight glow & slow 0->255 ghosting. */
+  background: var(--_bg);
   color: var(--_text);
   font:
     15px/1.35 system-ui,
@@ -67,10 +69,71 @@
   top: 0;
   transform-origin: 0 0;
   will-change: transform;
+  /* Subtle 1px hairline separates the remote framebuffer cleanly from the IPS slate surround. */
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
 .omg-display canvas {
   image-rendering: auto;
+}
+
+/* Instant zero-ghosting visual contact ring for iPads / devices without a haptic motor. */
+.omg-tap-ring {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 28px;
+  height: 28px;
+  margin-left: -14px;
+  margin-top: -14px;
+  border-radius: 50%;
+  border: 2px solid var(--_accent);
+  background: color-mix(in srgb, var(--_accent) 18%, transparent);
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, opacity;
+  z-index: 3;
+}
+
+.omg-tap-ring[data-kind='right-click'] {
+  border-color: var(--omg-warning, #ffc861);
+  background: color-mix(in srgb, var(--omg-warning, #ffc861) 20%, transparent);
+}
+
+.omg-tap-ring[data-pulse='a'] {
+  animation: omg-tap-pulse-a 110ms ease-out forwards;
+}
+
+.omg-tap-ring[data-pulse='b'] {
+  animation: omg-tap-pulse-b 110ms ease-out forwards;
+}
+
+@keyframes omg-tap-pulse-a {
+  0% {
+    opacity: 0.95;
+    transform: translate3d(var(--_tap-x, 0px), var(--_tap-y, 0px), 0) scale(0.55);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--_tap-x, 0px), var(--_tap-y, 0px), 0) scale(1.25);
+  }
+}
+
+@keyframes omg-tap-pulse-b {
+  0% {
+    opacity: 0.95;
+    transform: translate3d(var(--_tap-x, 0px), var(--_tap-y, 0px), 0) scale(0.55);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--_tap-x, 0px), var(--_tap-y, 0px), 0) scale(1.25);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .omg-tap-ring {
+    display: none;
+  }
 }
 
 .omg-cursor {
@@ -220,17 +283,21 @@
   min-width: 44px;
   min-height: 44px;
   padding: 0 14px;
-  border: 1px solid transparent;
+  border: 1px solid var(--_border);
   border-radius: calc(var(--_radius) - 2px);
   background: var(--_surface-2);
   color: var(--_text);
   font: inherit;
   cursor: pointer;
   touch-action: manipulation;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 1.5px 0 rgba(0, 0, 0, 0.35);
   transition:
-    background var(--_dur),
-    border-color var(--_dur),
-    transform var(--_dur);
+    background var(--_dur) ease-out,
+    border-color var(--_dur) ease-out,
+    box-shadow var(--_dur) ease-out,
+    transform var(--_dur) ease-out;
 }
 
 .omg-btn:focus-visible {
@@ -238,8 +305,17 @@
   outline-offset: 2px;
 }
 
-.omg-btn:active {
-  transform: scale(0.96);
+/* Instant 0ms mechanical press-in + 90ms tactile flash for 60 Hz IPS panels (no Taptic Engine). */
+.omg-btn:active:not(:disabled),
+.omg-btn[data-pressed='true']:not(:disabled),
+.omg-btn[data-tactile='true']:not(:disabled) {
+  transition-duration: 0ms;
+  transform: translateY(1.5px);
+  border-color: var(--_accent);
+  background: color-mix(in srgb, var(--_accent) 22%, var(--_surface-2));
+  box-shadow:
+    0 0 0 1px var(--_accent),
+    inset 0 2px 4px rgba(0, 0, 0, 0.32);
 }
 
 .omg-btn:disabled {
@@ -294,8 +370,6 @@
   border-radius: calc(var(--_radius) + 4px);
   background: var(--_surface);
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
-  -webkit-backdrop-filter: blur(12px);
-  backdrop-filter: blur(12px);
 }
 
 .omg-session[data-keyboard='closed'] .omg-keybar-slot:empty {
@@ -348,6 +422,8 @@
   min-height: 52px;
   padding: 4px 6px;
   background: transparent;
+  border-color: transparent;
+  box-shadow: none;
   border-radius: var(--_radius);
 }
 
@@ -429,8 +505,6 @@
     calc(env(safe-area-inset-left, 0px) + 4px);
   background: var(--_surface);
   border-top: 1px solid var(--_border);
-  -webkit-backdrop-filter: blur(12px);
-  backdrop-filter: blur(12px);
 }
 
 .omg-session[data-keyboard='closed'] .omg-keybar {
@@ -459,6 +533,10 @@
   min-height: 44px;
   padding: 0 8px;
   background: var(--_surface-2);
+  border-color: var(--_border);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 2px 0 rgba(0, 0, 0, 0.42);
   font-size: 14px;
   font-weight: 500;
   scroll-snap-align: start;
@@ -528,14 +606,14 @@
   background: var(--omg-surface, #1c1f26);
   box-shadow: 0 -8px 32px rgba(0, 0, 0, 0.4);
   padding-bottom: env(safe-area-inset-bottom, 0px);
-  animation: omg-sheet-in var(--_dur) ease-out;
+  animation: omg-sheet-in 85ms ease-out;
   -webkit-user-select: text;
   user-select: text;
 }
 
 @keyframes omg-sheet-in {
   from {
-    transform: translateY(24px);
+    transform: translateY(6px);
     opacity: 0;
   }
 }
@@ -2431,6 +2509,20 @@
   font-size: 13px;
   font-weight: 600;
   line-height: 1.15;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 2.5px 0 rgba(0, 0, 0, 0.48);
+}
+
+.omg-keybar--tablet-rail .omg-key:active:not(:disabled),
+.omg-keybar--tablet-rail .omg-key[data-pressed='true']:not(:disabled),
+.omg-keybar--tablet-rail .omg-key[data-tactile='true']:not(:disabled) {
+  transform: translateY(2px);
+  border-color: var(--_accent);
+  background: color-mix(in srgb, var(--_accent) 26%, var(--_surface-2));
+  box-shadow:
+    0 0 0 1.5px var(--_accent),
+    inset 0 2px 5px rgba(0, 0, 0, 0.38);
 }
 
 .omg-key--hinted {
