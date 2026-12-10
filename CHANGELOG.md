@@ -22,6 +22,12 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
   `Esc`, `Ctrl`, `Shift`, `Alt`, `Win`, `Alt+Tab` (`Switch`) + set switcher — sitting cleanly
   above the centered bottom toolbar (`Keys` toggles the key deck in one tap; exact bottom
   insets reserved via `ResizeObserver` so zero desktop pixels are covered).
+- **Tablet fit-above-keyboard scaling**: on iPads (landscape & portrait), opening the
+  iPadOS soft keyboard automatically scales the entire remote desktop cleanly into the visible
+  space above the keyboard and toolbar (and temporarily tucks away the 2-row key deck while
+  typing since iPadOS already provides Tab/Shift/Enter/Backspace) so nothing at the bottom of
+  the remote screen is buried behind the keyboard; dismissing the keyboard snaps right back
+  to full width.
 - **New default `Essentials` key set** (`builtin:essentials`): puts `Ctrl+C`, `Ctrl+V`,
   `Ctrl+X`, `Enter`, `Backspace`, `Tab`, `Esc`, modifiers, and `Alt+Tab` up front with no
   arrow-key clutter (`General` and all other built-in sets remain available in the switcher).
@@ -46,7 +52,7 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
   and 0→255 LCD ghosting; transitions tighten to `75 ms` without live-video
   `backdrop-filter` blur smear; settled viewport transforms snap to physical Retina device
   pixels (`0.5 px` at 2× DPR) to keep remote text razor-sharp.
-- Version bumped to `1.2.1` (untagged pre-release on TestFlight, Build `88`).
+- Version bumped to `1.2.1` (untagged pre-release on TestFlight, Build `89`).
 
 ### Fixed
 

@@ -599,7 +599,8 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const keyBarVisible =
     split ||
     (!promptOpen &&
-      (keyBarMode === 'shown' || (keyBarMode === 'auto' && (keyboardActive || tabletRails))));
+      (keyBarMode === 'shown' ||
+        (keyBarMode === 'auto' && (tabletRails ? !keyboardActive : keyboardActive))));
   const toolbarStyle = effectiveToolbarStyle(
     settings.toolbarStyle,
     landscape,
@@ -612,9 +613,12 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const tabletDeckShown = tabletRails && keyBarVisible && active;
   // On landscape tablets with the bottom deck active, anchor the remote desktop flush to
   // the top margin so a 16:9 desktop spans 100% width with all spare height reclaimed below.
+  // On tablets (both landscape & portrait), scale the remote desktop cleanly into the space
+  // above the large iPadOS soft keyboard whenever it opens.
   useEffect(() => {
     controller.setDisplayAlignY(tabletRails && !split ? 'top' : 'center');
-  }, [controller, tabletRails, split]);
+    controller.setFitAboveKeyboard(!phone && !split);
+  }, [controller, tabletRails, phone, split]);
   const [reserve, setReserve] = useState<Edges>(NO_EDGES);
   useEffect(() => {
     // When the multi-row tablet bottom deck is shown above a bottom-docked toolbar, reserve
@@ -845,7 +849,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     } else {
       controller.showKeyboard();
       nativeShowKeyboard();
-      if (keyBarMode === 'hidden') setKeyBarMode('auto');
+      if (!tabletRails && keyBarMode === 'hidden') setKeyBarMode('auto');
     }
   };
 

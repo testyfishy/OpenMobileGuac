@@ -107,6 +107,11 @@ export interface ViewportState {
   readonly alignX?: AlignX;
   /** Vertical position of content shorter than the free height. Absent: centre. */
   readonly alignY?: AlignY;
+  /**
+   * Tablets (iPad 11"/13"): reduce the base fit layout area by `keyboardInset` while the
+   * large soft keyboard is open so the entire remote desktop scales cleanly above it.
+   */
+  readonly fitAboveKeyboard?: boolean;
   readonly mode: FitMode;
   /** Device pixels per CSS pixel (`window.devicePixelRatio`); used by `one-to-one`. */
   readonly pixelRatio: number;
@@ -129,6 +134,7 @@ export interface CreateViewportOptions {
   readonly frame?: Insets;
   readonly alignX?: AlignX;
   readonly alignY?: AlignY;
+  readonly fitAboveKeyboard?: boolean;
   readonly mode?: FitMode;
   /** Default 1. */
   readonly pixelRatio?: number;
@@ -199,14 +205,17 @@ function ratio(available: number, content: number): number {
 // ---------------------------------------------------------------------------------------
 // Geometry queries
 
-/** Screen minus safe-area insets. Used for the fit scale. */
+/** Screen minus safe-area insets (and keyboard inset when `fitAboveKeyboard` is on). Used for fit scale. */
 export function layoutRect(state: ViewportState): Rect {
   const { screen, insets } = state;
+  const bottom = state.fitAboveKeyboard
+    ? Math.max(insets.bottom, state.keyboardInset)
+    : insets.bottom;
   return {
     x: insets.left,
     y: insets.top,
     width: Math.max(0, screen.width - insets.left - insets.right),
-    height: Math.max(0, screen.height - insets.top - insets.bottom),
+    height: Math.max(0, screen.height - insets.top - bottom),
   };
 }
 
@@ -422,6 +431,7 @@ export function createViewport(options: CreateViewportOptions): ViewportState {
     ...(options.frame ? { frame: sanitizeInsets(options.frame) } : {}),
     ...(options.alignX ? { alignX: options.alignX } : {}),
     ...(options.alignY ? { alignY: options.alignY } : {}),
+    ...(options.fitAboveKeyboard ? { fitAboveKeyboard: true } : {}),
     mode: options.mode ?? 'fit-screen',
     pixelRatio:
       options.pixelRatio !== undefined &&
@@ -457,6 +467,16 @@ export function setAlignX(state: ViewportState, alignX: AlignX): ViewportState {
 /** Change where short content sits vertically (`top` anchors to the top margin). */
 export function setAlignY(state: ViewportState, alignY: AlignY): ViewportState {
   return clampPan({ ...state, alignY });
+}
+
+/** Toggle whether the base fit scale shrinks to fit the remote desktop above the soft keyboard. */
+export function setFitAboveKeyboard(
+  state: ViewportState,
+  fitAboveKeyboard: boolean,
+): ViewportState {
+  if (Boolean(state.fitAboveKeyboard) === fitAboveKeyboard) return state;
+  const next: ViewportState = { ...state, fitAboveKeyboard };
+  return relayout(next, { keyboardInset: next.keyboardInset });
 }
 
 export function setMode(state: ViewportState, mode: FitMode): ViewportState {
@@ -593,7 +613,7 @@ export function relayout(state: ViewportState, change: LayoutChange): ViewportSt
     change.insets === undefined &&
     change.remote === undefined &&
     change.frame === undefined;
-  if (onlyKeyboard) return clampPan({ ...state, keyboardInset });
+  if (onlyKeyboard && !state.fitAboveKeyboard) return clampPan({ ...state, keyboardInset });
 
   const oldVis = visibleRect(state);
   const centre = screenToRemote(state, {

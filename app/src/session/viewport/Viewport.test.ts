@@ -8,6 +8,7 @@ import {
   createViewport,
   setAlignX,
   setAlignY,
+  setFitAboveKeyboard,
   ensureVisible,
   fitScreenScale,
   isFlinging,
@@ -359,6 +360,36 @@ describe('Viewport coordinate mapping', () => {
     // Switching back to center re-centres the shorter desktop vertically in the remaining area.
     const centered = setAlignY(vp13, 'center');
     expect(centered.offsetY).toBeGreaterThan(24);
+  });
+
+  it('scales the entire desktop cleanly above the soft keyboard when fitAboveKeyboard is enabled (iPad)', () => {
+    // iPad Air 13" landscape (1366×1024), 24px status bar, 174px bottom deck closed.
+    const closed = createViewport({
+      remote: { width: 1920, height: 1080 },
+      screen: { width: 1366, height: 1024 },
+      insets: { top: 24, right: 0, bottom: 174, left: 0 },
+      alignY: 'top',
+      fitAboveKeyboard: true,
+      mode: 'fit-screen',
+      pixelRatio: 2,
+    });
+    expect(scaleOf(closed)).toBeCloseTo(1366 / 1920, 5);
+
+    // iPadOS keyboard opens (475px) + slim toolbar (54px) = 529px keyboardInset -> 471px visible height.
+    const open = relayout(closed, { keyboardInset: 529 });
+    expect(scaleOf(open)).toBeCloseTo(471 / 1080, 5);
+    const bottomOfDesktop = open.offsetY + open.remote.height * scaleOf(open);
+    expect(open.offsetY).toBeCloseTo(24, 3);
+    expect(bottomOfDesktop).toBeLessThanOrEqual(1024 - 529 + 0.01);
+
+    // Dismissing the keyboard restores full 1366px width seamlessly.
+    const restored = relayout(open, { keyboardInset: 174 });
+    expect(scaleOf(restored)).toBeCloseTo(1366 / 1920, 5);
+    expect(restored.offsetY).toBe(24);
+
+    // Toggling fitAboveKeyboard off restores standard pan-only keyboard behavior.
+    const off = setFitAboveKeyboard(open, false);
+    expect(scaleOf(off)).toBeCloseTo(1366 / 1920, 5);
   });
 });
 

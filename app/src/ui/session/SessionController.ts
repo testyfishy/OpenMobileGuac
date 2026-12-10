@@ -85,6 +85,7 @@ import {
   createViewport,
   setAlignX,
   setAlignY,
+  setFitAboveKeyboard,
   ensureVisible,
   isFlinging,
   isZoomedIn,
@@ -1881,12 +1882,20 @@ export class SessionController {
    * desktop is fitted into what is left, so the toolbar never covers it.
    */
   private alignY: AlignY = 'center';
+  private fitAboveKeyboard = false;
 
   /** Anchor shorter remote desktops to the top margin (tablet bottom deck) or centre. */
   setDisplayAlignY(alignY: AlignY): void {
     if (this.alignY === alignY) return;
     this.alignY = alignY;
     this.setViewport(setAlignY(this.viewport, alignY));
+  }
+
+  /** On tablets (iPad), scale the remote desktop to fit cleanly above the soft keyboard. */
+  setFitAboveKeyboard(enabled: boolean): void {
+    if (this.fitAboveKeyboard === enabled) return;
+    this.fitAboveKeyboard = enabled;
+    this.setViewport(setFitAboveKeyboard(this.viewport, enabled));
   }
 
   /** Space taken by a docked toolbar; subtracted from the screen so the desktop fits beside it. */
@@ -2093,6 +2102,7 @@ export class SessionController {
         frame,
         alignX: this.settings.displayAlign,
         alignY: this.alignY,
+        fitAboveKeyboard: this.fitAboveKeyboard,
         keyboardInset,
         mode: this.settings.fitMode,
         pixelRatio: devicePixelRatio(),
@@ -2121,6 +2131,7 @@ export class SessionController {
             ...(prev.frame ? { frame: prev.frame } : {}),
             alignX: this.settings.displayAlign,
             alignY: this.alignY,
+            fitAboveKeyboard: this.fitAboveKeyboard,
             keyboardInset: prev.keyboardInset,
             mode: this.settings.fitMode,
             pixelRatio: devicePixelRatio(),
