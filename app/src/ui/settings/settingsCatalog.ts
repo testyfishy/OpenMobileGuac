@@ -173,7 +173,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
       {
         id: 'layout',
         title: () => P().groups.layout,
-        items: ['toolbarLandscape', 'keyBarLandscape', 'splitLayout'],
+        items: ['toolbarLandscape', 'keyBarLandscape', 'tabletRails', 'splitLayout'],
       },
     ],
   },

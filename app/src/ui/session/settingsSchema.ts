@@ -34,10 +34,12 @@ import {
 } from '../../session/viewport/remoteSize.ts';
 import {
   KEY_BAR_LANDSCAPE,
+  TABLET_RAILS_MODES,
   TOOLBAR_LANDSCAPE,
   TOOLBAR_STYLES,
   resolveToolbarItems,
   type KeyBarLandscape,
+  type TabletRailsMode,
   type ToolbarLandscape,
   type ToolbarStyle,
 } from './toolbarItems.ts';
@@ -405,6 +407,15 @@ export const SETTING_DESCRIPTORS: readonly SettingDescriptor[] = [
     label: () => S().options.keyBarLandscape,
     hint: () => S().options.keyBarLandscapeHint,
     optionLabel: (v) => S().options.keyBarLandscapeOptions[v as KeyBarLandscape] ?? v,
+  },
+  {
+    key: 'tabletRails',
+    section: 'toolbar',
+    control: 'choice',
+    options: TABLET_RAILS_MODES,
+    label: () => S().options.tabletRails,
+    hint: () => S().options.tabletRailsHint,
+    optionLabel: (v) => S().options.tabletRailsOptions[v as TabletRailsMode] ?? v,
   },
   sw(
     'keyBarCollapseButton',

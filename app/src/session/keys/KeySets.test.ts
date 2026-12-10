@@ -5,6 +5,7 @@ import {
   BUILTIN_KEY_SETS,
   DEFAULT_KEY_LIBRARY,
   EMPTY_KEY_LIBRARY,
+  ESSENTIALS_SET_ID,
   GENERAL_SET_ID,
   LEGACY_SET_ID,
   MAX_KEY_SETS,
@@ -28,8 +29,9 @@ const mine = { id: 'user-mine', name: 'Mine', rows: [['Esc', 'text:ls -la']] };
 const combo: SavedCombo = { id: 'c1', name: 'Lock', steps: [{ keys: ['Super', 'L'] }] };
 
 describe('built-in key sets', () => {
-  it('ship the six templates with only valid tokens', () => {
+  it('ship the seven templates with only valid tokens', () => {
     expect(BUILTIN_KEY_SETS.map((s) => s.id)).toEqual([
+      'builtin:essentials',
       'builtin:general',
       'builtin:windows',
       'builtin:terminal',
@@ -40,6 +42,29 @@ describe('built-in key sets', () => {
     for (const s of BUILTIN_KEY_SETS) {
       for (const row of s.rows)
         for (const t of row) expect(parseToken(t), `${s.id} ${t}`).not.toBeNull();
+    }
+  });
+
+  it('the default Essentials set focuses on copy/paste/cut/enter/backspace without arrow clutter', () => {
+    const tokens = findSet(EMPTY_KEY_LIBRARY, ESSENTIALS_SET_ID)?.rows.flat() ?? [];
+    for (const k of [
+      'combo:Ctrl+C',
+      'combo:Ctrl+V',
+      'combo:Ctrl+X',
+      'Enter',
+      'Backspace',
+      'Tab',
+      'Esc',
+      'Ctrl',
+      'Shift',
+      'Alt',
+      'Super',
+      'combo:Alt+Tab',
+    ]) {
+      expect(tokens).toContain(k);
+    }
+    for (const arrow of ['Left', 'Up', 'Down', 'Right']) {
+      expect(tokens).not.toContain(arrow);
     }
   });
 
@@ -71,7 +96,7 @@ describe('built-in key sets', () => {
 describe('resolveActiveKeySet', () => {
   const library = lib({ sets: [mine], protocolDefaults: { ssh: TERMINAL_SET_ID } });
   const cases: [string, Parameters<typeof resolveActiveKeySet>[0], string, string][] = [
-    ['fallback', { library }, GENERAL_SET_ID, 'fallback'],
+    ['fallback', { library }, ESSENTIALS_SET_ID, 'fallback'],
     ['app default', { library, defaultSet: 'builtin:windows' }, 'builtin:windows', 'app'],
     [
       'protocol beats app',
@@ -112,7 +137,7 @@ describe('resolveActiveKeySet', () => {
     [
       'unknown protocol default ignored',
       { library: lib({ protocolDefaults: { vnc: 'user-gone' } }), protocol: 'vnc' },
-      GENERAL_SET_ID,
+      ESSENTIALS_SET_ID,
       'fallback',
     ],
   ];
@@ -174,6 +199,7 @@ describe('reduceKeyLibrary', () => {
     const sets = switchableSets(l);
     expect(sets.map((s) => s.id)).toEqual([
       'user-mine',
+      'builtin:essentials',
       'builtin:general',
       'builtin:windows',
       'builtin:terminal',

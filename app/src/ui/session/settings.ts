@@ -18,15 +18,17 @@ import {
   type RemoteResolution,
 } from '../../session/viewport/remoteSize.ts';
 import type { PointerConfig, PointerMode } from '../../session/pointer/PointerModel.ts';
-import { GENERAL_SET_ID, isKeySetId } from '../../session/keys/KeySets.ts';
+import { ESSENTIALS_SET_ID, isKeySetId } from '../../session/keys/KeySets.ts';
 import type { CommandKeyMode } from '../../session/keys/HardwareKeyboard.ts';
 import { normalizeKeyBarLayout } from './keyBarLayout.ts';
 import {
   KEY_BAR_LANDSCAPE,
+  TABLET_RAILS_MODES,
   TOOLBAR_LANDSCAPE,
   TOOLBAR_STYLES,
   normalizeToolbarItems,
   type KeyBarLandscape,
+  type TabletRailsMode,
   type ToolbarLandscape,
   type ToolbarStyle,
 } from './toolbarItems.ts';
@@ -176,6 +178,12 @@ export interface SessionSettings {
    * not use). Portrait, tablets and the split layout always use the row.
    */
   keyBarLandscape?: KeyBarLandscape;
+  /**
+   * Tablets in landscape (iPad 11"/13", 4:3 / 3:2 screens): flank the remote display with
+   * left (modifiers/Tab/Esc) and right (Copy/Paste/Cut/Enter/Backspace) vertical rails above
+   * the bottom toolbar. `auto` enables on non-phone landscape windows.
+   */
+  tabletRails?: TabletRailsMode;
 
   // ---- Gesture switches (Settings › Gestures; optional for compatibility, all on by default)
   /** Touch and hold: right click (direct) or drag (trackpad). Off: a hold is a tap. */
@@ -275,6 +283,7 @@ export const DEFAULT_SESSION_SETTINGS: ResolvedSessionSettings = {
   keyBarSwipeDismiss: true,
   keyBarCollapseButton: false,
   keyBarLandscape: 'side',
+  tabletRails: 'auto',
   gestureLongPress: true,
   gestureTwoFingerTap: true,
   gestureThreeFingerTap: true,
@@ -283,7 +292,7 @@ export const DEFAULT_SESSION_SETTINGS: ResolvedSessionSettings = {
   sheetSwipeClose: true,
   keySetLongPress: true,
   pasteLongPress: true,
-  keySet: GENERAL_SET_ID,
+  keySet: ESSENTIALS_SET_ID,
   keySetSwipe: false,
   remoteFiles: 'ask',
   receivedFiles: 'downloads',
@@ -421,6 +430,7 @@ export function normalizeSessionSettings(
     keyBarSwipeDismiss: bool(raw['keyBarSwipeDismiss'], d.keyBarSwipeDismiss),
     keyBarCollapseButton: bool(raw['keyBarCollapseButton'], d.keyBarCollapseButton),
     keyBarLandscape: oneOf(raw['keyBarLandscape'], KEY_BAR_LANDSCAPE, d.keyBarLandscape),
+    tabletRails: oneOf(raw['tabletRails'], TABLET_RAILS_MODES, d.tabletRails),
     gestureLongPress: bool(raw['gestureLongPress'], d.gestureLongPress),
     gestureTwoFingerTap: bool(raw['gestureTwoFingerTap'], d.gestureTwoFingerTap),
     gestureThreeFingerTap: bool(raw['gestureThreeFingerTap'], d.gestureThreeFingerTap),
@@ -488,6 +498,7 @@ export const INPUT_SETTING_KEYS = [
   'keyBarSwipeDismiss',
   'keyBarCollapseButton',
   'keyBarLandscape',
+  'tabletRails',
   'gestureLongPress',
   'gestureTwoFingerTap',
   'gestureThreeFingerTap',

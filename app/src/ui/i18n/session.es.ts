@@ -383,6 +383,14 @@ export const sessionEs: SessionStrings = {
       left: 'Lado izquierdo',
       right: 'Lado derecho',
     },
+    tabletRails: 'Barras laterales de tableta (iPad en horizontal)',
+    tabletRailsHint:
+      'En pantallas anchas en horizontal (iPad 11"/13"), coloca modificadores y Tab en el lateral izquierdo y Copiar/Pegar/Cortar/Enter/Retroceso en el derecho, sobre la barra inferior, sin tapar el escritorio remoto.',
+    tabletRailsOptions: {
+      auto: 'Auto (tabletas)',
+      on: 'Siempre',
+      off: 'Desactivado',
+    },
     haptics: 'Respuesta háptica',
     hapticsHint: 'Una vibración ligera al hacer clic, clic derecho y arrastrar',
     keepAwake: 'Mantener la pantalla encendida',
@@ -823,6 +831,7 @@ export const sessionEs: SessionStrings = {
     showInSwitcher: (name: string) => `Mostrar ${name} en el selector de la barra de teclas`,
     hidden: 'Oculto en el selector',
     builtInNames: {
+      'builtin:essentials': 'Esenciales',
       'builtin:general': 'General',
       'builtin:windows': 'Windows',
       'builtin:terminal': 'Terminal / Linux',
@@ -857,6 +866,8 @@ export const sessionEs: SessionStrings = {
 
   keyBar: {
     label: 'Teclas extra',
+    leftRail: 'Barra izquierda de teclas',
+    rightRail: 'Barra derecha de teclas',
     hide: 'Ocultar las teclas extra',
     hideKeyboard: 'Ocultar el teclado',
     modifier: (key: string, state: string) => `${key}, ${state}`,

@@ -2396,3 +2396,109 @@
   border-radius: var(--_radius);
   overflow: hidden;
 }
+
+/* ---- Tablet / iPad landscape dual-rail U-frame -------------------------------------------- */
+
+.omg-rail {
+  bottom: calc(var(--_kb) + var(--omg-rail-bottom, 0px));
+}
+
+.omg-keybar--tablet-rail {
+  padding: calc(env(safe-area-inset-top, 0px) + 8px) 6px 8px;
+  background: var(--omg-surface, #1c1f26);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+/* When resting directly on a docked bottom bar, the bottom bar already handles the home-bar
+   safe area, so the rails stop flush at its top border without extra bottom padding. */
+.omg-session[data-toolbar='dock-bottom'][data-keyboard='closed']
+  .omg-rail
+  .omg-keybar--tablet-rail {
+  padding-bottom: 8px;
+}
+
+.omg-keybar--tablet-rail .omg-keybar__col {
+  gap: 8px;
+  justify-content: safe center;
+}
+
+.omg-keybar--tablet-rail .omg-key {
+  width: 62px;
+  min-height: 50px;
+  padding: 4px 3px;
+  border-radius: 12px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.15;
+}
+
+.omg-key--hinted {
+  flex-direction: column;
+  gap: 2px;
+}
+
+.omg-key__cap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1.1;
+}
+
+.omg-key__sub {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--_muted);
+  line-height: 1;
+  letter-spacing: 0.01em;
+}
+
+.omg-key--locked .omg-key__sub {
+  color: var(--_accent-text);
+  opacity: 0.88;
+}
+
+.omg-keybar--tablet-rail .omg-keybar__pinned {
+  gap: 6px;
+  padding-top: 8px;
+}
+
+@media (min-width: 1200px) {
+  /* iPad Air 13" / iPad Pro 13": slightly roomier thumb keycaps while still leaving >88% width. */
+  .omg-keybar--tablet-rail .omg-key {
+    width: 68px;
+    min-height: 54px;
+    font-size: 13.5px;
+  }
+}
+
+/* Keep the bottom toolbar sleek and centered on wide tablets instead of stretching buttons. */
+.omg-session[data-tablet-rails='on'] .omg-toolbar--dock-bottom .omg-toolbar__scroll,
+.omg-session[data-tablet-rails='hidden'] .omg-toolbar--dock-bottom .omg-toolbar__scroll {
+  justify-content: center;
+  gap: 6px;
+}
+
+.omg-session[data-tablet-rails='on'] .omg-toolbar--dock-bottom .omg-tool,
+.omg-session[data-tablet-rails='hidden'] .omg-toolbar--dock-bottom .omg-tool {
+  flex: 0 1 108px;
+  min-width: 72px;
+}
+
+/* Center overlays (sheets, pills, badge, toasts) inside the framed desktop between both rails. */
+.omg-session[data-tablet-rails='on'] .omg-sheet-layer,
+.omg-session[data-tablet-rails='on'] .omg-pills,
+.omg-session[data-tablet-rails='on'] .omg-toast-region {
+  left: var(--omg-dock-left, 0px);
+  right: var(--omg-dock-right, 0px);
+}
+
+.omg-session[data-tablet-rails='on'] .omg-badge {
+  left: calc(var(--omg-dock-left, 0px) + 8px);
+}
+
+/* Floating toolbar (if chosen alongside tablet rails) stays clear of the side rails too. */
+.omg-session[data-tablet-rails='on'][data-toolbar='floating'] .omg-dock {
+  left: var(--omg-dock-left, 0px);
+  right: var(--omg-dock-right, 0px);
+}

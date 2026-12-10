@@ -5,6 +5,7 @@ import {
   KEY_BAR_LANDSCAPE,
   MAX_TOOLBAR_ITEMS,
   NO_EDGES,
+  TABLET_RAILS_MODES,
   TOOLBAR_ACTIONS,
   addEdges,
   availableToolbarActions,
@@ -17,7 +18,9 @@ import {
   landscapeSide,
   normalizeToolbarItems,
   resolveToolbarItems,
+  tabletRailsActive,
 } from './toolbarItems.ts';
+import { shapeOf } from './deviceShape.ts';
 
 describe('toolbar items', () => {
   it('null is the built-in row; stored lists drop unknown and repeated ids and More', () => {
@@ -158,5 +161,79 @@ describe('key bar placement (landscape phones)', () => {
       left: 64,
       right: 70,
     });
+  });
+});
+
+describe('tablet dual-rail U-frame (iPad 11"/13" landscape)', () => {
+  it('activates automatically on landscape tablets (iPad Air 13", iPad 11") and stays off on phones, portrait, Split View and split foldables', () => {
+    const ipad13Landscape = shapeOf({ width: 1366, height: 1024 });
+    const ipad11Landscape = shapeOf({ width: 1180, height: 820 });
+    const ipad13Portrait = shapeOf({ width: 1024, height: 1366 });
+    const ipadSplitNarrow = shapeOf({ width: 438, height: 1024 });
+    const iphoneLandscape = shapeOf({ width: 852, height: 393 });
+
+    expect(
+      tabletRailsActive({
+        setting: 'auto',
+        landscape: ipad13Landscape.landscape,
+        phone: ipad13Landscape.compact,
+        split: false,
+      }),
+    ).toBe(true);
+    expect(
+      tabletRailsActive({
+        setting: 'auto',
+        landscape: ipad11Landscape.landscape,
+        phone: ipad11Landscape.compact,
+        split: false,
+      }),
+    ).toBe(true);
+    expect(
+      tabletRailsActive({
+        setting: 'auto',
+        landscape: ipad13Portrait.landscape,
+        phone: ipad13Portrait.compact,
+        split: false,
+      }),
+    ).toBe(false);
+    expect(
+      tabletRailsActive({
+        setting: 'auto',
+        landscape: ipadSplitNarrow.landscape,
+        phone: ipadSplitNarrow.compact,
+        split: false,
+      }),
+    ).toBe(false);
+    expect(
+      tabletRailsActive({
+        setting: 'auto',
+        landscape: iphoneLandscape.landscape,
+        phone: iphoneLandscape.compact,
+        split: false,
+      }),
+    ).toBe(false);
+    // Foldable tabletop split layout always yields to split view.
+    expect(
+      tabletRailsActive({
+        setting: 'on',
+        landscape: true,
+        phone: false,
+        split: true,
+      }),
+    ).toBe(false);
+    // Explicit on/off overrides.
+    expect(tabletRailsActive({ setting: 'on', landscape: true, phone: true, split: false })).toBe(
+      true,
+    );
+    expect(tabletRailsActive({ setting: 'off', landscape: true, phone: false, split: false })).toBe(
+      false,
+    );
+  });
+
+  it('defaults to auto and repairs stored values', () => {
+    expect(normalizeSessionSettings(null).tabletRails).toBe('auto');
+    expect(normalizeSessionSettings({ tabletRails: 'off' }).tabletRails).toBe('off');
+    expect(normalizeSessionSettings({ tabletRails: 'bogus' as never }).tabletRails).toBe('auto');
+    expect(TABLET_RAILS_MODES).toContain(DEFAULT_SESSION_SETTINGS.tabletRails);
   });
 });

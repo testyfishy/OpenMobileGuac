@@ -39,6 +39,7 @@ export interface KeyLibrary {
 
 export const MAX_KEY_SETS = 40;
 export const MAX_SET_NAME = 40;
+export const ESSENTIALS_SET_ID = 'builtin:essentials';
 export const GENERAL_SET_ID = 'builtin:general';
 export const TERMINAL_SET_ID = 'builtin:terminal';
 /** Pseudo set for a per-connection layout stored before key sets existed. */
@@ -50,6 +51,26 @@ const F = (from: number, to: number) =>
 
 /** Built-in templates. Names are English fallbacks; the UI shows translated names. */
 export const BUILTIN_KEY_SETS: readonly KeySet[] = [
+  {
+    id: ESSENTIALS_SET_ID,
+    name: 'Essentials',
+    rows: [
+      [
+        'combo:Ctrl+C',
+        'combo:Ctrl+V',
+        'combo:Ctrl+X',
+        'Enter',
+        'Backspace',
+        'Tab',
+        'Esc',
+        'Ctrl',
+        'Shift',
+        'Alt',
+        'Super',
+        'combo:Alt+Tab',
+      ],
+    ],
+  },
   {
     id: GENERAL_SET_ID,
     name: 'General',

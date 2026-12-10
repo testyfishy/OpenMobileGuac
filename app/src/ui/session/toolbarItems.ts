@@ -201,6 +201,26 @@ export function keyBarPlacement(opts: {
   return landscapeSide('away', opts.cutout) === 'left' ? 'left' : 'right';
 }
 
+/**
+ * Landscape tablets (iPad 11"/13", 4:3 / ~3:2 screens): flank the remote desktop with Left
+ * and Right vertical thumb rails above the bottom toolbar so the extra side/bottom margin
+ * around a 16:9 desktop is put to work without covering a single pixel of the desktop.
+ */
+export const TABLET_RAILS_MODES = ['auto', 'on', 'off'] as const;
+export type TabletRailsMode = (typeof TABLET_RAILS_MODES)[number];
+
+/** Whether the dual-rail tablet U-frame should be active for this window shape. */
+export function tabletRailsActive(opts: {
+  readonly setting: TabletRailsMode;
+  readonly landscape: boolean;
+  readonly phone: boolean;
+  readonly split: boolean;
+}): boolean {
+  if (!opts.landscape || opts.split || opts.setting === 'off') return false;
+  if (opts.setting === 'on') return true;
+  return !opts.phone;
+}
+
 /** Space the key column reserves at its side, from its measured width (0 = not shown). */
 export function columnReserve(placement: KeyBarPlacement, width: number): Edges {
   const w = Number.isFinite(width) && width > 0 ? Math.round(width) : 0;

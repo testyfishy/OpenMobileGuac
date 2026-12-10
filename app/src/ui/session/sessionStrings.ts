@@ -386,6 +386,14 @@ export const sessionStringsEn = {
       left: 'Left side',
       right: 'Right side',
     },
+    tabletRails: 'Tablet side rails (iPad landscape)',
+    tabletRailsHint:
+      'On wide landscape screens (iPad 11"/13"), place modifiers & Tab on the left rail and Copy/Paste/Cut/Enter/Backspace on the right rail above the bottom toolbar so the extra screen space works for you without covering the remote desktop.',
+    tabletRailsOptions: {
+      auto: 'Auto (tablets)',
+      on: 'Always',
+      off: 'Off',
+    },
     haptics: 'Haptic feedback',
     hapticsHint: 'A light vibration on clicks, right clicks and drags',
     keepAwake: 'Keep the screen awake',
@@ -815,6 +823,7 @@ export const sessionStringsEn = {
     showInSwitcher: (name: string) => `Show ${name} in the key bar switcher`,
     hidden: 'Hidden from the switcher',
     builtInNames: {
+      'builtin:essentials': 'Essentials',
       'builtin:general': 'General',
       'builtin:windows': 'Windows',
       'builtin:terminal': 'Terminal / Linux',
@@ -849,6 +858,8 @@ export const sessionStringsEn = {
 
   keyBar: {
     label: 'Extra keys',
+    leftRail: 'Left key rail',
+    rightRail: 'Right key rail',
     hide: 'Hide extra keys',
     hideKeyboard: 'Hide keyboard',
     modifier: (key: string, state: string) => `${key}, ${state}`,

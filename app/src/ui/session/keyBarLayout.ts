@@ -18,7 +18,7 @@ import {
   type KeyRowsEdit,
 } from '../../session/keys/KeyLayout.ts';
 import { COMBO_PRESETS, KEY_NAMES, formatCombo } from '../../session/keys/KeyModel.ts';
-import { BUILTIN_KEY_SETS } from '../../session/keys/KeySets.ts';
+import { BUILTIN_KEY_SETS, GENERAL_SET_ID } from '../../session/keys/KeySets.ts';
 import { sessionStrings } from './sessionStrings.ts';
 
 export {
@@ -36,7 +36,8 @@ export type KeyBarLayout = KeyLayoutRows;
 export type KeyBarEdit = KeyRowsEdit | { readonly type: 'reset' };
 
 /** The General set's rows (what the key bar showed before key sets). */
-export const DEFAULT_KEY_BAR_LAYOUT: KeyBarLayout = BUILTIN_KEY_SETS[0]?.rows ?? [];
+export const DEFAULT_KEY_BAR_LAYOUT: KeyBarLayout =
+  BUILTIN_KEY_SETS.find((s) => s.id === GENERAL_SET_ID)?.rows ?? BUILTIN_KEY_SETS[0]?.rows ?? [];
 
 const LABELS: Readonly<Record<string, string>> = {
   Super: 'Win',
@@ -121,6 +122,113 @@ export function columnGroups(layout: KeyBarLayout, fnOn: boolean): string[][] {
   return [first.slice(0, fn + 1), ...rest.map((r) => [...r]), first.slice(fn + 1)].filter(
     (r) => r.length > 0,
   );
+}
+
+/**
+ * Short action sublabels shown beneath key caps on tablet side rails so primary shortcuts
+ * (`Ctrl+C`, `Ctrl+V`, `Ctrl+X`, `⏎`, `⌫`) are effortless to spot with peripheral vision.
+ */
+const RAIL_HINTS: Readonly<Record<string, string>> = {
+  'combo:Ctrl+C': 'Copy',
+  'combo:Ctrl+V': 'Paste',
+  'combo:Ctrl+X': 'Cut',
+  'combo:Ctrl+Z': 'Undo',
+  'combo:Ctrl+Y': 'Redo',
+  'combo:Ctrl+A': 'All',
+  'combo:Ctrl+S': 'Save',
+  'combo:Ctrl+F': 'Find',
+  'combo:Super+C': 'Copy',
+  'combo:Super+V': 'Paste',
+  'combo:Super+X': 'Cut',
+  'combo:Super+Z': 'Undo',
+  'combo:Alt+Tab': 'Switch',
+  'combo:Super+Tab': 'Switch',
+  Enter: 'Enter',
+  Backspace: 'Back',
+  Delete: 'Del',
+};
+
+/** Optional short sublabel for a token on a tablet side rail. */
+export function tokenRailHint(token: string): string | undefined {
+  return RAIL_HINTS[token];
+}
+
+/** Named keys routed to the left (modifier / navigation / system) rail on landscape tablets. */
+const LEFT_RAIL_KEYS = new Set([
+  'Tab',
+  'Esc',
+  'CapsLock',
+  'NumLock',
+  'ScrollLock',
+  'PrintScreen',
+  'Pause',
+]);
+
+/** System / window-switching combos routed to the left rail on landscape tablets. */
+const LEFT_RAIL_COMBOS = new Set([
+  'Alt+Tab',
+  'Super+Tab',
+  'Super+D',
+  'Super+E',
+  'Super+R',
+  'Super+L',
+  'Super+Space',
+  'Ctrl+Alt+Delete',
+  'Ctrl+Shift+Esc',
+  'Alt+F4',
+]);
+
+function isLeftRailToken(token: string): boolean {
+  const parsed = parseToken(token);
+  if (!parsed) return false;
+  if (parsed.kind === 'modifier' || parsed.kind === 'fn') return true;
+  if (parsed.kind === 'key') return LEFT_RAIL_KEYS.has(parsed.name);
+  if (parsed.kind === 'combo') return LEFT_RAIL_COMBOS.has(parsed.text);
+  return false;
+}
+
+export interface TabletRailSplit {
+  /** Left thumb rail (modifiers, Tab, Esc, window-switching combos, Fn/F-keys). */
+  readonly left: string[][];
+  /** Right thumb rail (primary actions: Ctrl+C/V/X, Enter, Backspace, text/saved combos). */
+  readonly right: string[][];
+}
+
+/**
+ * Partition a key set into Left and Right vertical thumb rails for landscape tablets (iPad
+ * 11"/13"). Preserves token order within each rail; when `Fn` is active, F-key rows stay
+ * grouped in the left rail right after `Fn` without widening either rail.
+ */
+export function splitTabletRails(layout: KeyBarLayout, fnOn: boolean): TabletRailSplit {
+  const [first, ...rest] = layout;
+  if (!first) return { left: [], right: [] };
+  const left: string[][] = [];
+  const right: string[][] = [];
+  const pushPartitioned = (tokens: readonly string[]) => {
+    const l: string[] = [];
+    const r: string[] = [];
+    for (const token of tokens) {
+      if (isLeftRailToken(token)) l.push(token);
+      else r.push(token);
+    }
+    if (l.length > 0) left.push(l);
+    if (r.length > 0) right.push(r);
+  };
+  const fn = first.indexOf('Fn');
+  if (fn < 0) {
+    for (const row of layout) pushPartitioned(row);
+    return { left, right };
+  }
+  if (!fnOn) {
+    pushPartitioned(first);
+    return { left, right };
+  }
+  pushPartitioned(first.slice(0, fn + 1));
+  for (const row of rest) {
+    if (row.length > 0) left.push([...row]);
+  }
+  pushPartitioned(first.slice(fn + 1));
+  return { left, right };
 }
 
 /** Normalise a stored legacy layout. Returns null for "none". */

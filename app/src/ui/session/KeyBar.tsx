@@ -13,6 +13,7 @@ import {
   columnGroups,
   parseToken,
   tokenLabel,
+  tokenRailHint,
   tokenSpokenLabel,
   visibleRows,
   type KeyBarLayout,
@@ -53,6 +54,17 @@ export interface KeyBarProps {
    * scroll vertically; the pinned buttons sit at the bottom; the sideways set swipe is off.
    */
   readonly column?: 'left' | 'right';
+  /**
+   * Landscape tablets (iPad 11"/13"): pre-split vertical groups for a left or right thumb
+   * rail, paired with generous touch targets and subtle action sublabels.
+   */
+  readonly railGroups?: readonly (readonly string[])[];
+  readonly tabletRail?: boolean;
+  /** Optional controlled Fn toggle state (used when dual tablet rails share one key set). */
+  readonly fnOn?: boolean;
+  readonly onFnToggle?: () => void;
+  /** Optional accessible toolbar label override (e.g. left vs right tablet rail). */
+  readonly ariaLabel?: string;
 }
 
 const ARROWS: Readonly<Record<string, 'left' | 'up' | 'down' | 'right'>> = {
@@ -98,8 +110,18 @@ export function KeyBar({
   onHideKeyboard,
   onSwipeDown,
   column,
+  railGroups,
+  tabletRail,
+  fnOn: controlledFnOn,
+  onFnToggle,
+  ariaLabel,
 }: KeyBarProps) {
-  const [fnOn, setFnOn] = useState(false);
+  const [localFnOn, setLocalFnOn] = useState(false);
+  const fnOn = controlledFnOn ?? localFnOn;
+  const toggleFn = () => {
+    if (onFnToggle) onFnToggle();
+    else setLocalFnOn((v) => !v);
+  };
   const rows = visibleRows(layout, fnOn);
   const lastIndex = rows.length - 1;
   // A column scrolls vertically: a set swipe there would fight the scrolling.
@@ -259,21 +281,23 @@ export function KeyBar({
           className={fnOn ? 'omg-key omg-key--toggle omg-key--locked' : 'omg-key omg-key--toggle'}
           aria-label={tokenSpokenLabel(token)}
           aria-pressed={fnOn}
-          onClick={() => setFnOn((v) => !v)}
+          onClick={toggleFn}
         >
           Fn
         </ChromeButton>
       );
     }
+    const hint = tabletRail ? tokenRailHint(token) : undefined;
     if (t.kind === 'combo') {
       return (
         <ChromeButton
           key={key}
-          className="omg-key omg-key--combo"
+          className={hint ? 'omg-key omg-key--combo omg-key--hinted' : 'omg-key omg-key--combo'}
           aria-label={tokenSpokenLabel(token)}
           onClick={() => onCombo(t.text)}
         >
-          {tokenLabel(token)}
+          <span className="omg-key__cap">{tokenLabel(token)}</span>
+          {hint && <span className="omg-key__sub">{hint}</span>}
         </ChromeButton>
       );
     }
@@ -304,23 +328,42 @@ export function KeyBar({
       );
     }
     const arrow = ARROWS[t.name];
+    const keyCls = [
+      'omg-key',
+      WIDE.has(t.name) ? 'omg-key--wide' : '',
+      hint ? 'omg-key--hinted' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
     return (
       <ChromeButton
         key={key}
-        className={WIDE.has(t.name) ? 'omg-key omg-key--wide' : 'omg-key'}
+        className={keyCls}
         aria-label={tokenSpokenLabel(token)}
         onClick={() => onKey(t.name)}
       >
-        {arrow ? <IconArrow dir={arrow} /> : tokenLabel(token)}
+        <span className="omg-key__cap">
+          {arrow ? <IconArrow dir={arrow} /> : tokenLabel(token)}
+        </span>
+        {hint && <span className="omg-key__sub">{hint}</span>}
       </ChromeButton>
     );
   };
 
+  const colGroups = column ? (railGroups ?? columnGroups(layout, fnOn)) : null;
+  const barCls = [
+    'omg-keybar',
+    column ? `omg-keybar--column omg-keybar--col-${column}` : '',
+    tabletRail ? 'omg-keybar--tablet-rail' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
   return (
     <div
-      className={column ? `omg-keybar omg-keybar--column omg-keybar--col-${column}` : 'omg-keybar'}
+      className={barCls}
       role="toolbar"
-      aria-label={s.label}
+      aria-label={ariaLabel ?? s.label}
       aria-orientation={column ? 'vertical' : 'horizontal'}
       data-swipe={onSwipeDown ? 'on' : 'off'}
       onPointerDown={onPointerDown}
@@ -332,9 +375,9 @@ export function KeyBar({
       }}
     >
       <div className="omg-keybar__rows">
-        {column ? (
+        {colGroups ? (
           <div ref={scrollHint} className="omg-keybar__row omg-keybar__col omg-scrollhint">
-            {columnGroups(layout, fnOn).map((group, gi) => (
+            {colGroups.map((group, gi) => (
               <Fragment key={`${gi}:${group.join(',')}`}>
                 {gi > 0 && <span className="omg-keybar__sep" aria-hidden="true" />}
                 {group.map(renderKey)}
