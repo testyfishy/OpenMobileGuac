@@ -61,6 +61,7 @@ import {
   playHaptic,
   readDeviceClipboard,
   readFold,
+  setNativeKeyboardResizeMode,
   writeDeviceClipboard,
   type FoldInfo,
   type KeepAwakeState,
@@ -453,22 +454,25 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       hibernate: () => controller.hibernateCanvas(),
       restore: () => controller.restoreCanvas(),
     });
-    const kb = onNativeKeyboard((open, height, phase) => {
-      // Only let active-window keyboard events guard window-shape classification;
-      // background Stage Manager scenes ignore other apps' keyboards.
+    setNativeKeyboardResizeMode('none');
+    const kb = onNativeKeyboard((open, height, phase, floating) => {
+      // Only let active-window docked keyboard events guard window-shape classification;
+      // background Stage Manager scenes and floating iPad keyboards are ignored.
       const focused =
         typeof document === 'undefined' ||
         (document.visibilityState !== 'hidden' &&
           (typeof document.hasFocus !== 'function' || document.hasFocus()));
-      nativeKeyboardRef.current = open && focused && height >= 120;
-      controller.setNativeKeyboard(open, height, phase);
+      nativeKeyboardRef.current = open && focused && !floating && height >= 120;
+      controller.setNativeKeyboard(open, height, phase, floating);
     });
     const clearNativeKb = () => {
+      if (typeof document.hasFocus === 'function' && document.hasFocus()) return;
       nativeKeyboardRef.current = false;
     };
     window.addEventListener('blur', clearNativeKb);
     return () => {
       window.removeEventListener('blur', clearNativeKb);
+      setNativeKeyboardResizeMode('native');
       unregHibernation?.();
       kb.dispose();
       controller.detach();
@@ -638,11 +642,12 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   // On landscape tablets with the bottom deck active, anchor the remote desktop flush to
   // the top margin so a 16:9 desktop spans 100% width with all spare height reclaimed below.
   // On tablets (both landscape & portrait), scale the remote desktop cleanly into the space
-  // above the large iPadOS soft keyboard whenever it opens.
+  // above a docked iPadOS soft keyboard when `tabletKeyboardLayout === 'fit'` (floating
+  // keyboards always keep the desktop full-size).
   useEffect(() => {
     controller.setDisplayAlignY(tabletRails && !split ? 'top' : 'center');
-    controller.setFitAboveKeyboard(!phone && !split);
-  }, [controller, tabletRails, phone, split]);
+    controller.setFitAboveKeyboard(!phone && !split && settings.tabletKeyboardLayout === 'fit');
+  }, [controller, tabletRails, phone, split, settings.tabletKeyboardLayout]);
   const [reserve, setReserve] = useState<Edges>(NO_EDGES);
   useEffect(() => {
     // When the multi-row tablet bottom deck is shown above a bottom-docked toolbar, reserve
@@ -654,15 +659,21 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       return;
     }
     const report = () => {
-      // Docked at the bottom, the dock rides above the keyboard and drops its safe-area
-      // padding: keep the keyboard-closed reserve so the desktop does not rescale.
+      // Docked at the bottom on phones, the dock rides above the keyboard and drops its
+      // safe-area padding: keep the keyboard-closed reserve so the desktop does not rescale.
+      // On landscape tablets the 2-row key deck hides when the keyboard opens, so let
+      // `reserve.bottom` shrink to the actual toolbar height (~52 px) with zero dead gap.
       const next = dockReserve(toolbarStyle, {
         width: measureEl.offsetWidth,
         height: measureEl.offsetHeight,
       });
       setReserve((r) => {
         const keepBottom =
-          dockBottom && keyboardActive && r.bottom > 0 && r.top + r.left + r.right === 0;
+          dockBottom &&
+          keyboardActive &&
+          !tabletRails &&
+          r.bottom > 0 &&
+          r.top + r.left + r.right === 0;
         return keepBottom || sameEdges(r, next) ? r : next;
       });
     };
@@ -670,7 +681,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     ro.observe(measureEl);
     report();
     return () => ro.disconnect();
-  }, [docked, dockBottom, toolbarStyle, active, keyboardActive, tabletDeckShown]);
+  }, [docked, dockBottom, toolbarStyle, active, keyboardActive, tabletDeckShown, tabletRails]);
   // ---- Key column (landscape phones): the key bar at a side, in the spare width. Its space
   // is reserved like a side toolbar's (added to it when both share a side), so the desktop is
   // fitted beside it and nothing is pushed up; the column is not part of the keyboard inset.

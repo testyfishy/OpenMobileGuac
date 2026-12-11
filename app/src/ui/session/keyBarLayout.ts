@@ -187,17 +187,46 @@ function isLeftRailToken(token: string): boolean {
   return false;
 }
 
+/**
+ * Canonical placement order for the tablet deck's modifier/system row so `Esc`, `Tab`, `Ctrl`,
+ * `Alt`, `Shift`, `Win` stay in the exact same positions across every key set (Essentials,
+ * General, Windows, Terminal, macOS, Editing, Function), with extra system combos next and
+ * `Fn` always anchored at the end.
+ */
+const CANONICAL_DECK_MOD_RANK: Readonly<Record<string, number>> = {
+  Esc: 0,
+  Tab: 1,
+  Ctrl: 2,
+  Alt: 3,
+  Shift: 4,
+  Super: 5,
+  AltGr: 6,
+  Fn: 999,
+};
+
+function canonicalizeDeckModifiers(tokens: readonly string[]): string[] {
+  return tokens
+    .map((token, index) => ({
+      token,
+      index,
+      rank: CANONICAL_DECK_MOD_RANK[token] ?? 500,
+    }))
+    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.index - b.index))
+    .map((entry) => entry.token);
+}
+
 export interface TabletRailSplit {
-  /** Left thumb rail (modifiers, Tab, Esc, window-switching combos, Fn/F-keys). */
+  /** Secondary (modifier/system) deck rows: canonical Esc, Tab, Ctrl, Alt, Shift, Win, extras, Fn. */
   readonly left: string[][];
-  /** Right thumb rail (primary actions: Ctrl+C/V/X, Enter, Backspace, text/saved combos). */
+  /** Primary (action) deck rows: Ctrl+C/V/X, Enter, Backspace, arrows/nav, text/saved combos. */
   readonly right: string[][];
 }
 
 /**
- * Partition a key set into Left and Right vertical thumb rails for landscape tablets (iPad
- * 11"/13"). Preserves token order within each rail; when `Fn` is active, F-key rows stay
- * grouped in the left rail right after `Fn` without widening either rail.
+ * Partition a key set into primary action rows (`right`) and canonical modifier/system rows
+ * (`left`) for the landscape tablet bottom deck (iPad 11"/13"). Modifiers always follow the
+ * same canonical order across every key set so muscle memory never shifts when switching sets;
+ * when `Fn` is active, F-key rows appear cleanly below the modifier row.
  */
 export function splitTabletRails(layout: KeyBarLayout, fnOn: boolean): TabletRailSplit {
   const [first, ...rest] = layout;
@@ -211,7 +240,7 @@ export function splitTabletRails(layout: KeyBarLayout, fnOn: boolean): TabletRai
       if (isLeftRailToken(token)) l.push(token);
       else r.push(token);
     }
-    if (l.length > 0) left.push(l);
+    if (l.length > 0) left.push(canonicalizeDeckModifiers(l));
     if (r.length > 0) right.push(r);
   };
   const fn = first.indexOf('Fn');

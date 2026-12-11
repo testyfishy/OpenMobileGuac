@@ -482,6 +482,7 @@ export class SessionController {
   private rootStable: Size | null = null;
   private nativeKeyboardOpen = false;
   private nativeKeyboardHeight = 0;
+  private suppressHideBlurUntil = 0;
   private appWindowFocused = true;
   private penHovering = false;
   private webKeyboardSeen = false;
@@ -2876,9 +2877,12 @@ export class SessionController {
     if (!field) return;
     this.showTypePill = false;
     this.hardwareKeyboardSeen = false;
+    // Guard against a stale `keyboardDidHide` from a just-finished close animation blurring
+    // the field right after the user re-opens the keyboard (prevents open/close loops on iPadOS).
+    this.suppressHideBlurUntil = Date.now() + 700;
     // Re-focusing an already focused field (keyboard dismissed with the system back key)
-    // does not raise the keyboard again; blur first.
-    if (document.activeElement === field) field.blur();
+    // does not raise the keyboard again; blur first only when the native keyboard is closed.
+    if (document.activeElement === field && !this.nativeKeyboardOpen) field.blur();
     field.focus({ preventScroll: true });
     this.resetField();
     this.publish();
@@ -3316,7 +3320,12 @@ export class SessionController {
       this.stageRect = null;
       this.measure();
     };
-    this.onWindow('blur', onDeactivate);
+    this.onWindow('blur', () => {
+      // Transient WKWebView focus blips during keyboard / dictation changes leave document
+      // focus true; only deactivate when the window actually lost focus (Stage Manager switch).
+      if (typeof document.hasFocus === 'function' && document.hasFocus()) return;
+      onDeactivate();
+    });
     this.onWindow('focus', onActivate);
     const appActive = onAppActiveChange((isActive) => {
       if (isActive) onActivate();
@@ -3565,7 +3574,17 @@ export class SessionController {
   }
 
   /** Native keyboard events (Capacitor Keyboard plugin), gated for iPad multi-window safety. */
-  setNativeKeyboard(open: boolean, height: number, phase: 'will' | 'did' = 'did'): void {
+  setNativeKeyboard(
+    open: boolean,
+    height: number,
+    phase: 'will' | 'did' = 'did',
+    floating = false,
+  ): void {
+    // Ignore stale `keyboardDidHide` arriving right after `showKeyboard()` (e.g., rapid close→open
+    // or iOS keyboard mode transitions) so it never slams shut a freshly opened keyboard.
+    if (!open && phase === 'did' && Date.now() < this.suppressHideBlurUntil) {
+      return;
+    }
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
     const inputFocused =
       (this.els !== null && activeEl === this.els.field) ||
@@ -3576,16 +3595,6 @@ export class SessionController {
       this.appWindowFocused && (typeof document.hasFocus !== 'function' || document.hasFocus());
     const documentVisible =
       typeof document === 'undefined' || document.visibilityState !== 'hidden';
-    // Measure actual viewport shrink / visualViewport coverage so floating/undocked iPad
-    // keyboards (which cover 0 px of the bottom edge on `didShow`) don't lift the dock.
-    let viewportCoveredPx: number | undefined;
-    if (open && phase === 'did' && this.els) {
-      const rect = this.els.stage.getBoundingClientRect();
-      const vv = window.visualViewport;
-      const vvInset = vv ? visualViewportInset(rect.bottom, vv.offsetTop, vv.height) : 0;
-      const shrink = this.stable ? Math.max(0, this.stable.height - rect.height) : 0;
-      viewportCoveredPx = Math.max(shrink, vvInset);
-    }
     const gated = resolveNativeKeyboard({
       open,
       height,
@@ -3593,8 +3602,7 @@ export class SessionController {
       windowFocused,
       documentVisible,
       inputFocused,
-      tablet: this.fitAboveKeyboard,
-      ...(viewportCoveredPx !== undefined ? { viewportCoveredPx } : {}),
+      floating,
     });
     // On an unfocused background Stage Manager window, ignore another app's `open` event
     // completely without disturbing current state unless we still had stale keyboard state.
@@ -3603,9 +3611,9 @@ export class SessionController {
     }
     this.nativeKeyboardOpen = gated.open;
     this.nativeKeyboardHeight = gated.height;
-    if (!gated.open && !open) {
-      // The user dismissed the keyboard (back key / swipe): drop focus so the keyboard
-      // button reflects it and can raise it again.
+    if (!gated.open && !open && Date.now() >= this.suppressHideBlurUntil) {
+      // The user dismissed the keyboard (back key / swipe / iPad dismiss key): drop focus so
+      // the keyboard button reflects it and can raise it again on one tap.
       const field = this.els?.field;
       if (field && document.activeElement === field) field.blur();
     }

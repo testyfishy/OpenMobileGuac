@@ -240,8 +240,7 @@ describe('resolveNativeKeyboard (iPadOS Stage Manager, floating & hardware keybo
     windowFocused: true,
     documentVisible: true,
     inputFocused: true,
-    tablet: true,
-    viewportCoveredPx: 360,
+    floating: false,
   };
 
   it('accepts a full docked software keyboard when the session window is active and focused', () => {
@@ -265,33 +264,24 @@ describe('resolveNativeKeyboard (iPadOS Stage Manager, floating & hardware keybo
   });
 
   it('ignores iPadOS hardware-keyboard shortcut pill bars (< 120 px)', () => {
-    expect(resolveNativeKeyboard({ ...base, height: 55, viewportCoveredPx: 55 })).toEqual({
+    expect(resolveNativeKeyboard({ ...base, height: 55 })).toEqual({
       open: false,
       height: 0,
     });
-    expect(resolveNativeKeyboard({ ...base, height: 119, viewportCoveredPx: 119 })).toEqual({
+    expect(resolveNativeKeyboard({ ...base, height: 119 })).toEqual({
       open: false,
       height: 0,
     });
   });
 
-  it('ignores floating/undocked iPad keyboards once keyboardDidShow confirms zero viewport overlap', () => {
-    // will-phase fires before visualViewport shrinks, so it passes through
-    expect(resolveNativeKeyboard({ ...base, phase: 'will', viewportCoveredPx: 0 })).toEqual({
-      open: true,
-      height: 360,
-    });
-    // did-phase confirms the viewport was NOT occluded (floating pill keyboard)
-    expect(resolveNativeKeyboard({ ...base, phase: 'did', viewportCoveredPx: 0 })).toEqual({
+  it('ignores floating/undocked iPad keyboards reported by UIKit frame geometry', () => {
+    expect(resolveNativeKeyboard({ ...base, floating: true })).toEqual({
       open: false,
       height: 0,
     });
-    // On a phone (tablet: false), full keyboard events are kept even if visualViewport hasn't shifted
-    expect(
-      resolveNativeKeyboard({ ...base, tablet: false, phase: 'did', viewportCoveredPx: 0 }),
-    ).toEqual({
-      open: true,
-      height: 360,
+    expect(resolveNativeKeyboard({ ...base, phase: 'did', floating: true })).toEqual({
+      open: false,
+      height: 0,
     });
   });
 

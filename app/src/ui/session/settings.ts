@@ -179,11 +179,18 @@ export interface SessionSettings {
    */
   keyBarLandscape?: KeyBarLandscape;
   /**
-   * Tablets in landscape (iPad 11"/13", 4:3 / 3:2 screens): flank the remote display with
-   * left (modifiers/Tab/Esc) and right (Copy/Paste/Cut/Enter/Backspace) vertical rails above
-   * the bottom toolbar. `auto` enables on non-phone landscape windows.
+   * Tablets in landscape (iPad 11"/13", 4:3 / 3:2 screens): stack primary editing keys and
+   * modifiers cleanly in a bottom deck above the toolbar with a top-anchored full-width screen.
+   * `auto` enables on non-phone landscape windows.
    */
   tabletRails?: TabletRailsMode;
+  /**
+   * Tablets (iPad 11"/13"): how the remote desktop responds to a docked full-width iPadOS
+   * keyboard. `fit` scales the whole desktop into the space above the keyboard; `overlay`
+   * keeps the desktop at full width and pans to the cursor. Floating iPad keyboards always
+   * keep the desktop full-size.
+   */
+  tabletKeyboardLayout?: TabletKeyboardLayout;
 
   // ---- Gesture switches (Settings › Gestures; optional for compatibility, all on by default)
   /** Touch and hold: right click (direct) or drag (trackpad). Off: a hold is a tap. */
@@ -218,6 +225,8 @@ export interface SessionSettings {
 
 export type TapDismissMode = 'off' | 'hide-click' | 'hide-only';
 export const TAP_DISMISS_MODES: readonly TapDismissMode[] = ['off', 'hide-click', 'hide-only'];
+export type TabletKeyboardLayout = 'fit' | 'overlay';
+export const TABLET_KEYBOARD_LAYOUTS: readonly TabletKeyboardLayout[] = ['fit', 'overlay'];
 export type RemoteFilesPolicy = 'ask' | 'accept' | 'decline';
 export const REMOTE_FILES_POLICIES: readonly RemoteFilesPolicy[] = ['ask', 'accept', 'decline'];
 export type ReceivedFilesMode = 'downloads' | 'share';
@@ -284,6 +293,7 @@ export const DEFAULT_SESSION_SETTINGS: ResolvedSessionSettings = {
   keyBarCollapseButton: false,
   keyBarLandscape: 'side',
   tabletRails: 'auto',
+  tabletKeyboardLayout: 'fit',
   gestureLongPress: true,
   gestureTwoFingerTap: true,
   gestureThreeFingerTap: true,
@@ -431,6 +441,11 @@ export function normalizeSessionSettings(
     keyBarCollapseButton: bool(raw['keyBarCollapseButton'], d.keyBarCollapseButton),
     keyBarLandscape: oneOf(raw['keyBarLandscape'], KEY_BAR_LANDSCAPE, d.keyBarLandscape),
     tabletRails: oneOf(raw['tabletRails'], TABLET_RAILS_MODES, d.tabletRails),
+    tabletKeyboardLayout: oneOf(
+      raw['tabletKeyboardLayout'],
+      TABLET_KEYBOARD_LAYOUTS,
+      d.tabletKeyboardLayout,
+    ),
     gestureLongPress: bool(raw['gestureLongPress'], d.gestureLongPress),
     gestureTwoFingerTap: bool(raw['gestureTwoFingerTap'], d.gestureTwoFingerTap),
     gestureThreeFingerTap: bool(raw['gestureThreeFingerTap'], d.gestureThreeFingerTap),
@@ -499,6 +514,7 @@ export const INPUT_SETTING_KEYS = [
   'keyBarCollapseButton',
   'keyBarLandscape',
   'tabletRails',
+  'tabletKeyboardLayout',
   'gestureLongPress',
   'gestureTwoFingerTap',
   'gestureThreeFingerTap',

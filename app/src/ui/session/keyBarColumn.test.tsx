@@ -62,13 +62,21 @@ describe('key bar as a side column (landscape phones)', () => {
 });
 
 describe('tablet dual-rail split and rendering (iPad landscape)', () => {
-  it('splits Essentials cleanly into Left (Tab/Esc/Modifiers/Alt+Tab) and Right (Ctrl+C/V/X/Enter/Backspace)', () => {
+  it('splits Essentials cleanly with canonical modifier order (Esc/Tab/Ctrl/Alt/Shift/Win/Alt+Tab) and primary actions', () => {
     const essentials = BUILTIN_KEY_SETS.find((s) => s.id === ESSENTIALS_SET_ID);
     const split = splitTabletRails(essentials?.rows ?? [], false);
-    expect(split.left).toEqual([['Tab', 'Esc', 'Ctrl', 'Shift', 'Alt', 'Super', 'combo:Alt+Tab']]);
+    expect(split.left).toEqual([['Esc', 'Tab', 'Ctrl', 'Alt', 'Shift', 'Super', 'combo:Alt+Tab']]);
     expect(split.right).toEqual([
       ['combo:Ctrl+C', 'combo:Ctrl+V', 'combo:Ctrl+X', 'Enter', 'Backspace'],
     ]);
+  });
+
+  it('keeps canonical Esc/Tab/Ctrl/Alt/Shift/Win modifier order uniform across every built-in set', () => {
+    for (const id of [ESSENTIALS_SET_ID, GENERAL_SET_ID, 'builtin:windows', 'builtin:mac']) {
+      const set = BUILTIN_KEY_SETS.find((s) => s.id === id);
+      const split = splitTabletRails(set?.rows ?? [], false);
+      expect(split.left[0]?.slice(0, 6)).toEqual(['Esc', 'Tab', 'Ctrl', 'Alt', 'Shift', 'Super']);
+    }
   });
 
   it('keeps Fn-expanded F-keys in the left rail on General without moving action keys', () => {

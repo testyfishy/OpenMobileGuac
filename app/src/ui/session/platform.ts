@@ -8,7 +8,7 @@ import { App } from '@capacitor/app';
 import { Clipboard } from '@capacitor/clipboard';
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
-import { Keyboard } from '@capacitor/keyboard';
+import { Keyboard, KeyboardResize } from '@capacitor/keyboard';
 import { StatusBar } from '@capacitor/status-bar';
 import type { HapticHint } from '../../session/pointer/PointerModel.ts';
 import { sessionStrings } from './sessionStrings.ts';
@@ -116,17 +116,68 @@ function handles(promises: Promise<PluginListenerHandle>[]): Disposable {
   };
 }
 
-/** Native keyboard show/hide with its height (CSS px) and phase (`will` | `did`). No-op on web. */
+function readKeyboardFloating(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (window as { __omgKeyboardFloating?: unknown }).__omgKeyboardFloating === true;
+}
+
+/**
+ * Switch Capacitor's iOS keyboard WebView resize policy (`'none'` during an active session so
+ * `Keyboard.m`'s delayed `ResizeNative` frame shrink and Stage Manager offset cannot fight the
+ * viewport or shrink the screen under a floating keyboard; `'native'` outside sessions).
+ */
+export function setNativeKeyboardResizeMode(mode: 'none' | 'native'): void {
+  if (!isPluginAvailable('Keyboard') || Capacitor.getPlatform() !== 'ios') return;
+  Keyboard.setResizeMode({
+    mode: mode === 'none' ? KeyboardResize.None : KeyboardResize.Native,
+  }).catch(() => undefined);
+}
+
+/** Native keyboard show/hide with height (CSS px), phase (`will` | `did`), and iPad floating flag. */
 export function onNativeKeyboard(
-  cb: (open: boolean, height: number, phase: 'will' | 'did') => void,
+  cb: (open: boolean, height: number, phase: 'will' | 'did', floating: boolean) => void,
 ): Disposable {
   if (!isPluginAvailable('Keyboard')) return { dispose() {} };
-  return handles([
-    Keyboard.addListener('keyboardWillShow', (info) => cb(true, info.keyboardHeight, 'will')),
-    Keyboard.addListener('keyboardDidShow', (info) => cb(true, info.keyboardHeight, 'did')),
-    Keyboard.addListener('keyboardWillHide', () => cb(false, 0, 'will')),
-    Keyboard.addListener('keyboardDidHide', () => cb(false, 0, 'did')),
+  let lastOpen = false;
+  let lastHeight = 0;
+  const native = handles([
+    Keyboard.addListener('keyboardWillShow', (info) => {
+      lastOpen = true;
+      lastHeight = info.keyboardHeight;
+      cb(true, info.keyboardHeight, 'will', readKeyboardFloating());
+    }),
+    Keyboard.addListener('keyboardDidShow', (info) => {
+      lastOpen = true;
+      lastHeight = info.keyboardHeight;
+      cb(true, info.keyboardHeight, 'did', readKeyboardFloating());
+    }),
+    Keyboard.addListener('keyboardWillHide', () => {
+      lastOpen = false;
+      lastHeight = 0;
+      cb(false, 0, 'will', false);
+    }),
+    Keyboard.addListener('keyboardDidHide', () => {
+      lastOpen = false;
+      lastHeight = 0;
+      cb(false, 0, 'did', false);
+    }),
   ]);
+  const onFloating = (ev: Event) => {
+    const detail = (ev as CustomEvent<{ floating?: boolean }>).detail;
+    const floating = detail?.floating === true;
+    if (lastOpen) cb(true, lastHeight, 'did', floating);
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('omg-keyboard-floating', onFloating);
+  }
+  return {
+    dispose() {
+      native.dispose();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('omg-keyboard-floating', onFloating);
+      }
+    },
+  };
 }
 
 /** App active/inactive transitions (native scene deactivation in iPadOS Stage Manager / Split View). */

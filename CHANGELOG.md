@@ -20,21 +20,23 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
   landscape tablets (iPad Air 13", iPad 11", iPad mini landscape), gives the remote desktop
   100% full horizontal width anchored flush to the top margin (`alignY: 'top'`) and uses the
   reclaimed vertical space underneath for a centered 2-row key deck — **Row 1:** `Ctrl+C`
-  (`Copy`), `Ctrl+V` (`Paste`), `Ctrl+X` (`Cut`), `Enter`, `Backspace`; **Row 2:** `Tab`,
-  `Esc`, `Ctrl`, `Shift`, `Alt`, `Win`, `Alt+Tab` (`Switch`) + set switcher — sitting cleanly
-  above the centered bottom toolbar (`Keys` toggles the key deck in one tap; exact bottom
-  insets reserved via `ResizeObserver` so zero desktop pixels are covered).
-- **Tablet fit-above-keyboard scaling**: on iPads (landscape & portrait), opening the
-  iPadOS soft keyboard automatically scales the entire remote desktop cleanly into the visible
-  space above the keyboard and toolbar (and temporarily tucks away the 2-row key deck while
-  typing since iPadOS already provides Tab/Shift/Enter/Backspace) so nothing at the bottom of
-  the remote screen is buried behind the keyboard; dismissing the keyboard snaps right back
-  to full width.
+  (`Copy`), `Ctrl+V` (`Paste`), `Ctrl+X` (`Cut`), `Enter`, `Backspace`; **Row 2:** canonical
+  `Esc`, `Tab`, `Ctrl`, `Alt`, `Shift`, `Win`, `Alt+Tab` (`Switch`) + fixed right-pinned set
+  switcher — with uniform button sizing and modifier order across every key set (`Keys`
+  toggles the key deck in one tap; exact bottom insets reserved via `ResizeObserver` so zero
+  desktop pixels are covered).
+- **Tablet keyboard layout & native iPadOS floating-keyboard support**
+  (`Settings › Keyboard › Docked keyboard layout (iPad)`): choose **Fit above keyboard**
+  (scales the entire remote desktop flush down to the toolbar above a docked full-width iPad
+  keyboard with zero dead gap) or **Full width (pan)** (keeps desktop text at 100% width and
+  pans to the cursor). Native UIKit frame-width detection (`SceneDelegate.swift`) + session-
+  scoped `KeyboardResize.None` automatically keeps the desktop full-size whenever you pinch
+  the iPadOS keyboard into Floating mode and eliminates keyboard open/close bounce loops.
 - **iPadOS Stage Manager, Split View, Magic Keyboard & Apple Pencil polish**:
   - Multi-window keyboard isolation: ignores native keyboard show events broadcast to
     unfocused/background OMG scenes when another app opens the keyboard, listens to
-    `keyboardDidHide`, and clears keyboard state immediately on window `blur` / scene
-    deactivation so the bottom bar never gets stuck mid-screen.
+    `keyboardDidHide` (with stale-hide grace gating), and clears keyboard state immediately on
+    window `blur` / scene deactivation so the bottom bar never gets stuck mid-screen.
   - Floating / undocked iPad keyboard and hardware-keyboard shortcut-bar (`< 120 px`)
     filtering so neither lifts the bottom bar or shrinks the desktop.
   - Attached hardware keyboard (Magic Keyboard / Bluetooth) auto-tucks the on-screen 2-row
@@ -44,7 +46,7 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
   - Apple Pencil hover shows a full-contrast live cursor (`data-mode="pen"`) while hovering
     above the screen even in Direct touch mode.
 - **New default `Essentials` key set** (`builtin:essentials`): puts `Ctrl+C`, `Ctrl+V`,
-  `Ctrl+X`, `Enter`, `Backspace`, `Tab`, `Esc`, modifiers, and `Alt+Tab` up front with no
+  `Ctrl+X`, `Enter`, `Backspace`, `Esc`, `Tab`, modifiers, and `Alt+Tab` up front with no
   arrow-key clutter (`General` and all other built-in sets remain available in the switcher).
 - **Visual tap contact ring** on the remote stage (accent ring for left-click, amber ring
   for right-click when haptic feedback is enabled) for immediate on-glass click confirmation

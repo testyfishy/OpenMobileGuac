@@ -394,6 +394,13 @@ export const sessionStringsEn = {
       on: 'Always',
       off: 'Off',
     },
+    tabletKeyboardLayout: 'Docked keyboard layout (iPad)',
+    tabletKeyboardLayoutHint:
+      'Fit above keyboard scales the desktop cleanly above the full-width iPad keyboard; Full width keeps text large and pans above it. Pinch the iPad keyboard to Floating at any time to keep the entire screen full-size.',
+    tabletKeyboardLayoutOptions: {
+      fit: 'Fit above keyboard',
+      overlay: 'Full width (pan)',
+    },
     haptics: 'Haptic feedback',
     hapticsHint: 'A light vibration on clicks, right clicks and drags',
     keepAwake: 'Keep the screen awake',

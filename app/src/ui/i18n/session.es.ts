@@ -391,6 +391,13 @@ export const sessionEs: SessionStrings = {
       on: 'Siempre',
       off: 'Desactivado',
     },
+    tabletKeyboardLayout: 'Diseño con teclado acoplado (iPad)',
+    tabletKeyboardLayoutHint:
+      'Ajustar sobre el teclado escala el escritorio sobre el teclado completo del iPad; Ancho completo mantiene el texto grande y desplaza la vista. Pellizca el teclado del iPad a modo flotante para mantener la pantalla a tamaño completo.',
+    tabletKeyboardLayoutOptions: {
+      fit: 'Ajustar sobre el teclado',
+      overlay: 'Ancho completo (desplazar)',
+    },
     haptics: 'Respuesta háptica',
     hapticsHint: 'Una vibración ligera al hacer clic, clic derecho y arrastrar',
     keepAwake: 'Mantener la pantalla encendida',

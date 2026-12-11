@@ -142,14 +142,12 @@ export interface NativeKeyboardGateInput {
   readonly documentVisible: boolean;
   /** True when an editable input inside this app currently holds focus. */
   readonly inputFocused: boolean;
-  /** True on non-phone tablets (iPad 11"/13"). */
-  readonly tablet?: boolean;
   /**
-   * Measured bottom area currently covered by the keyboard after layout (`max(shrink, vvInset)`).
-   * On `did` show on a tablet, a 0 px value means an undocked / floating iPad keyboard (or a
-   * phantom event from another Stage Manager window), so the dock should stay at the bottom.
+   * True when iPadOS reports an undocked / floating software keyboard (`frame.width < 75%`
+   * of the window width). Floating keyboards overlay freely without pushing up the dock or
+   * shrinking the remote desktop.
    */
-  readonly viewportCoveredPx?: number;
+  readonly floating?: boolean;
 }
 
 /**
@@ -165,16 +163,11 @@ export function resolveNativeKeyboard(input: NativeKeyboardGateInput): {
   if (!input.windowFocused || !input.documentVisible || !input.inputFocused) {
     return { open: false, height: 0 };
   }
-  const h = nn(input.height);
-  if (h > 0 && h < MIN_FULL_SOFTWARE_KEYBOARD_PX) {
+  if (input.floating === true) {
     return { open: false, height: 0 };
   }
-  if (
-    input.phase === 'did' &&
-    input.tablet === true &&
-    input.viewportCoveredPx !== undefined &&
-    input.viewportCoveredPx < 20
-  ) {
+  const h = nn(input.height);
+  if (h > 0 && h < MIN_FULL_SOFTWARE_KEYBOARD_PX) {
     return { open: false, height: 0 };
   }
   return { open: true, height: h };

@@ -235,6 +235,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
           'keyboardCapitals',
           'textInputMode',
           'textInputBar',
+          'tabletKeyboardLayout',
           'predictiveEcho',
           'ibeamTypePill',
         ],
