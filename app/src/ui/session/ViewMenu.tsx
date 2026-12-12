@@ -1,4 +1,5 @@
 import { FIT_MODES, type FitMode } from '../../session/viewport/Viewport.ts';
+import type { Quality } from '../../session/viewport/remoteSize.ts';
 import { ChromeButton } from './ChromeButton.tsx';
 import { sessionStrings } from './sessionStrings.ts';
 import { Sheet } from './Sheet.tsx';
@@ -7,6 +8,8 @@ export interface ViewMenuProps {
   readonly fitMode: FitMode;
   readonly matchDeviceSize: boolean;
   readonly protocol?: string;
+  readonly quality?: Quality;
+  readonly onPerformanceMode?: (mode: 'speed' | 'quality') => void;
   readonly onFitMode: (mode: FitMode) => void;
   readonly onResetZoom: () => void;
   readonly onZoom: (factor: number) => void;
@@ -16,11 +19,13 @@ export interface ViewMenuProps {
   readonly zoomResetGesture?: boolean;
 }
 
-/** DSP-1 view modes, reset zoom (DSP-2) and "match device size" (DSP-4). */
+/** DSP-1 view modes, quick Speed/Quality toggle, reset zoom (DSP-2) and "match device size" (DSP-4). */
 export function ViewMenu({
   fitMode,
   matchDeviceSize,
   protocol,
+  quality,
+  onPerformanceMode,
   onFitMode,
   onResetZoom,
   onZoom,
@@ -30,8 +35,34 @@ export function ViewMenu({
 }: ViewMenuProps) {
   const t = sessionStrings.view;
   const fit = sessionStrings.fitModes;
+  const isSpeed = quality === 'fast' || quality === 'low';
   return (
     <Sheet title={t.title} onClose={onClose}>
+      {onPerformanceMode && quality && (
+        <div className="omg-mode-card">
+          <div className="omg-segmented" role="radiogroup" aria-label={t.performanceMode}>
+            <ChromeButton
+              role="radio"
+              aria-checked={isSpeed}
+              className={isSpeed ? 'omg-seg omg-seg--on' : 'omg-seg'}
+              onClick={() => onPerformanceMode('speed')}
+            >
+              {t.modeSpeed}
+            </ChromeButton>
+            <ChromeButton
+              role="radio"
+              aria-checked={!isSpeed}
+              className={!isSpeed ? 'omg-seg omg-seg--on' : 'omg-seg'}
+              onClick={() => onPerformanceMode('quality')}
+            >
+              {t.modeQuality}
+            </ChromeButton>
+          </div>
+          <p className="omg-muted omg-mode-card__hint">
+            {isSpeed ? t.modeSpeedHint : t.modeQualityHint}
+          </p>
+        </div>
+      )}
       <div className="omg-choice-list" role="radiogroup" aria-label={t.modeGroup}>
         {FIT_MODES.map((m) => (
           <ChromeButton

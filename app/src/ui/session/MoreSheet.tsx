@@ -60,6 +60,7 @@ export interface MoreSheetProps {
   /** Send also pastes (`sendPastes`): the Send row's hint says so. */
   readonly sendPastes?: boolean;
   readonly reconnectToApply: boolean;
+  readonly onPerformanceMode?: (mode: 'speed' | 'quality') => void;
   readonly onQuality: (q: Quality) => void;
   readonly onAudio: (a: AudioMode) => void;
   readonly onReconnect: () => void;
@@ -210,6 +211,41 @@ export function MoreSheet(p: MoreSheetProps) {
               </span>
             </span>
           </ChromeButton>
+        </div>
+      )}
+      {p.onPerformanceMode && (
+        <div className="omg-mode-card">
+          <div
+            className="omg-segmented"
+            role="radiogroup"
+            aria-label={sessionStrings.view.performanceMode}
+          >
+            <ChromeButton
+              role="radio"
+              aria-checked={p.quality === 'fast' || p.quality === 'low'}
+              className={
+                p.quality === 'fast' || p.quality === 'low' ? 'omg-seg omg-seg--on' : 'omg-seg'
+              }
+              onClick={() => p.onPerformanceMode?.('speed')}
+            >
+              {sessionStrings.view.modeSpeed}
+            </ChromeButton>
+            <ChromeButton
+              role="radio"
+              aria-checked={p.quality !== 'fast' && p.quality !== 'low'}
+              className={
+                p.quality !== 'fast' && p.quality !== 'low' ? 'omg-seg omg-seg--on' : 'omg-seg'
+              }
+              onClick={() => p.onPerformanceMode?.('quality')}
+            >
+              {sessionStrings.view.modeQuality}
+            </ChromeButton>
+          </div>
+          <p className="omg-muted omg-mode-card__hint">
+            {p.quality === 'fast' || p.quality === 'low'
+              ? sessionStrings.view.modeSpeedHint
+              : sessionStrings.view.modeQualityHint}
+          </p>
         </div>
       )}
       {a.back.available && (

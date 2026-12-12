@@ -878,6 +878,18 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     if (r.ok) controller.runCombo(r.combo);
   };
 
+  const switchPerformanceMode = (mode: 'speed' | 'quality') => {
+    const patch: Partial<SessionSettings> =
+      mode === 'speed' ? { quality: 'fast', tapDrag: false } : { quality: 'best' };
+    const changed = settings.quality !== patch.quality || (mode === 'speed' && settings.tapDrag);
+    onSettingsChange(patch);
+    controller.updateSettings({ ...settings, ...patch });
+    if (changed && controller.isConnected()) {
+      controller.reconnect();
+    }
+    showToast(mode === 'speed' ? t.toasts.modeSpeed : t.toasts.modeQuality);
+  };
+
   const toggleKeyboard = () => {
     // Must stay synchronous: iOS only raises the keyboard for focus() inside the tap.
     if (snap.keyboardActive) {
@@ -1290,6 +1302,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                     viewOnly={settings.viewOnly}
                     sendPastes={settings.sendPastes}
                     reconnectToApply={snap.reconnectToApply}
+                    onPerformanceMode={switchPerformanceMode}
                     onQuality={(q) => onSettingsChange({ quality: q })}
                     onAudio={(a) => onSettingsChange({ audio: a })}
                     onReconnect={() => {
@@ -1415,6 +1428,8 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                     fitMode={settings.fitMode}
                     matchDeviceSize={settings.matchDeviceSize}
                     protocol={protocol}
+                    quality={settings.quality}
+                    onPerformanceMode={switchPerformanceMode}
                     onFitMode={(m) => {
                       onSettingsChange({ fitMode: m });
                       showToast(

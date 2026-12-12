@@ -78,6 +78,8 @@ export const sessionStringsEn = {
     zoomReset: 'Zoom reset',
     matchOn: 'Matching the remote to this screen',
     matchOff: 'Remote size left as is',
+    modeSpeed: 'Speed mode: 1× resolution, fast JPEG/PNG, instant clicks',
+    modeQuality: 'Quality mode: full Retina resolution',
   },
 
   pointerModes: {
@@ -667,6 +669,11 @@ export const sessionStringsEn = {
     matchHintVnc: 'Most VNC servers cannot resize; the request may be ignored',
     matchHint:
       'Ask the remote to resize when this view changes (rotation, toolbar), as the web app does. Not while the keyboard is up, and never with a fixed Remote resolution or in someone else’s session.',
+    performanceMode: 'Speed or quality',
+    modeSpeed: 'Speed',
+    modeQuality: 'Quality',
+    modeSpeedHint: 'Default · 1× resolution, fast JPEG/PNG (no slow WebP), instant clicks.',
+    modeQualityHint: 'Full Retina resolution with sharpest text & colour.',
   },
 
   input: {

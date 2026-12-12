@@ -2,6 +2,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { ChromeButton, TACTILE_FLASH_MS } from './ChromeButton.tsx';
 import { KeyBar, type KeyBarProps } from './KeyBar.tsx';
+import { ViewMenu } from './ViewMenu.tsx';
+import { DEFAULT_SESSION_SETTINGS } from './settings.ts';
 import { BUILTIN_KEY_SETS, ESSENTIALS_SET_ID, GENERAL_SET_ID } from '../../session/keys/KeySets.ts';
 import { columnGroups, splitTabletRails } from './keyBarLayout.ts';
 
@@ -122,5 +124,27 @@ describe('tablet dual-rail split and rendering (iPad landscape)', () => {
     const html = renderToStaticMarkup(<ChromeButton className="omg-key">Ctrl+C</ChromeButton>);
     expect(html).toContain('class="omg-btn omg-key"');
     expect(html).toContain('>Ctrl+C<');
+  });
+
+  it('defaults to Speed mode and renders the 1-tap Speed | Quality toggle in ViewMenu', () => {
+    expect(DEFAULT_SESSION_SETTINGS.quality).toBe('fast');
+    expect(DEFAULT_SESSION_SETTINGS.tapDrag).toBe(false);
+    const speedHtml = renderToStaticMarkup(
+      <ViewMenu
+        fitMode="fit-screen"
+        matchDeviceSize
+        quality="fast"
+        onPerformanceMode={noop}
+        onFitMode={noop}
+        onResetZoom={noop}
+        onZoom={noop}
+        onMatchDeviceSize={noop}
+        onClose={noop}
+      />,
+    );
+    expect(speedHtml).toContain('omg-mode-card');
+    expect(speedHtml).toContain('>Speed<');
+    expect(speedHtml).toContain('>Quality<');
+    expect(speedHtml).toContain('aria-checked="true"');
   });
 });

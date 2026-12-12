@@ -76,6 +76,8 @@ export const sessionEs: SessionStrings = {
     zoomReset: 'Zoom restablecido',
     matchOn: 'Ajustando el remoto a esta pantalla',
     matchOff: 'El tamaño remoto se deja como está',
+    modeSpeed: 'Modo velocidad: resolución 1×, JPEG/PNG rápidos y clics al instante',
+    modeQuality: 'Modo calidad: resolución Retina completa',
   },
 
   pointerModes: {
@@ -669,6 +671,12 @@ export const sessionEs: SessionStrings = {
       'La mayoría de los servidores VNC no pueden cambiar de tamaño; puede que se ignore la petición',
     matchHint:
       'Pide al remoto que cambie de tamaño cuando cambia esta vista (giro, barra de herramientas), como la app web. No mientras el teclado está abierto, ni con una resolución remota fija ni en la sesión de otra persona.',
+    performanceMode: 'Velocidad o calidad',
+    modeSpeed: 'Velocidad',
+    modeQuality: 'Calidad',
+    modeSpeedHint:
+      'Por defecto · resolución 1×, JPEG/PNG rápidos (sin WebP lento) y clics al instante.',
+    modeQualityHint: 'Resolución Retina completa con máxima nitidez de texto y color.',
   },
 
   input: {
