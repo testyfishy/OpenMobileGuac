@@ -111,12 +111,14 @@ export const adminEs: AdminStrings = {
     presets: {
       best: 'Máxima calidad',
       balanced: 'Equilibrado',
+      fast: 'Baja latencia',
       low: 'Poco ancho de banda',
     },
     presetHints: {
       best: 'Todos los colores y efectos visuales. Requiere una conexión rápida.',
       balanced: 'Buena imagen, sin fondo de escritorio ni animaciones.',
-      low: 'Menos colores, sin efectos ni sonido. Para datos móviles.',
+      fast: 'Color de 16 bits, compresión ligera (1) y cursor local. Máxima rapidez en VNC.',
+      low: 'Menos colores, mayor compresión y sin sonido. Para datos móviles lentos.',
     },
     current: (name: string) => `Los ajustes actuales coinciden con «${name}».`,
     custom: 'Los ajustes actuales no coinciden con ningún predefinido.',
@@ -146,6 +148,7 @@ export const adminEs: AdminStrings = {
       'disable-audio': 'Desactivar el sonido',
       'quality-level': 'Calidad de imagen',
       'compress-level': 'Compresión',
+      encodings: 'Codificaciones VNC',
       cursor: 'Puntero del ratón',
       'enable-audio': 'Reproducir sonido',
     } as Record<string, string>,
@@ -156,7 +159,10 @@ export const adminEs: AdminStrings = {
       'disable-bitmap-caching':
         'Las cachés ahorran datos; desactívalas solo si la imagen sale dañada.',
       'quality-level': '0 es lo más pequeño y 9 lo más nítido. Lo usa la codificación Tight.',
-      'compress-level': '0 es ninguna y 9 la máxima. Más compresión usa más CPU del servidor.',
+      'compress-level':
+        '0 es ninguna y 9 la máxima. Usa 0–1 para la menor latencia en VNC (el nivel 9 añade carga de CPU).',
+      encodings:
+        'Orden separado por espacios. Prueba «copyrect raw hextile» si guacd y VNC están en la misma LAN, o «copyrect tight zrle» por VPN/WAN.',
       'enable-audio': 'Requiere PulseAudio en el equipo remoto.',
     } as Record<string, string>,
     options: {

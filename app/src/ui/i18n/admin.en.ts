@@ -112,12 +112,14 @@ export const adminEn = {
     presets: {
       best: 'Best quality',
       balanced: 'Balanced',
+      fast: 'Low latency',
       low: 'Low bandwidth',
     },
     presetHints: {
       best: 'Full colour and every visual effect. Needs a fast connection.',
       balanced: 'Good picture, no wallpaper or animations.',
-      low: 'Fewer colours, no effects or sound. For mobile data.',
+      fast: '16-bit colour, light compression (1), local cursor. Snappiest VNC response.',
+      low: 'Fewer colours, higher compression, no sound. For slow mobile data.',
     },
     current: (name: string) => `Current settings match “${name}”.`,
     custom: 'Current settings do not match a preset.',
@@ -147,6 +149,7 @@ export const adminEn = {
       'disable-audio': 'Turn off sound',
       'quality-level': 'Picture quality',
       'compress-level': 'Compression',
+      encodings: 'VNC encodings',
       cursor: 'Mouse pointer',
       'enable-audio': 'Play sound',
     } as Record<string, string>,
@@ -156,7 +159,10 @@ export const adminEn = {
         'guacd uses 32-bit colour while GFX is on, so lower colour settings need this.',
       'disable-bitmap-caching': 'Caches save data; turn off only if the picture is corrupted.',
       'quality-level': '0 is smallest, 9 is sharpest. Used by Tight encoding.',
-      'compress-level': '0 is none, 9 is most. More compression uses more server CPU.',
+      'compress-level':
+        '0 is none, 9 is most. Use 0–1 for lowest VNC latency (level 9 adds heavy host CPU lag).',
+      encodings:
+        'Space-separated order. Try “copyrect raw hextile” if guacd & VNC are on the same LAN, or “copyrect tight zrle” over VPN/WAN.',
       'enable-audio': 'Needs PulseAudio on the remote computer.',
     } as Record<string, string>,
     options: {

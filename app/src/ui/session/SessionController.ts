@@ -527,7 +527,6 @@ export class SessionController {
   private displayAdapter: SafeDisplayAdapter | null = null;
   private pendingSyncAck: (() => void) | null = null;
   private syncAckTimer: ReturnType<typeof setTimeout> | null = null;
-  private lastSyncAckSentAt = 0;
   private probeSentAt = 0;
   private governorTimer: ReturnType<typeof setInterval> | null = null;
   private idleThumbHandle: number | ReturnType<typeof setTimeout> | null = null;
@@ -1312,18 +1311,13 @@ export class SessionController {
       onSyncReady: (sendAck, timestamp) => {
         if (!live()) return;
         const now = performance.now();
-        if (this.lastSyncAckSentAt > 0) {
-          const elapsed = now - this.lastSyncAckSentAt;
-          if (elapsed > 0 && elapsed < 5000) {
-            const q = this.governor.onRttSample(elapsed);
-            this.echo.setRtt(q.srttMs);
-          }
-        }
+        // Do NOT feed inter-frame `now - lastSyncAckSentAt` gaps into `onRttSample`: VNC is
+        // event-driven (idle for 1-5 s between clicks), so idle gaps would poison RTT/jitter
+        // and falsely degrade link health. True wire RTT is measured via `nop` probes.
         const decision = this.governor.onSyncPresented(timestamp, now);
         if (decision.action === 'ack_now') {
           this.clearSyncAckTimer();
           this.pendingSyncAck = null;
-          this.lastSyncAckSentAt = now;
           sendAck();
         } else {
           this.pendingSyncAck = sendAck;
@@ -1412,7 +1406,6 @@ export class SessionController {
     this.displayAdapter = null;
     this.clearSyncAckTimer();
     this.pendingSyncAck = null;
-    this.lastSyncAckSentAt = 0;
     this.probeSentAt = 0;
     this.stopGovernorWatchdog();
     this.cancelIdleThumbnail();
@@ -1458,6 +1451,12 @@ export class SessionController {
     this.syncMicrophone();
     this.syncPip();
     this.stats.connectedAt = Date.now();
+    // Measure true wire RTT right after connect so SyncGovernor & PredictiveEcho have an
+    // accurate baseline immediately (crucial on bursty event-driven VNC sessions).
+    if (this.tunnel?.isConnected()) {
+      this.probeSentAt = performance.now();
+      this.tunnel.sendMessage('nop');
+    }
     // The first thumbnail comes from the timer below, not from the next `sync`.
     this.lastThumbAt = Date.now();
     if (this.thumbTimer) clearTimeout(this.thumbTimer);
@@ -1482,7 +1481,6 @@ export class SessionController {
       if (ackTs !== null) {
         const ack = this.pendingSyncAck;
         this.pendingSyncAck = null;
-        this.lastSyncAckSentAt = now;
         ack();
         return;
       }
@@ -1515,7 +1513,6 @@ export class SessionController {
         this.clearSyncAckTimer();
         const ack = this.pendingSyncAck;
         this.pendingSyncAck = null;
-        this.lastSyncAckSentAt = now;
         ack();
       }
       if (
@@ -2239,6 +2236,16 @@ export class SessionController {
         // request (DPI, multiple of 4), so the two rarely match and would resize forever.
         const last = this.lastSentSize;
         if (last && last.width === size.width && last.height === size.height) return;
+        // On VNC, `SetDesktopSize` can stall servers with a full-screen keyframe reset: ignore
+        // minor chrome-only inset nudges (< 64 px) and only resize on real layout/rotation changes.
+        if (
+          this.protocol === 'vnc' &&
+          last &&
+          Math.abs(last.width - size.width) < 64 &&
+          Math.abs(last.height - size.height) < 64
+        ) {
+          return;
+        }
         this.lastSentSize = { width: size.width, height: size.height };
         client.sendSize(size.width, size.height);
       },
@@ -2253,7 +2260,6 @@ export class SessionController {
       this.clearSyncAckTimer();
       const ack = this.pendingSyncAck;
       this.pendingSyncAck = null;
-      this.lastSyncAckSentAt = now;
       ack();
     }
   }
@@ -2550,6 +2556,9 @@ export class SessionController {
     if (shiftPressed) this.emitCoalesced(this.coalescer.enqueueKey(KEYSYM.Shift_L, false));
 
     if (hadClickOrEdge) {
+      // Flush any gesture-deferred sync ACK immediately on click/wheel so VNC delivers the
+      // interactive response frame with zero artificial pacing delay.
+      this.setGesturePacing(false);
       this.echo.onClick(performance.now());
       if (this.settings.predictiveEcho && this.echo.text !== this.lastPublishedEchoText) {
         this.publish();
@@ -2596,6 +2605,7 @@ export class SessionController {
   sendKeyEvents(events: readonly KeyEvent[]): void {
     const client = this.inputClient();
     if (client && events.length > 0) {
+      this.setGesturePacing(false);
       this.damageTracker.onKeyInput(performance.now());
       for (const e of events) {
         this.emitCoalesced(this.coalescer.enqueueKey(e.keysym, e.pressed));

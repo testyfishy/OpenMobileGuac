@@ -14,8 +14,8 @@ import { isSet, sameValue, withValue } from './formModel.ts';
  * - VNC `quality-level` / `compress-level` only affect encodings that use them (Tight).
  */
 
-export type PresetId = 'best' | 'balanced' | 'low';
-export const PRESET_IDS: readonly PresetId[] = ['best', 'balanced', 'low'];
+export type PresetId = 'best' | 'balanced' | 'fast' | 'low';
+export const PRESET_IDS: readonly PresetId[] = ['best', 'balanced', 'fast', 'low'];
 
 type PresetTable = Readonly<Record<PresetId, Readonly<Record<string, string>>>>;
 
@@ -52,6 +52,22 @@ const RDP: PresetTable = {
     'disable-glyph-caching': '',
     'disable-audio': '',
   },
+  fast: {
+    'color-depth': '16',
+    'force-lossless': '',
+    'disable-gfx': 'true',
+    'resize-method': 'display-update',
+    'enable-wallpaper': '',
+    'enable-theming': '',
+    'enable-font-smoothing': 'true',
+    'enable-full-window-drag': '',
+    'enable-desktop-composition': '',
+    'enable-menu-animations': '',
+    'disable-bitmap-caching': '',
+    'disable-offscreen-caching': '',
+    'disable-glyph-caching': '',
+    'disable-audio': 'true',
+  },
   low: {
     'color-depth': '16',
     'force-lossless': '',
@@ -85,11 +101,22 @@ const VNC: PresetTable = {
     'compress-level': '',
     'enable-audio': '',
   },
+  fast: {
+    // VNC minimum-latency profile: 16-bit halves framebuffer bytes, compress-level 1 avoids
+    // heavy zlib CPU stalls on the VNC host, local cursor renders at 0 ms on the device, and
+    // force-lossless off lets guacd use fast SIMD JPEG for scrolling & motion.
+    'color-depth': '16',
+    'force-lossless': '',
+    'quality-level': '5',
+    'compress-level': '1',
+    cursor: 'local',
+    'enable-audio': '',
+  },
   low: {
     'color-depth': '16',
     'force-lossless': '',
     'quality-level': '3',
-    'compress-level': '9',
+    'compress-level': '6',
     'enable-audio': '',
   },
 };
@@ -122,6 +149,7 @@ const QUICK_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'force-lossless',
     'quality-level',
     'compress-level',
+    'encodings',
     'cursor',
     'enable-audio',
   ],

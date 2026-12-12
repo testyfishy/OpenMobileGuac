@@ -521,8 +521,10 @@ export class SafeDisplayAdapter {
       stream.onblob = (b64) => {
         if (badChunk || slot.cancelled) return;
         try {
-          const decoded = base64ToBytes(b64);
-          chunks.push(new Uint8Array(decoded));
+          // `base64ToBytes` already allocates a fresh Uint8Array backed by an ArrayBuffer;
+          // avoid a redundant copy per VNC/RDP image tile chunk on iOS WKWebView.
+          const decoded = base64ToBytes(b64) as Uint8Array<ArrayBuffer>;
+          chunks.push(decoded);
         } catch (err) {
           badChunk = true;
           this.decodeErrors++;

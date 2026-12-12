@@ -250,13 +250,24 @@ describe('presets', () => {
       'force-lossless',
       'compress-level',
       'quality-level',
+      'encodings',
       'cursor',
       'enable-audio',
     ]);
-    for (const p of ['best', 'balanced', 'low'] as const) {
+    for (const p of ['best', 'balanced', 'fast', 'low'] as const) {
       for (const n of Object.keys(presetValues('rdp', p))) expect(rdpNames.has(n), n).toBe(true);
       for (const n of Object.keys(presetValues('vnc', p))) expect(vncNames.has(n), n).toBe(true);
     }
+    // VNC Low-latency preset targets 16-bit colour, light compression (1), and local cursor.
+    expect(presetValues('vnc', 'fast')).toEqual({
+      'color-depth': '16',
+      'force-lossless': '',
+      'quality-level': '5',
+      'compress-level': '1',
+      cursor: 'local',
+      'enable-audio': '',
+    });
+    expect(quickFields('vnc', vncNames)).toContain('encodings');
     // RDP 1.6.0 has disable-audio, not enable-audio.
     expect(Object.keys(presetValues('rdp', 'low'))).not.toContain('enable-audio');
     expect(presetChanges('ssh', 'low', {})).toEqual([]);
