@@ -3,6 +3,8 @@ import { KEYSYM, KeyModel } from './KeyModel.ts';
 import {
   CONTEXT_SENTINEL,
   DEFAULT_SENTINEL,
+  DOUBLE_SPACE_WINDOW_MS,
+  DoubleSpacePunctuator,
   caretResync,
   diffTextInput,
   initialTextInput,
@@ -414,5 +416,73 @@ describe('diffTextInput with the line-break sentinel (autocorrect field)', () =>
 
   it('the default sentinel still never types a zero-width space', () => {
     expect(diffTextInput('', S + 'a', false).text).toBe('a');
+  });
+});
+
+describe('nonDestructive dictation buffer and DoubleSpacePunctuator', () => {
+  const N = CONTEXT_SENTINEL;
+
+  it('never resets textarea value on spaces during live dictation, preserving long sentences', () => {
+    const opts: Partial<TextInputOptions> = { sentinel: N, nonDestructive: true };
+    const sentence = 'this is a long dictated sentence across many spaces ';
+    const u = diffTextInput(N, N + sentence, false, opts);
+    expect(u).toEqual({
+      backspaces: 0,
+      text: sentence,
+      baseline: N + sentence,
+      reset: false,
+    });
+    // Retroactive dictation revision replaces an earlier word cleanly without resetting
+    const revised = 'this is a long dictated phrase across many spaces ';
+    const u2 = diffTextInput(u.baseline, N + revised, false, opts);
+    expect(u2.reset).toBe(false);
+    expect(u2.backspaces).toBeGreaterThan(0);
+    expect(u2.text).toContain('phrase');
+  });
+
+  it('converts two quick spaces after a word character into Backspace + ". "', () => {
+    const p = new DoubleSpacePunctuator();
+    const u1 = p.transform(
+      { backspaces: 0, text: 'hello', baseline: 'hello', reset: false },
+      100,
+      true,
+    );
+    expect(u1.text).toBe('hello');
+    const u2 = p.transform(
+      { backspaces: 0, text: ' ', baseline: 'hello ', reset: false },
+      200,
+      true,
+    );
+    expect(u2).toMatchObject({ backspaces: 0, text: ' ' });
+    const u3 = p.transform(
+      { backspaces: 0, text: ' ', baseline: 'hello  ', reset: false },
+      200 + DOUBLE_SPACE_WINDOW_MS - 50,
+      true,
+    );
+    expect(u3).toMatchObject({ backspaces: 1, text: '. ' });
+  });
+
+  it('does not punctuate after slow spaces, punctuation, or when disabled (terminals/passwords)', () => {
+    const p = new DoubleSpacePunctuator();
+    p.transform({ backspaces: 0, text: 'hello', baseline: 'hello', reset: false }, 100, true);
+    p.transform({ backspaces: 0, text: ' ', baseline: 'hello ', reset: false }, 200, true);
+    // Too slow (> DOUBLE_SPACE_WINDOW_MS)
+    const slow = p.transform(
+      { backspaces: 0, text: ' ', baseline: 'hello  ', reset: false },
+      200 + DOUBLE_SPACE_WINDOW_MS + 50,
+      true,
+    );
+    expect(slow).toMatchObject({ backspaces: 0, text: ' ' });
+
+    // Disabled (e.g., terminal / password mode)
+    p.reset();
+    p.transform({ backspaces: 0, text: 'ls', baseline: 'ls', reset: false }, 100, false);
+    p.transform({ backspaces: 0, text: ' ', baseline: 'ls ', reset: false }, 150, false);
+    const disabled = p.transform(
+      { backspaces: 0, text: ' ', baseline: 'ls  ', reset: false },
+      200,
+      false,
+    );
+    expect(disabled).toMatchObject({ backspaces: 0, text: ' ' });
   });
 });

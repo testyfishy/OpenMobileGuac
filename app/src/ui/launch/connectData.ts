@@ -21,12 +21,21 @@ export interface ConnectDataParams {
 /** `SessionScreenProps.buildConnectData` for one connection. */
 export function makeConnectDataBuilder(
   p: ConnectDataParams,
-): (size: { width: number; height: number; dpi: number; audio?: boolean }) => string {
+): (size: {
+  width: number;
+  height: number;
+  dpi: number;
+  audio?: boolean;
+  fastCodecs?: boolean;
+}) => string {
   return (size) => {
     const media = p.media();
     // Quality / Audio "off": advertise no audio types, so guacd encodes and sends none
     // (libguac/audio.c assigns encoders only for advertised types).
     const audio = size.audio === false ? [] : media.audio;
+    // Fast / low-latency mode: omit `image/webp` so guacd uses fast SIMD JPEG + PNG instead
+    // of slower software libwebp encoding.
+    const image = size.fastCodecs ? media.image.filter((m) => m !== 'image/webp') : media.image;
     return buildTunnelConnectString({
       token: p.getToken(),
       dataSource: p.dataSource,
@@ -38,7 +47,7 @@ export function makeConnectDataBuilder(
       timezone: p.timezone,
       audioMimetypes: audio,
       videoMimetypes: media.video,
-      imageMimetypes: media.image,
+      imageMimetypes: image.length > 0 ? image : media.image,
     });
   };
 }

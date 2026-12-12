@@ -26,7 +26,11 @@ describe('connect string media (Quality / Audio off)', () => {
     ]);
     const off = new URLSearchParams(build({ width: 390, height: 844, dpi: 96, audio: false }));
     expect(off.getAll('GUAC_AUDIO')).toEqual([]);
-    // WebP is kept: guacd can use it for every layer and it is usually smaller than JPEG.
+    // WebP is kept unless fastCodecs is requested.
     expect(off.getAll('GUAC_IMAGE')).toContain('image/webp');
+    const fast = new URLSearchParams(
+      build({ width: 1366, height: 850, dpi: 96, audio: true, fastCodecs: true }),
+    );
+    expect(fast.getAll('GUAC_IMAGE')).toEqual(['image/jpeg', 'image/png']);
   });
 });

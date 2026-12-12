@@ -20,8 +20,8 @@
  * other terminal protocols size the terminal from W×H and scale the font by D/96.
  */
 
-export type Quality = 'auto' | 'best' | 'low';
-export const QUALITIES: readonly Quality[] = ['auto', 'best', 'low'];
+export type Quality = 'auto' | 'fast' | 'best' | 'low';
+export const QUALITIES: readonly Quality[] = ['auto', 'fast', 'best', 'low'];
 
 export type RemoteResolution =
   'auto' | 'device' | '1280x720' | '1600x900' | '1920x1080' | '2560x1440' | 'custom';
@@ -132,7 +132,10 @@ export function requestedDisplaySize(i: SizeInputs): DisplayRequest {
     return { ...scaled(px.width, px.height), dpi: 96 };
   }
   switch (i.quality) {
+    case 'fast':
     case 'low': {
+      // 1× CSS pixels at 96 DPI: 4× fewer pixels than 2× Retina on iPads, slashing guacd
+      // encode time, network payload, and client decode latency while staying sharp.
       const s = scaled(Math.floor(i.cssWidth), Math.floor(i.cssHeight));
       return { ...s, dpi: 96 };
     }
@@ -161,4 +164,12 @@ export function resizeDebounceMs(quality: Quality): number {
 /** Whether to advertise audio types in the connect string (`off` = none, guacd sends none). */
 export function requestsAudio(quality: Quality, audio: AudioMode): boolean {
   return audio !== 'off' && quality !== 'low';
+}
+
+/**
+ * Whether to omit `image/webp` so guacd uses its fast SIMD `libjpeg-turbo` + PNG path instead
+ * of slower software `libwebp` encoding (significant latency win on Fast / Low modes).
+ */
+export function prefersFastCodecs(quality: Quality): boolean {
+  return quality === 'fast' || quality === 'low';
 }

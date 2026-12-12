@@ -31,6 +31,7 @@ export const sessionEs: SessionStrings = {
     reconnectToApply: 'Reconectar para aplicar',
     typePill: 'Escribir',
     predictiveEchoLabel: 'Vista previa local',
+    dictationLabel: 'Dictado en vivo',
     loupeLabel: 'Lupa de precisión',
     remoteDesktop: (title: string) => `Escritorio remoto: ${title}`,
     remoteDesktopRole: 'escritorio remoto',
@@ -425,8 +426,13 @@ export const sessionEs: SessionStrings = {
     audioOptions: { on: 'Activado', muted: 'Silenciado aquí', off: 'Desactivado (no se pide)' },
     quality: 'Calidad',
     qualityHint:
-      'Se aplica al conectar. Auto: como la app web de Guacamole. Mejor: un píxel remoto por píxel del dispositivo (nítido; el texto se ve pequeño salvo que amplíes o subas la Escala). Baja: tamaño en píxeles CSS, sin sonido y menos cambios de tamaño. La calidad de imagen, la profundidad de color y los fotogramas se configuran en el servidor (editor de conexión › Rendimiento).',
-    qualityOptions: { auto: 'Auto', best: 'Mejor', low: 'Poco ancho de banda' },
+      'Se aplica al conectar. Rápida (baja latencia): resolución 1× CSS y JPEG/PNG rápidos (sin WebP por software) para máxima respuesta. Auto: como la app web de Guacamole. Mejor: un píxel remoto por píxel del dispositivo. Baja: tamaño CSS, sin sonido y menos cambios de tamaño.',
+    qualityOptions: {
+      auto: 'Auto',
+      fast: 'Rápida (baja latencia)',
+      best: 'Mejor',
+      low: 'Poco ancho de banda',
+    },
     remoteResolution: 'Resolución remota',
     remoteResolutionHint:
       'RDP usa el tamaño pedido (salvo que el administrador haya fijado uno). Los servidores VNC suelen mantener su propio tamaño. SSH dimensiona el terminal con él.',

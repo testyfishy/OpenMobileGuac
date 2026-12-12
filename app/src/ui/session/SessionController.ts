@@ -17,6 +17,7 @@ import {
   parseFontSize,
 } from '../../session/terminalFont.ts';
 import {
+  prefersFastCodecs,
   requestedDisplaySize,
   requestsAudio,
   resizeDebounceMs,
@@ -48,6 +49,7 @@ import {
 import {
   CONTEXT_SENTINEL,
   DEFAULT_SENTINEL,
+  DoubleSpacePunctuator,
   caretResync,
   diffTextInput,
   initialTextInput,
@@ -82,12 +84,14 @@ import { SafeDisplayAdapter, captureDisplayCanvas, type DisplayLike } from './di
 import { releaseCanvasElements } from '../sessions/CanvasHibernation.ts';
 import {
   applyViewportCommands,
+  clampToRemotePixel,
   createViewport,
   setAlignX,
   setAlignY,
   setFitAboveKeyboard,
   ensureVisible,
   isFlinging,
+  isOverContent,
   isZoomedIn,
   relayout,
   remoteToScreen,
@@ -214,6 +218,8 @@ export interface SessionSnapshot {
   readonly showTypePill: boolean;
   /** Unconfirmed high-RTT local typing echo text (empty when inactive/suppressed). */
   readonly predictiveEchoText: string;
+  /** Live snippet shown in the auto-revealing dictation capsule while Apple Dictation is active. */
+  readonly dictationPreview: string;
   /** Whether the 3x precision optical loupe is currently visible. */
   readonly loupeActive: boolean;
   /** Frozen last-frame JPEG data URL held during quiet/zombie reconnect. */
@@ -280,13 +286,15 @@ export interface SessionControllerOptions {
   readonly credentialMemory?: () => CredentialMemory | null;
 }
 
-/** The `size` sent at connect, plus whether audio types are advertised (Quality, AUD-1). */
+/** The `size` sent at connect, plus whether audio types / fast codecs are advertised. */
 export interface ConnectSize {
   readonly width: number;
   readonly height: number;
   readonly dpi: number;
   /** false: advertise no audio mimetypes, so guacd sends no audio. Default true. */
   readonly audio?: boolean;
+  /** true: omit `image/webp` so guacd uses fast SIMD JPEG + PNG encoding. */
+  readonly fastCodecs?: boolean;
 }
 
 /** Figures for the session info sheet. */
@@ -394,6 +402,11 @@ export class SessionController {
   /** A flush was asked for during a composition: it runs when the composition ends. */
   private flushAfterComposition = false;
   private caretTimer: ReturnType<typeof setTimeout> | null = null;
+  private dictationBurstTimer: ReturnType<typeof setTimeout> | null = null;
+  private dictationClearTimer: ReturnType<typeof setTimeout> | null = null;
+  private dictationPreview = '';
+  private lastInputAt = 0;
+  private readonly doubleSpace = new DoubleSpacePunctuator();
   private cursorHidden = false;
 
   // Connection
@@ -506,10 +519,11 @@ export class SessionController {
   private cursorHotspot = { x: 0, y: 0 };
 
   // Redesign pillars: coalesced input/render loop, SyncGovernor, CursorClassifier, DamageTracker, Loupe, Echo
-  private readonly coalescer = new InputCoalescer();
+  private readonly coalescer = new InputCoalescer({ leadingEdge: true });
   private readonly governor = new SyncGovernor();
   private readonly damageTracker = new DamageTracker();
-  private readonly echo = new PredictiveEcho();
+  private readonly echo = new PredictiveEcho({ activationRttMs: 20 });
+  private lastPublishedEchoText = '';
   private displayAdapter: SafeDisplayAdapter | null = null;
   private pendingSyncAck: (() => void) | null = null;
   private syncAckTimer: ReturnType<typeof setTimeout> | null = null;
@@ -620,7 +634,12 @@ export class SessionController {
       pictureInPictureReady: this.pip?.ready() ?? false,
       cursorClass: this.cursorClass,
       showTypePill: this.showTypePill,
-      predictiveEchoText: this.settings.predictiveEcho ? this.echo.text : '',
+      predictiveEchoText: (() => {
+        const text = this.settings.predictiveEcho ? this.echo.text : '';
+        this.lastPublishedEchoText = text;
+        return text;
+      })(),
+      dictationPreview: this.dictationPreview,
       loupeActive: this.loupeVisible,
       frozenSnapshotUrl: this.frozenSnapshotUrl,
       hibernated: this.hibernated,
@@ -1268,6 +1287,7 @@ export class SessionController {
     // close + deadlock immunity), localized damage tracking, and SyncGovernor ACK pacing.
     this.displayAdapter?.dispose();
     this.displayAdapter = new SafeDisplayAdapter(display as unknown as DisplayLike, {
+      earlySyncPipeline: true,
       onFrameFlushed: (_timestamp, rects) => {
         if (!live()) return;
         const now = performance.now();
@@ -1285,7 +1305,9 @@ export class SessionController {
           }
         }
         if (this.loupeVisible) this.scheduleFrameCommit(false, false, true);
-        if (this.settings.predictiveEcho) this.publish();
+        if (this.settings.predictiveEcho && this.echo.text !== this.lastPublishedEchoText) {
+          this.publish();
+        }
       },
       onSyncReady: (sendAck, timestamp) => {
         if (!live()) return;
@@ -1340,15 +1362,16 @@ export class SessionController {
       avail.height || window.innerHeight,
     );
     const audio = requestsAudio(this.settings.quality, this.settings.audio);
+    const fastCodecs = prefersFastCodecs(this.settings.quality);
     this.requested = { ...size, audio, quality: this.settings.quality };
     this.connectKey = connectSettingsKey(this.settings);
     this.lastSentSize = { width: size.width, height: size.height };
     this.log(
       'info',
-      `Requesting ${size.width}x${size.height} at ${size.dpi} DPI (quality ${this.settings.quality}, audio ${audio ? 'on' : 'off'})`,
+      `Requesting ${size.width}x${size.height} at ${size.dpi} DPI (quality ${this.settings.quality}, audio ${audio ? 'on' : 'off'}${fastCodecs ? ', fast JPEG/PNG' : ''})`,
     );
     try {
-      client.connect(opts.buildConnectData({ ...size, audio }));
+      client.connect(opts.buildConnectData({ ...size, audio, fastCodecs }));
     } catch (err) {
       const status = err as { code?: number; message?: string };
       this.dispatch({
@@ -1484,7 +1507,9 @@ export class SessionController {
       if (!live()) return;
       const now = performance.now();
       this.echo.tick(now);
-      this.publish();
+      if (this.settings.predictiveEcho && this.echo.text !== this.lastPublishedEchoText) {
+        this.publish();
+      }
       const res = this.governor.poll(now);
       if (res.ackTimestamp !== null && this.pendingSyncAck !== null) {
         this.clearSyncAckTimer();
@@ -1714,10 +1739,13 @@ export class SessionController {
       this.tickTimer,
       this.matchSizeTimer,
       this.caretTimer,
+      this.dictationBurstTimer,
+      this.dictationClearTimer,
       this.thumbTimer,
     ];
     for (const t of timers) if (t) clearTimeout(t);
     this.retryTimer = this.tickTimer = this.matchSizeTimer = this.caretTimer = null;
+    this.dictationBurstTimer = this.dictationClearTimer = null;
     this.resumeTimer = null;
     this.thumbTimer = null;
     if (this.flingFrame !== null) cancelAnimationFrame(this.flingFrame);
@@ -2523,7 +2551,9 @@ export class SessionController {
 
     if (hadClickOrEdge) {
       this.echo.onClick(performance.now());
-      this.publish();
+      if (this.settings.predictiveEcho && this.echo.text !== this.lastPublishedEchoText) {
+        this.publish();
+      }
     }
     if (clickedLeft) {
       const offerPill =
@@ -2900,17 +2930,25 @@ export class SessionController {
   }
 
   /**
-   * What the empty field holds: with a kept sentence, a line break, so the keyboard app
-   * treats the first word as a word and a sentence start (see `CONTEXT_SENTINEL`).
+   * What the empty field holds: use `CONTEXT_SENTINEL` (`\n`) so the keyboard app treats the
+   * first word as a real word and sentence start (fixes Apple dictation & double-space `. `
+   * punctuation without requiring full autocorrect).
    */
   private sentinel(): string {
-    return this.keepsTypingContext() ? CONTEXT_SENTINEL : DEFAULT_SENTINEL;
+    return this.settings.textInputMode === 'live' || this.keepsTypingContext()
+      ? CONTEXT_SENTINEL
+      : DEFAULT_SENTINEL;
   }
 
   private resetField(cause?: TypingRestart): void {
     const field = this.els?.field;
     if (!field) return;
+    if (this.dictationBurstTimer) {
+      clearTimeout(this.dictationBurstTimer);
+      this.dictationBurstTimer = null;
+    }
     this.flushAfterComposition = false;
+    this.doubleSpace.reset();
     const sentinel = this.sentinel();
     if (cause && field.value !== sentinel) this.typing.restarts[cause]++;
     this.baseline = initialTextInput({ sentinel });
@@ -2918,17 +2956,49 @@ export class SessionController {
     caretToEnd(field);
   }
 
+  private updateDictationPreview(raw: string): void {
+    const sentinel = this.sentinel();
+    const body = raw.startsWith(sentinel) ? raw.slice(sentinel.length) : raw;
+    const cleaned = body.replace(/\s+/gu, ' ').trim();
+    const chars = [...cleaned];
+    const next = chars.length > 56 ? `…${chars.slice(-55).join('')}` : cleaned;
+    if (this.dictationClearTimer) clearTimeout(this.dictationClearTimer);
+    if (next !== '') {
+      this.dictationClearTimer = setTimeout(() => {
+        this.dictationClearTimer = null;
+        if (this.dictationPreview !== '') {
+          this.dictationPreview = '';
+          this.publish();
+        }
+      }, 1400);
+    } else {
+      this.dictationClearTimer = null;
+    }
+    if (next !== this.dictationPreview) {
+      this.dictationPreview = next;
+      this.publish();
+    }
+  }
+
   private processField(composing: boolean, flush = false): void {
     const field = this.els?.field;
     if (!field) return;
     const keepContext = this.keepsTypingContext();
+    const nonDestructive = this.settings.textInputMode === 'live';
     const sentinel = this.sentinel();
-    const update = diffTextInput(this.baseline, field.value, composing, {
+    const rawUpdate = diffTextInput(this.baseline, field.value, composing, {
       sentinel,
       commit: this.settings.textInputMode,
       flush,
       keepContext,
+      nonDestructive,
     });
+    const allowDoubleSpace =
+      !composing &&
+      !TERMINAL_PROTOCOLS.has(this.protocol) &&
+      !this.echo.suppressed &&
+      this.credentials === null;
+    const update = this.doubleSpace.transform(rawUpdate, Date.now(), allowDoubleSpace);
     // The keyboard rewrote text already sent (a correction, a double-space full stop).
     if (update.backspaces > 0 && update.text !== '') this.typing.rewrites++;
     if (update.reset && keepContext) {
@@ -2942,13 +3012,13 @@ export class SessionController {
     // Capture sticky modifier states BEFORE `textInputKeyEvents` disarms one-shot modifiers.
     const modsBefore = this.keys.modifiers();
     const chord =
-      keepContext &&
+      (keepContext || nonDestructive) &&
       (update.text !== '' || update.backspaces > 0) &&
       Object.values(modsBefore).some((m) => m !== 'off');
     const events = textInputKeyEvents(update, this.keys);
     this.baseline = update.baseline;
     if (update.reset) field.value = update.baseline;
-    if (update.reset || !composing) caretToEnd(field);
+    if (update.reset) caretToEnd(field);
     if (
       this.settings.predictiveEcho &&
       !composing &&
@@ -3008,6 +3078,11 @@ export class SessionController {
    * During a composition the field must not be touched: the flush runs when it ends.
    */
   private flushText(keepContext = false, cause: TypingRestart = 'key'): void {
+    if (this.dictationBurstTimer) {
+      clearTimeout(this.dictationBurstTimer);
+      this.dictationBurstTimer = null;
+      if (!this.composing) this.processField(false, true);
+    }
     if (this.composing) {
       this.flushAfterComposition = true;
       return;
@@ -3017,7 +3092,11 @@ export class SessionController {
     if (this.settings.textInputMode === 'word' && field.value !== this.baseline) {
       this.processField(false, true);
     }
-    if (!keepContext && this.keepsTypingContext() && field.value !== this.sentinel()) {
+    if (
+      !keepContext &&
+      (this.keepsTypingContext() || this.settings.textInputMode === 'live') &&
+      field.value !== this.sentinel()
+    ) {
       this.resetField(cause);
     }
   }
@@ -3026,14 +3105,18 @@ export class SessionController {
    * KEY-2 robustness: the caret of the hidden field was moved (iOS space-bar trackpad,
    * selection handles). After it settles, turn a collapsed move into Left presses and
    * reset the field, or collapse a selection back to the end (see `caretResync`).
+   * Skipped during active typing/dictation (< 1500 ms since last input) so Apple Dictation's
+   * internal caret adjustments while revising phrases never wipe the text buffer.
    */
   private scheduleCaretCheck(): void {
     if (this.caretTimer) clearTimeout(this.caretTimer);
     const field = this.els?.field;
     if (!field || document.activeElement !== field || this.composing) return;
+    if (Date.now() - this.lastInputAt < 1500) return;
     const value = field.value;
     this.caretTimer = setTimeout(() => {
       this.caretTimer = null;
+      if (Date.now() - this.lastInputAt < 1500) return;
       if (document.activeElement !== field || this.composing || field.value !== value) return;
       if (field.value !== this.baseline) this.flushText(false, 'caret');
       const r = caretResync(
@@ -3154,7 +3237,35 @@ export class SessionController {
         );
         return;
       }
-      this.handleGestures(this.recognizer.handle(toPointerInput(e, type, localPoint(e), kind)));
+      const pt = localPoint(e);
+      // Novel Direct-mode hover-on-touchdown: pre-position the remote cursor immediately on
+      // finger contact (~70-100 ms before finger-up tap) so the remote hover target is already
+      // under the pointer by the time the tap clicks.
+      if (
+        type === 'down' &&
+        kind === 'touch' &&
+        this.effectiveMode() === 'direct' &&
+        e.isPrimary &&
+        isOverContent(this.viewport, pt)
+      ) {
+        const remote = clampToRemotePixel(this.viewport, screenToRemote(this.viewport, pt));
+        const client = this.inputClient();
+        if (client) {
+          const out = this.coalescer.enqueueMouse(remote.x, remote.y, 0);
+          if (out.length > 0) this.emitCoalesced(out);
+          this.lastMouse = {
+            x: remote.x,
+            y: remote.y,
+            left: false,
+            middle: false,
+            right: false,
+            up: false,
+            down: false,
+          };
+          this.scheduleFrameCommit(false, true, false);
+        }
+      }
+      this.handleGestures(this.recognizer.handle(toPointerInput(e, type, pt, kind)));
     };
     this.on(layer, 'pointerdown', pointerHandler('down'));
     this.on(layer, 'pointermove', pointerHandler('move'));
@@ -3222,7 +3333,9 @@ export class SessionController {
       }
     });
     this.on(field, 'input', (e) => {
-      const composing = (e as InputEvent).isComposing || this.composing;
+      const ie = e as InputEvent;
+      const composing = ie.isComposing || this.composing;
+      this.lastInputAt = Date.now();
       // A menu (dialog) is open over the desktop: the soft keyboard may still be up, but
       // what it types must not reach the remote. Never touch the field mid-composition.
       if (this.dialogOpen()) {
@@ -3230,9 +3343,31 @@ export class SessionController {
         return;
       }
       this.typing.inputs++;
-      if ((e as InputEvent).inputType === 'insertReplacementText') {
+      const inputType = ie.inputType ?? '';
+      const isReplacement = inputType === 'insertReplacementText';
+      if (isReplacement) {
         this.typing.corrections++;
         if (inFirstWord(this.baseline, field.value)) this.typing.firstWord++;
+      }
+      const deltaLen = Math.abs(field.value.length - this.baseline.length);
+      const isDictationBurst =
+        !composing &&
+        this.settings.textInputMode === 'live' &&
+        (inputType === 'insertFromDictation' || isReplacement || deltaLen >= 4);
+      if (isDictationBurst) {
+        // Show the slim auto-hiding dictation capsule and coalesce rapid Apple Dictation
+        // word/punctuation revisions for 45 ms locally before emitting wire backspaces.
+        this.updateDictationPreview(field.value);
+        if (this.dictationBurstTimer) clearTimeout(this.dictationBurstTimer);
+        this.dictationBurstTimer = setTimeout(() => {
+          this.dictationBurstTimer = null;
+          if (!this.disposed && !this.composing) this.processField(false);
+        }, 45);
+        return;
+      }
+      if (this.dictationBurstTimer) {
+        clearTimeout(this.dictationBurstTimer);
+        this.dictationBurstTimer = null;
       }
       this.processField(composing);
     });
@@ -3245,6 +3380,12 @@ export class SessionController {
       this.flushText(false, 'blur');
       this.logTyping();
       this.composing = false;
+      this.doubleSpace.reset();
+      if (this.dictationClearTimer) {
+        clearTimeout(this.dictationClearTimer);
+        this.dictationClearTimer = null;
+      }
+      this.dictationPreview = '';
       this.keys.clearOneShot();
       this.measure();
       this.publish();

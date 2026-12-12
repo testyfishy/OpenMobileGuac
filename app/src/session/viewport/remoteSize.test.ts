@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   guacdRdpResult,
   nativeDpi,
+  prefersFastCodecs,
   requestedDisplaySize,
   requestsAudio,
   resizeDebounceMs,
@@ -126,6 +127,16 @@ describe('requestedDisplaySize per quality (AUDIT §4.4)', () => {
     const r = requestedDisplaySize({ ...base, quality: 'auto', scalePercent: 200, ...phone3 });
     expect(r).toEqual({ width: 585, height: 1266, dpi: 96 });
     expect(guacdRdpResult(r).width).toBe(584);
+  });
+
+  it('fast = 1× CSS px at 96 DPI, audio kept if enabled, prefers fast SIMD JPEG/PNG codecs', () => {
+    const r = requestedDisplaySize({ ...base, quality: 'fast', ...phone2 });
+    expect(r).toEqual({ width: 375, height: 812, dpi: 96 });
+    expect(requestsAudio('fast', 'on')).toBe(true);
+    expect(prefersFastCodecs('fast')).toBe(true);
+    expect(prefersFastCodecs('low')).toBe(true);
+    expect(prefersFastCodecs('auto')).toBe(false);
+    expect(prefersFastCodecs('best')).toBe(false);
   });
 
   it('best keeps the auto DPI for terminals (guacd scales the font by DPI)', () => {

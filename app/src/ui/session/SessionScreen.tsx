@@ -125,6 +125,8 @@ export interface SessionScreenProps {
     dpi: number;
     /** false: request no audio (Quality low / Audio off). */
     audio?: boolean;
+    /** true: omit slow software WebP so guacd uses fast SIMD JPEG + PNG. */
+    fastCodecs?: boolean;
   }) => string;
   /** Holds a (re)connect while it returns a promise (the app lock). */
   connectGate?: () => Promise<void> | null;
@@ -1226,7 +1228,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
           autoCapitalize={settings.keyboardCapitals ? 'sentences' : 'off'}
           spellCheck={settings.keyboardAutocorrect}
           inputMode="text"
-          rows={1}
+          rows={2}
           tabIndex={active ? undefined : -1}
           data-gramm="false"
           data-1p-ignore=""
@@ -1521,7 +1523,16 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                 />
               )}
 
-              {snap.predictiveEchoText.length > 0 && (
+              {snap.dictationPreview.length > 0 ? (
+                <div
+                  className="omg-dictation-pill"
+                  role="status"
+                  aria-label={t.screen.dictationLabel}
+                >
+                  <span className="omg-dictation-pill__dot" aria-hidden="true" />
+                  <span className="omg-dictation-pill__text">{snap.dictationPreview}</span>
+                </div>
+              ) : snap.predictiveEchoText.length > 0 ? (
                 <div
                   className="omg-echo-pill"
                   role="status"
@@ -1529,7 +1540,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                 >
                   {snap.predictiveEchoText}
                 </div>
-              )}
+              ) : null}
 
               {snap.viewOnly ||
               snap.reconnectToApply ||

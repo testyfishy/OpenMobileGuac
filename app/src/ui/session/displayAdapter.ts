@@ -81,10 +81,18 @@ export interface SafeDisplayAdapterOptions {
   readonly createImageBitmapFn?: ((blob: Blob) => Promise<CloseableImage>) | null;
   /** Optional diagnostic counter hook for tests/telemetry. */
   readonly onDecodeError?: (mimetype: string, error: unknown) => void;
+  /**
+   * Speculative early-`sync` pipelining: once all image stream bytes for a frame have arrived
+   * on the wire and `pendingFrameCount <= 2`, invoke `onSyncReady` immediately in parallel
+   * with GPU bitmap decode so `guacd` starts encoding frame N+1 without waiting for decode
+   * completion. Automatically pauses if >= 2 frames back up (zero bufferbloat). Default false.
+   */
+  readonly earlySyncPipeline?: boolean;
 }
 
 interface PendingDecode {
   settled: boolean;
+  wireComplete: boolean;
   cancelled: boolean;
   image: CloseableImage | null;
   closeImage(): void;
@@ -99,6 +107,7 @@ interface QueuedFrame {
   timestamp: number;
   logicalFrames: number;
   cancelled: boolean;
+  acked: boolean;
 }
 
 const QUEUED_DISPLAY_OPS = [
@@ -320,12 +329,14 @@ export class SafeDisplayAdapter {
         timestamp: timestamp ?? Date.now(),
         logicalFrames: logicalFrames ?? 0,
         cancelled: false,
+        acked: false,
       };
       this.openOps = [];
       this.openDecodes = [];
       this.openDamage = [];
       this.frames.push(frame);
       this.tryFlush();
+      this.tryEarlyAck();
     };
 
     d.cancel = () => {
@@ -334,9 +345,10 @@ export class SafeDisplayAdapter {
     };
   }
 
-  private createPendingSlot(): PendingDecode {
+  private createPendingSlot(wireComplete = true): PendingDecode {
     const slot: PendingDecode = {
       settled: false,
+      wireComplete,
       cancelled: false,
       image: null,
       closeImage: () => {
@@ -377,7 +389,7 @@ export class SafeDisplayAdapter {
     const createBitmap = this.getCreateImageBitmap();
 
     if (DecoderCtor && typeof ReadableStream === 'function') {
-      const slot = this.createPendingSlot();
+      const slot = this.createPendingSlot(false);
       const targetDamage = this.openDamage;
       this.openOps.push(() => {
         if (slot.image) {
@@ -416,7 +428,9 @@ export class SafeDisplayAdapter {
             }
           };
           stream.onend = () => {
+            slot.wireComplete = true;
             closeStreamOnce();
+            this.tryEarlyAck();
           };
         },
         cancel: () => {
@@ -488,7 +502,7 @@ export class SafeDisplayAdapter {
 
     // Fallback when ImageDecoder is absent (iOS WKWebView / Node tests):
     // collect chunks cleanly and decode via createImageBitmap (or data-URI Image).
-    const slot = this.createPendingSlot();
+    const slot = this.createPendingSlot(false);
     const targetDamage = this.openDamage;
     this.openOps.push(() => {
       if (slot.image) {
@@ -518,6 +532,7 @@ export class SafeDisplayAdapter {
       stream.onend = () => {
         stream.onblob = null;
         stream.onend = null;
+        slot.wireComplete = true;
         if (badChunk || slot.cancelled || this.disposed) {
           slot.settled = true;
           this.tryFlush();
@@ -525,6 +540,7 @@ export class SafeDisplayAdapter {
         }
         const blob = new Blob(chunks, { type: mimetype });
         this.runBitmapDecode(slot, layer, x, y, blob, mimetype, targetDamage, createBitmap);
+        this.tryEarlyAck();
       };
       return;
     }
@@ -542,6 +558,7 @@ export class SafeDisplayAdapter {
     stream.onend = () => {
       stream.onblob = null;
       stream.onend = null;
+      slot.wireComplete = true;
       if (slot.cancelled || this.disposed || typeof Image !== 'function') {
         slot.settled = true;
         this.tryFlush();
@@ -572,6 +589,7 @@ export class SafeDisplayAdapter {
       img.onload = () => finish(true);
       img.onerror = () => finish(false);
       img.src = `data:${mimetype};base64,${parts.join('')}`;
+      this.tryEarlyAck();
     };
   }
 
@@ -718,6 +736,40 @@ export class SafeDisplayAdapter {
     }
   }
 
+  /**
+   * Speculative early-`sync` pipelining: when `earlySyncPipeline` is enabled and at most 2
+   * frames are in flight, emit the `sync` ACK as soon as all tile bytes for a frame have
+   * finished arriving on the wire, overlapping `guacd`'s next frame encode with local GPU
+   * decode. Never double-ACKs (`frame.acked`) and pauses automatically if >= 2 frames back up.
+   */
+  private tryEarlyAck(): void {
+    if (!this.opts.earlySyncPipeline || this.disposed || this.frames.length === 0) return;
+    if (this.frames.length > 2) return;
+    for (const frame of this.frames) {
+      if (frame.cancelled) continue;
+      if (frame.acked) continue;
+      if (!frame.callback) {
+        frame.acked = true;
+        continue;
+      }
+      let allArrived = true;
+      for (const dec of frame.decodes) {
+        if (!dec.wireComplete && !dec.settled) {
+          allArrived = false;
+          break;
+        }
+      }
+      if (!allArrived) break;
+      frame.acked = true;
+      const cb = frame.callback;
+      if (this.opts.onSyncReady) {
+        this.opts.onSyncReady(cb, frame.timestamp, frame.logicalFrames);
+      } else {
+        cb();
+      }
+    }
+  }
+
   private tryFlush(): void {
     if (this.disposed) return;
 
@@ -751,7 +803,8 @@ export class SafeDisplayAdapter {
         if (flushDelivered) return;
         flushDelivered = true;
         this.opts.onFrameFlushed?.(ts, damage);
-        if (flushCb) {
+        if (flushCb && !head.acked) {
+          head.acked = true;
           if (this.opts.onSyncReady) {
             this.opts.onSyncReady(flushCb, ts, lf);
           } else {

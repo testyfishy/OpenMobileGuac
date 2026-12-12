@@ -78,10 +78,21 @@ export interface TextInputOptions {
    * the field whenever anything else reaches the remote (a click, a key bar key).
    */
   readonly keepContext: boolean;
+  /**
+   * Dictation-safe shadow buffer: never wipe `textarea.value` on spaces and use a large
+   * rolling window (up to `NON_DESTRUCTIVE_MAX_LENGTH`) so iPadOS `UIDictationController`
+   * never aborts mid-sentence due to programmatic `.value` mutation.
+   */
+  readonly nonDestructive?: boolean;
 }
 
 /** Code points of context kept when a `keepContext` field is trimmed. */
 const CONTEXT_TAIL = 24;
+/** Generous rolling cap for dictation-safe non-destructive buffering before trimming. */
+const NON_DESTRUCTIVE_MAX_LENGTH = 2048;
+/** Max gap (ms) between two single spaces after a word char to emit `. `. */
+export const DOUBLE_SPACE_WINDOW_MS = 420;
+const WORD_CHAR = /[\p{L}\p{N}]/u;
 
 /** The last whole words of `body` (at most `CONTEXT_TAIL` code points). */
 function contextTail(body: string): string {
@@ -164,8 +175,17 @@ export function diffTextInput(
     const body = intact ? value.slice(sentinel.length) : '';
     const typedLength = b.length - cps(sentinel).length;
     const atSpace = /\s$/u.test(body);
-    if (!intact || !opts.keepContext) {
-      reset = !intact || atSpace || typedLength >= opts.maxLength;
+    if (!intact) {
+      reset = true;
+    } else if (opts.nonDestructive) {
+      if (/[\n\r]$/u.test(body)) {
+        reset = true;
+      } else if (typedLength >= NON_DESTRUCTIVE_MAX_LENGTH) {
+        reset = true;
+        next = sentinel + contextTail(body);
+      }
+    } else if (!opts.keepContext) {
+      reset = atSpace || typedLength >= opts.maxLength;
     } else if (/[\n\r]$/u.test(body)) {
       reset = true;
     } else if ((typedLength >= opts.maxLength && atSpace) || typedLength >= opts.maxLength * 2) {
@@ -175,6 +195,58 @@ export function diffTextInput(
     }
   }
   return { backspaces, text, baseline: reset ? next : value, reset };
+}
+
+/**
+ * Deterministic, code-safe Apple-style double-space-to-period punctuator.
+ *
+ * When iOS autocorrect is off (default, so code/commands aren't mangled), iPadOS disables its
+ * built-in "." shortcut. Tracking `(wordChar -> ' ' -> ' ' within 420 ms)` locally converts a
+ * rapid double-tap of Space into `Backspace + '. '` without needing full autocorrect. If the
+ * OS keyboard already converted double-space into `'. '` itself, the diff contains `'.'` or
+ * backspaces and this tracker stays out of the way.
+ */
+export class DoubleSpacePunctuator {
+  private lastWasWordChar = false;
+  private lastSpaceAtMs: number | null = null;
+
+  reset(): void {
+    this.lastWasWordChar = false;
+    this.lastSpaceAtMs = null;
+  }
+
+  transform(update: TextInputUpdate, nowMs: number, enabled: boolean): TextInputUpdate {
+    if (update.backspaces === 0 && update.text === '') return update;
+
+    if (enabled && update.backspaces === 0 && update.text === ' ') {
+      if (
+        this.lastSpaceAtMs !== null &&
+        this.lastWasWordChar &&
+        nowMs - this.lastSpaceAtMs <= DOUBLE_SPACE_WINDOW_MS
+      ) {
+        this.lastSpaceAtMs = null;
+        this.lastWasWordChar = false;
+        return { ...update, backspaces: 1, text: '. ' };
+      }
+      if (this.lastWasWordChar) {
+        this.lastSpaceAtMs = nowMs;
+      } else {
+        this.lastSpaceAtMs = null;
+      }
+      return update;
+    }
+
+    this.lastSpaceAtMs = null;
+    if (update.text !== '') {
+      const chars = cps(update.text);
+      const tail = chars[chars.length - 1] ?? '';
+      this.lastWasWordChar = WORD_CHAR.test(tail);
+    } else {
+      // Pure backspace: we no longer know safely whether the char before the caret is a word char.
+      this.lastWasWordChar = false;
+    }
+    return update;
+  }
 }
 
 export interface CaretResync {

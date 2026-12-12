@@ -15,6 +15,10 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ### Added
 
+- **Apple double-space punctuation, reliable iPadOS dictation, & low-latency responsiveness engine**:
+  - **Double-space `. ` punctuation & non-destructive dictation buffer**: keeps persistent `\n` sentence context (`nonDestructive`) so spaces and dictation caret revisions never wipe `<textarea>.value` mid-phrase, adds a code-safe client-side `DoubleSpacePunctuator` (so double-tapping Space emits `. ` even with autocorrect off, without mangling terminal commands/code), coalesces rapid Apple Dictation revision bursts for 45 ms locally, and auto-shows a slim translucent live dictation capsule above the keyboard.
+  - **Fast (low latency) quality mode (default)**: connects at 1× CSS pixels (`96 DPI`, 4× fewer pixels than 2× Retina) and advertises fast SIMD `image/jpeg` + `image/png` (omitting slower software `libwebp`) for maximum responsiveness when controlling a computer.
+  - **Zero-thrash main thread, leading-edge pointer coalescing, speculative early-`sync` pipelining, & Direct hover-on-touchdown**: eliminates 30–60 Hz idle React re-renders from `onFrameFlushed` / watchdog timers, sends the first pointer move at 0 ms latency (`InputCoalescer({ leadingEdge: true })`), pipelines `sync` ACKs in parallel with GPU bitmap decode (`earlySyncPipeline`, max-2 in-flight cap), pre-positions the Direct-mode cursor on `pointerdown`, lowers `PredictiveEcho` activation to 20 ms RTT, and sets `tapDrag` default to `false` (eliminating 180–300 ms Trackpad click-release delay).
 - **iPad landscape multi-layered bottom deck + top-anchored full-width display**
   (`Settings › Toolbar & layout › Tablet bottom deck`, default `Auto (tablets)`): on wide
   landscape tablets (iPad Air 13", iPad 11", iPad mini landscape), gives the remote desktop

@@ -7,6 +7,8 @@ import {
   splitLayoutFor,
   type WindowShape,
 } from './deviceShape.ts';
+import { InputCoalescer } from '../../session/pointer/InputCoalescer.ts';
+import { SafeDisplayAdapter, type DisplayLike, type StreamLike } from './displayAdapter.ts';
 import { computeLayout, resolveNativeKeyboard, splitKeyboard, type LayoutInput } from './layout.ts';
 import { PIP_OPEN_FAIL_MS, pipOpenFailed, pipOpenRefused } from './pipFeed.ts';
 import { isTopmostLayer } from './sheetBack.ts';
@@ -290,5 +292,69 @@ describe('resolveNativeKeyboard (iPadOS Stage Manager, floating & hardware keybo
       open: false,
       height: 0,
     });
+  });
+});
+
+describe('low-latency InputCoalescer leadingEdge & SafeDisplayAdapter earlySyncPipeline', () => {
+  it('emits the first pointer move immediately (0 ms) and coalesces intra-frame moves until tick', () => {
+    const c = new InputCoalescer({ leadingEdge: true });
+    expect(c.enqueueMouse(10, 20, 0)).toEqual([{ opcode: 'mouse', x: 10, y: 20, buttonMask: 0 }]);
+    // Subsequent moves within the same frame coalesce instead of flooding the wire
+    expect(c.enqueueMouse(12, 22, 0)).toEqual([]);
+    expect(c.enqueueMouse(15, 25, 0)).toEqual([]);
+    expect(c.flushTick()).toEqual([{ opcode: 'mouse', x: 15, y: 25, buttonMask: 0 }]);
+    // After flushTick, the next move again fires immediately on the leading edge
+    expect(c.enqueueMouse(30, 40, 0)).toEqual([{ opcode: 'mouse', x: 30, y: 40, buttonMask: 0 }]);
+  });
+
+  it('sends speculative early sync ACK once tile bytes arrive (without double-ACK) and caps at 2 frames', async () => {
+    const acks: number[] = [];
+    const flushed: number[] = [];
+    const pendingResolvers: Array<() => void> = [];
+    const layer = { width: 100, height: 100, x: 0, y: 0 };
+    const display: DisplayLike = {
+      getDefaultLayer: () => layer,
+      getWidth: () => 100,
+      getHeight: () => 100,
+      flatten: () => ({}) as HTMLCanvasElement,
+      drawStream: () => undefined,
+      drawBlob: () => undefined,
+      draw: () => undefined,
+      drawImage: () => undefined,
+      flush: (cb) => cb?.(),
+      cancel: () => undefined,
+    };
+    const adapter = new SafeDisplayAdapter(display, {
+      earlySyncPipeline: true,
+      imageDecoderCtor: null,
+      createImageBitmapFn: () =>
+        new Promise((resolve) => {
+          pendingResolvers.push(() => resolve({ width: 10, height: 10, close: () => undefined }));
+        }),
+      onFrameFlushed: (ts) => flushed.push(ts),
+      onSyncReady: (sendAck, ts) => {
+        acks.push(ts);
+        sendAck();
+      },
+    });
+    const stream: StreamLike = { onblob: null, onend: null };
+    display.drawStream(layer, 0, 0, stream, 'image/jpeg');
+    let cbCount = 0;
+    display.flush(() => cbCount++, 1001, 1);
+    // Stream not ended yet → not ACKed yet
+    expect(acks).toEqual([]);
+    stream.onblob?.('AAAA');
+    stream.onend?.();
+    // Wire bytes arrived → speculative ACK fires immediately BEFORE bitmap decode finishes!
+    expect(acks).toEqual([1001]);
+    expect(cbCount).toBe(1);
+    expect(flushed).toEqual([]);
+    // Now bitmap finishes decoding → frame flushes, and callback is NEVER double-ACKed!
+    pendingResolvers.shift()?.();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(flushed).toEqual([1001]);
+    expect(acks).toEqual([1001]);
+    expect(cbCount).toBe(1);
+    adapter.dispose();
   });
 });

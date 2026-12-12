@@ -50,9 +50,24 @@ function sameMouse(a: CoalescedMouseState | null, b: CoalescedMouseState): boole
   return a !== null && a.x === b.x && a.y === b.y && a.buttonMask === b.buttonMask;
 }
 
+export interface InputCoalescerOptions {
+  /**
+   * When true, emit the first pure pointer move after a frame tick immediately (0 ms latency)
+   * and coalesce only subsequent moves arriving within the same VSync interval. Default `false`
+   * preserves strict trailing-edge VSync coalescing for protocol-conformance vectors.
+   */
+  readonly leadingEdge?: boolean;
+}
+
 export class InputCoalescer {
+  private readonly leadingEdge: boolean;
   private lastSentMouse: CoalescedMouseState | null = null;
   private pendingMove: CoalescedMouseState | null = null;
+  private sentMoveThisTick = false;
+
+  constructor(options: InputCoalescerOptions = {}) {
+    this.leadingEdge = options.leadingEdge === true;
+  }
 
   /** Whether a pure pointer move is queued waiting for the next frame tick. */
   hasPendingMove(): boolean {
@@ -66,8 +81,8 @@ export class InputCoalescer {
 
   /**
    * Queue a mouse update. Pure moves (`buttonMask` unchanged from the last sent state)
-   * coalesce into `pendingMove`; any button/wheel edge flushes `pendingMove` first and
-   * emits the transition immediately.
+   * coalesce into `pendingMove` (with optional leading-edge immediate emit on the first move
+   * of a frame tick); any button/wheel edge flushes `pendingMove` first and emits immediately.
    */
   enqueueMouse(x: number, y: number, buttonMask: number): CoalescedInstruction[] {
     const rx = Math.round(x);
@@ -78,6 +93,11 @@ export class InputCoalescer {
       const next: CoalescedMouseState = { x: rx, y: ry, buttonMask };
       if (this.pendingMove === null && sameMouse(this.lastSentMouse, next)) {
         return [];
+      }
+      if (this.leadingEdge && !this.sentMoveThisTick && this.pendingMove === null) {
+        this.lastSentMouse = next;
+        this.sentMoveThisTick = true;
+        return [{ opcode: 'mouse', x: rx, y: ry, buttonMask }];
       }
       this.pendingMove = next;
       return [];
@@ -102,6 +122,7 @@ export class InputCoalescer {
 
   /** Called once per VSync / animation frame tick to flush any coalesced move. */
   flushTick(): CoalescedInstruction[] {
+    this.sentMoveThisTick = false;
     return this.flushPendingMove();
   }
 
@@ -109,6 +130,7 @@ export class InputCoalescer {
   reset(): void {
     this.lastSentMouse = null;
     this.pendingMove = null;
+    this.sentMoveThisTick = false;
   }
 
   private flushPendingMove(): CoalescedInstruction[] {
