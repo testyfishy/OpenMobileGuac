@@ -130,6 +130,47 @@ export function sameShape(a: WindowShape, b: WindowShape): boolean {
   return a.landscape === b.landscape && a.compact === b.compact && a.width === b.width;
 }
 
+/** Native iPhone Duo screen classification pushed from `SceneDelegate` (never `UIScreen.main`). */
+export type DuoScreenKind = 'outer' | 'inner' | 'none';
+
+/** High-level physical display class for layout specialization. */
+export type DisplayFormFactor = 'phone' | 'duo-outer' | 'duo-inner' | 'tablet';
+
+/** Specialized iPhone Duo posture (outer is strictly portrait-only). */
+export type DuoPosture = 'none' | 'outer' | 'inner-portrait' | 'inner-landscape';
+
+/**
+ * Classify the current display form factor so iPhone Duo outer (`466 × 678 pt`, ratio ~1.45)
+ * and inner (`626–669 × 890–951 pt`, ratio ~1.42) screens get dedicated layouts without
+ * affecting regular tall iPhones (aspect ratio >= 1.75) or iPads (`shortSide >= 740`). Pure.
+ */
+export function classifyFormFactor(
+  size: Size,
+  nativeDuo: DuoScreenKind = 'none',
+): DisplayFormFactor {
+  if (nativeDuo === 'outer') return 'duo-outer';
+  if (nativeDuo === 'inner') return 'duo-inner';
+  if (!ok(size.width) || !ok(size.height)) return 'phone';
+  const short = Math.min(size.width, size.height);
+  const long = Math.max(size.width, size.height);
+  const ratio = long / short;
+  if (short >= 740) return 'tablet';
+  if (short > COMPACT_SHORT_SIDE && short < 740 && ratio >= 1.15 && ratio <= 1.65) {
+    return 'duo-inner';
+  }
+  if (short >= 410 && short <= COMPACT_SHORT_SIDE && ratio >= 1.25 && ratio <= 1.65) {
+    return 'duo-outer';
+  }
+  return short > COMPACT_SHORT_SIDE ? 'tablet' : 'phone';
+}
+
+/** Resolve the active iPhone Duo posture (outer screen never enters landscape). Pure. */
+export function duoPostureOf(formFactor: DisplayFormFactor, landscape: boolean): DuoPosture {
+  if (formFactor === 'duo-outer') return 'outer';
+  if (formFactor === 'duo-inner') return landscape ? 'inner-landscape' : 'inner-portrait';
+  return 'none';
+}
+
 /**
  * True when the app window is noticeably smaller than the physical display (iPadOS Stage
  * Manager or Split View multi-window), so controls can stay clear of the bottom-right

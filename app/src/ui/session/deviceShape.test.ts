@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  classifyFormFactor,
   classifyWindow,
   cutoutFrom,
+  duoPostureOf,
   foldFromSignals,
   isMultiWindow,
   NO_FOLD,
@@ -234,5 +236,43 @@ describe('isMultiWindow (iPadOS Stage Manager / Split View)', () => {
     expect(isMultiWindow(IPAD_13, IPAD_13)).toBe(false);
     expect(isMultiWindow({ width: 1024, height: 1366 }, IPAD_13)).toBe(false);
     expect(isMultiWindow({ width: 393, height: 800 }, IPHONE)).toBe(false);
+  });
+});
+
+describe('classifyFormFactor & duoPostureOf (iPhone Duo outer vs inner)', () => {
+  it('identifies iPhone Duo outer and inner screens across Apple spec dimensions', () => {
+    expect(classifyFormFactor(DUO_OUTER)).toBe('duo-outer');
+    expect(classifyFormFactor(DUO_OUTER_LAND)).toBe('duo-outer');
+    expect(classifyFormFactor(DUO_INNER)).toBe('duo-inner');
+    expect(classifyFormFactor(DUO_INNER_LAND)).toBe('duo-inner');
+    // Alternate 1878x2670 @3x inner display spec (626x890 pt).
+    expect(classifyFormFactor({ width: 626, height: 890 })).toBe('duo-inner');
+    expect(classifyFormFactor({ width: 890, height: 626 })).toBe('duo-inner');
+  });
+
+  it('never misclassifies standard tall iPhones, iPads, or narrow iPad Split View panes as Duo', () => {
+    expect(classifyFormFactor({ width: 375, height: 667 })).toBe('phone');
+    expect(classifyFormFactor(PHONE)).toBe('phone');
+    expect(classifyFormFactor({ width: 852, height: 393 })).toBe('phone');
+    expect(classifyFormFactor({ width: 440, height: 956 })).toBe('phone');
+    expect(classifyFormFactor({ width: 438, height: 1024 })).toBe('phone');
+    expect(classifyFormFactor(IPAD_MINI)).toBe('tablet');
+    expect(classifyFormFactor({ width: 1180, height: 820 })).toBe('tablet');
+    expect(classifyFormFactor({ width: 1366, height: 1024 })).toBe('tablet');
+  });
+
+  it('honors native SceneDelegate Duo screen classification over transient WebView sizes', () => {
+    // Mid-keyboard shrink on outer screen still resolves to duo-outer when native confirms it.
+    expect(classifyFormFactor({ width: 466, height: 360 }, 'outer')).toBe('duo-outer');
+    expect(classifyFormFactor({ width: 669, height: 500 }, 'inner')).toBe('duo-inner');
+  });
+
+  it('locks iPhone Duo outer screen strictly to outer (portrait) and specializes inner portrait vs landscape', () => {
+    expect(duoPostureOf('duo-outer', false)).toBe('outer');
+    expect(duoPostureOf('duo-outer', true)).toBe('outer');
+    expect(duoPostureOf('duo-inner', false)).toBe('inner-portrait');
+    expect(duoPostureOf('duo-inner', true)).toBe('inner-landscape');
+    expect(duoPostureOf('phone', true)).toBe('none');
+    expect(duoPostureOf('tablet', true)).toBe('none');
   });
 });

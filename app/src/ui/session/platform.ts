@@ -12,7 +12,13 @@ import { Keyboard, KeyboardResize } from '@capacitor/keyboard';
 import { StatusBar } from '@capacitor/status-bar';
 import type { HapticHint } from '../../session/pointer/PointerModel.ts';
 import { sessionStrings } from './sessionStrings.ts';
-import { foldFromSignals, NO_FOLD, type FoldInfo, type ViewportSegment } from './deviceShape.ts';
+import {
+  foldFromSignals,
+  NO_FOLD,
+  type DuoScreenKind,
+  type FoldInfo,
+  type ViewportSegment,
+} from './deviceShape.ts';
 
 export function isNative(): boolean {
   try {
@@ -119,6 +125,31 @@ function handles(promises: Promise<PluginListenerHandle>[]): Disposable {
 function readKeyboardFloating(): boolean {
   if (typeof window === 'undefined') return false;
   return (window as { __omgKeyboardFloating?: unknown }).__omgKeyboardFloating === true;
+}
+
+function parseDuoScreen(raw: unknown): DuoScreenKind {
+  return raw === 'outer' || raw === 'inner' ? raw : 'none';
+}
+
+/** Read the native iPhone Duo display state published by `SceneDelegate` (web: `'none'`). */
+export function readNativeDuoScreen(): DuoScreenKind {
+  if (typeof window === 'undefined') return 'none';
+  return parseDuoScreen((window as { __omgDuoScreen?: unknown }).__omgDuoScreen);
+}
+
+/** Subscribe to iPhone Duo cover ↔ inner screen transitions from `SceneDelegate`. */
+export function onNativeDuoScreenChange(cb: (screen: DuoScreenKind) => void): Disposable {
+  if (typeof window === 'undefined') return { dispose() {} };
+  const handler = (ev: Event) => {
+    const detail = (ev as CustomEvent<{ screen?: unknown }>).detail;
+    cb(parseDuoScreen(detail?.screen));
+  };
+  window.addEventListener('omg-duo-screen', handler);
+  return {
+    dispose() {
+      window.removeEventListener('omg-duo-screen', handler);
+    },
+  };
 }
 
 /**

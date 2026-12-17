@@ -2732,3 +2732,188 @@
 .omg-session[data-multiwindow='true'] .omg-toolbar--dock-bottom .omg-tool--more {
   flex: none;
 }
+
+/* ---- iPhone Duo specialized outer & inner display layouts --------------------------------- */
+
+/* 1. iPhone Duo outer cover screen (466 x 678 pt, portrait-only):
+   Top-anchored full-width remote desktop over a sleek 1-row quick-action key strip and
+   compact bottom toolbar, tuned for one-handed OLED ergonomics and zero dead letterbox. */
+.omg-session[data-duo-posture='outer'] .omg-keybar {
+  padding: 4px calc(env(safe-area-inset-right, 0px) + 6px) 4px
+    calc(env(safe-area-inset-left, 0px) + 6px);
+  background: var(--omg-surface, #1a1f28);
+  border-top: 1px solid var(--_border);
+}
+
+.omg-session[data-duo-posture='outer'] .omg-keybar .omg-key {
+  min-width: 44px;
+  min-height: 36px;
+  padding: 3px 8px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-toolbar--dock-bottom {
+  padding-top: 3px;
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 3px);
+}
+
+.omg-session[data-duo-posture='outer'] .omg-toolbar--dock-bottom .omg-tool {
+  min-height: 44px;
+  min-width: 54px;
+  padding: 3px 5px;
+  font-size: 10.5px;
+}
+
+/* 2. iPhone Duo unfolded inner screen — Portrait (626-669 x 890-951 pt):
+   Top 46% full-width remote desktop + middle dedicated precision trackpad surface +
+   compact 2-row uniform key deck (all 7 modifiers + pinned switcher fit without scrolling)
+   above a centered bottom toolbar. */
+.omg-session[data-duo-posture='inner-portrait'] .omg-trackpad {
+  border-top: 1px solid color-mix(in srgb, var(--_accent) 32%, var(--_border));
+  background:
+    radial-gradient(circle at 50% 42%, rgba(255, 255, 255, 0.055), transparent 68%),
+    var(--omg-bg, #0d0f12);
+}
+
+.omg-session[data-duo-posture='inner-portrait'] .omg-trackpad::after {
+  content: '';
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  width: 36px;
+  height: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--_muted) 42%, transparent);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.omg-session[data-duo-posture='inner-portrait'] .omg-trackpad__hint {
+  top: 16px;
+  font-size: 11px;
+  letter-spacing: 0.1em;
+}
+
+.omg-session[data-duo-posture='inner-portrait'] .omg-keybar--tablet-deck {
+  gap: 8px;
+  padding: 6px calc(env(safe-area-inset-right, 0px) + 10px) 5px
+    calc(env(safe-area-inset-left, 0px) + 10px);
+}
+
+.omg-session[data-duo-posture='inner-portrait'] .omg-keybar--tablet-deck .omg-keybar__rows {
+  gap: 5px;
+}
+
+.omg-session[data-duo-posture='inner-portrait'] .omg-keybar__row--deck-primary,
+.omg-session[data-duo-posture='inner-portrait'] .omg-keybar__row--deck-secondary {
+  gap: 5px;
+}
+
+.omg-session[data-duo-posture='inner-portrait'] .omg-keybar--tablet-deck .omg-key {
+  min-width: 60px;
+  min-height: 38px;
+  padding: 3px 8px;
+  border-radius: 9px;
+  font-size: 12.5px;
+}
+
+.omg-session[data-duo-posture='inner-portrait'] .omg-keybar--tablet-deck .omg-key__sub {
+  font-size: 9.5px;
+}
+
+.omg-session[data-duo-posture='inner-portrait'] .omg-keybar--tablet-deck .omg-keybar__pinned {
+  padding-left: 8px;
+}
+
+.omg-session[data-duo-posture='inner-portrait'] .omg-keybar--tablet-deck .omg-key--set {
+  min-width: 82px;
+  max-width: 108px;
+  min-height: 38px;
+  padding: 3px 8px;
+}
+
+.omg-session[data-duo-posture='inner-portrait'] .omg-keybar--tablet-deck .omg-key__set-name {
+  max-width: 72px;
+}
+
+.omg-session[data-duo-posture='inner-portrait'] .omg-toolbar--dock-bottom .omg-tool {
+  flex: 0 1 92px;
+  min-width: 66px;
+  min-height: 46px;
+}
+
+/* 3. iPhone Duo unfolded inner screen — Landscape (890-951 x 626-669 pt):
+   Top-anchored full-width 16:9 remote desktop (~500-535 pt tall) above an ultra-compact
+   2-row dual-thumb deck + slim toolbar (~123 pt total) so zero desktop width is lost. */
+.omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck {
+  gap: 8px;
+  padding: 4px calc(env(safe-area-inset-right, 0px) + 12px) 3px
+    calc(env(safe-area-inset-left, 0px) + 12px);
+}
+
+.omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck .omg-keybar__rows {
+  gap: 4px;
+}
+
+.omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck .omg-keybar__row {
+  padding: 0 0 2px;
+}
+
+.omg-session[data-duo-posture='inner-landscape'] .omg-keybar__row--deck-primary,
+.omg-session[data-duo-posture='inner-landscape'] .omg-keybar__row--deck-secondary {
+  gap: 6px;
+}
+
+.omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck .omg-key {
+  min-width: 68px;
+  min-height: 34px;
+  padding: 2px 9px;
+  border-radius: 9px;
+  font-size: 12.5px;
+}
+
+.omg-session[data-duo-posture='inner-landscape'] .omg-key--hinted {
+  gap: 1px;
+}
+
+.omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck .omg-key__sub {
+  font-size: 9.5px;
+}
+
+.omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck .omg-keybar__pinned {
+  padding-left: 10px;
+}
+
+.omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck .omg-key--set {
+  min-width: 96px;
+  max-width: 128px;
+  min-height: 34px;
+  padding: 2px 9px;
+}
+
+.omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck .omg-key__set-name {
+  max-width: 92px;
+}
+
+.omg-session[data-duo-posture='inner-landscape'] .omg-toolbar--dock-bottom {
+  padding: 2px calc(env(safe-area-inset-right, 0px) + 10px)
+    calc(min(env(safe-area-inset-bottom, 0px), 12px) + 2px)
+    calc(env(safe-area-inset-left, 0px) + 10px);
+  gap: 6px;
+}
+
+.omg-session[data-duo-posture='inner-landscape'] .omg-toolbar--dock-bottom .omg-tool {
+  flex: 0 1 96px;
+  min-width: 72px;
+  min-height: 36px;
+  padding: 2px 6px;
+  gap: 2px;
+  font-size: 10.5px;
+}
+
+.omg-session[data-duo-posture='inner-landscape'] .omg-toolbar--dock-bottom .omg-tool svg {
+  width: 17px;
+  height: 17px;
+}

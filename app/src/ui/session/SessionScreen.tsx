@@ -57,10 +57,12 @@ import {
   nativeShowKeyboard,
   onFoldChange,
   onForeground,
+  onNativeDuoScreenChange,
   onNativeKeyboard,
   playHaptic,
   readDeviceClipboard,
   readFold,
+  readNativeDuoScreen,
   setNativeKeyboardResizeMode,
   writeDeviceClipboard,
   type FoldInfo,
@@ -95,13 +97,16 @@ import {
 import { splitTabletRails } from './keyBarLayout.ts';
 import { ViewMenu } from './ViewMenu.tsx';
 import {
+  classifyFormFactor,
   cutoutFrom,
+  duoPostureOf,
   isMultiWindow,
   readWindowShape,
   sameFold,
   sameShape,
   shapeOf,
   splitLayoutFor,
+  type DuoScreenKind,
   type WindowShape,
 } from './deviceShape.ts';
 import './SessionScreen.css';
@@ -524,37 +529,21 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     });
   }, [connectedNow, settings.clipboardSendOnConnect, active, controller]);
 
-  // ---- Split layout (DSP-8): display above, trackpad surface + key bar below
-  const [fold, setFold] = useState<FoldInfo>(() => readFold());
+  // ---- Window shape & iPhone Duo display posture
+  const keyboardActive = snap.keyboardActive;
+  const [nativeDuo, setNativeDuo] = useState<DuoScreenKind>(() => readNativeDuoScreen());
   useEffect(() => {
-    const sub = onFoldChange(() => {
-      const next = readFold();
-      setFold((f) => (sameFold(f, next) ? f : next));
-    });
+    const sub = onNativeDuoScreenChange((next) =>
+      setNativeDuo((prev) => (prev === next ? prev : next)),
+    );
     return () => sub.dispose();
   }, []);
-  const split =
-    settings.splitLayout === 'on' || (settings.splitLayout === 'auto' && fold.horizontalFold);
-  useEffect(() => {
-    controller.setTrackpadSurface(split ? surfaceRef.current : null);
-    return () => controller.setTrackpadSurface(null);
-  }, [controller, split]);
-
-  // ---- Key bar & tablet dual-rail state
-  const [keyBarMode, setKeyBarMode] = useState<KeyBarMode>('auto');
-  const [tabletFnOn, setTabletFnOn] = useState(false);
-  // While the sign-in prompt is open its own field has the keyboard: the key bar and the
-  // text bar (which would ride above the keyboard, under the prompt) stay away.
-  const promptOpen = snap.credentials !== null;
-  const textBarVisible = settings.textInputBar && (split || !promptOpen);
-
-  // ---- Toolbar style: floating over the desktop, or docked (space reserved at an edge)
-  const keyboardActive = snap.keyboardActive;
   // Window shape (landscape, phone-sized), re-read on every resize: rotation, fold / unfold
   // (cover ↔ inner screen), Split View. A keyboard that shrinks the WebView (Android, iOS
   // `native` resize) only changes the height and is ignored; a width change while it is up
   // (a rotation or a fold) applies at once (classifyWindow).
   const [shape, setShape] = useState<WindowShape>(() => shapeOf(readWindowSize()));
+  const [stableSize, setStableSize] = useState(() => readWindowSize());
   const [multiWindow, setMultiWindow] = useState<boolean>(() =>
     typeof screen !== 'undefined'
       ? isMultiWindow(readWindowSize(), { width: screen.width, height: screen.height })
@@ -582,7 +571,21 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         screenShortSide:
           typeof screen !== 'undefined' ? Math.min(screen.width, screen.height) : undefined,
       });
-      if (remember) seenSizes.current.set(Math.round(size.width), size);
+      if (remember) {
+        seenSizes.current.set(Math.round(size.width), size);
+        setStableSize((prev) =>
+          prev.width === size.width && prev.height === size.height ? prev : size,
+        );
+      } else {
+        const remembered = seenSizes.current.get(Math.round(size.width));
+        if (remembered) {
+          setStableSize((prev) =>
+            prev.width === remembered.width && prev.height === remembered.height
+              ? prev
+              : remembered,
+          );
+        }
+      }
       if (!sameShape(next, shapeRef.current)) {
         shapeRef.current = next;
         setShape(next);
@@ -615,22 +618,65 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       so?.removeEventListener?.('change', rotated);
     };
   }, []);
-  const landscape = shape.landscape;
-  const phone = shape.compact;
+  const formFactor = classifyFormFactor(stableSize, nativeDuo);
+  // iPhone Duo outer cover screen is portrait-only (enforced natively in SceneDelegate + here).
+  const landscape = formFactor === 'duo-outer' ? false : shape.landscape;
+  const duoPosture = duoPostureOf(formFactor, landscape);
+  const duoOuter = duoPosture === 'outer';
+  const duoInner = formFactor === 'duo-inner';
+  const duoInnerPortrait = duoPosture === 'inner-portrait';
+  const phone = duoOuter ? true : duoInner ? false : shape.compact;
+  const effectiveMultiWindow = formFactor === 'tablet' && multiWindow;
+
+  // ---- Split layout (DSP-8): display above, trackpad surface + key bar below
+  const [fold, setFold] = useState<FoldInfo>(() => readFold());
+  useEffect(() => {
+    const sub = onFoldChange(() => {
+      const next = readFold();
+      setFold((f) => (sameFold(f, next) ? f : next));
+    });
+    return () => sub.dispose();
+  }, []);
+  // iPhone Duo unfolded portrait automatically pairs the top-half full-width desktop with
+  // a dedicated lower precision trackpad surface (user can still turn Split off in More).
+  const autoSplit = fold.horizontalFold || duoInnerPortrait;
+  const split = settings.splitLayout === 'on' || (settings.splitLayout === 'auto' && autoSplit);
+  useEffect(() => {
+    controller.setTrackpadSurface(split ? surfaceRef.current : null);
+    return () => controller.setTrackpadSurface(null);
+  }, [controller, split]);
+
+  // ---- Key bar & tablet/Duo deck state
+  const [keyBarMode, setKeyBarMode] = useState<KeyBarMode>('auto');
+  const [tabletFnOn, setTabletFnOn] = useState(false);
+  // While the sign-in prompt is open its own field has the keyboard: the key bar and the
+  // text bar (which would ride above the keyboard, under the prompt) stay away.
+  const promptOpen = snap.credentials !== null;
+  const textBarVisible = settings.textInputBar && (split || !promptOpen);
+
+  // ---- Toolbar style: floating over the desktop, or docked (space reserved at an edge)
   const tabletRails = tabletRailsActive({
     setting: settings.tabletRails,
     landscape,
     phone,
     split,
+    duoInner,
   });
-  // On iPad landscape, show the 2-row bottom deck automatically while no soft keyboard is
-  // open and no hardware keyboard is actively being typed on (1 tap on Keys always overrides).
+  // Auto key bar visibility:
+  // - Landscape tablets & iPhone Duo inner (portrait + landscape): show the 2-row bottom deck
+  //   while no soft or hardware keyboard is active (1 tap on Keys always overrides).
+  // - iPhone Duo outer (portrait-only): keep the compact 1-row quick-action strip handy below
+  //   the top-anchored desktop (unless a hardware keyboard is active or user collapsed it).
+  // - Non-Duo split foldables: keep the bar beneath the trackpad.
+  const autoKeyBar = tabletRails
+    ? !keyboardActive && !snap.hardwareKeyboard
+    : duoOuter
+      ? !snap.hardwareKeyboard
+      : keyboardActive;
+  const splitFixedBar = split && !duoInnerPortrait;
   const keyBarVisible =
-    split ||
-    (!promptOpen &&
-      (keyBarMode === 'shown' ||
-        (keyBarMode === 'auto' &&
-          (tabletRails ? !keyboardActive && !snap.hardwareKeyboard : keyboardActive))));
+    splitFixedBar ||
+    (!promptOpen && (keyBarMode === 'shown' || (keyBarMode === 'auto' && autoKeyBar)));
   const toolbarStyle = effectiveToolbarStyle(
     settings.toolbarStyle,
     landscape,
@@ -641,30 +687,31 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const docked = toolbarStyle !== 'floating';
   const dockBottom = toolbarStyle === 'dock-bottom';
   const tabletDeckShown = tabletRails && keyBarVisible && active;
-  // On landscape tablets with the bottom deck active, anchor the remote desktop flush to
-  // the top margin so a 16:9 desktop spans 100% width with all spare height reclaimed below.
-  // On tablets (both landscape & portrait), scale the remote desktop cleanly into the space
-  // above a docked iPadOS soft keyboard when `tabletKeyboardLayout === 'fit'` (floating
-  // keyboards always keep the desktop full-size).
+  const dockDeckShown = (tabletRails || duoOuter) && keyBarVisible && active;
+  // On landscape tablets, iPhone Duo inner landscape, and iPhone Duo outer portrait, anchor
+  // the remote desktop flush to the top margin so a 16:9 desktop spans 100% width with all
+  // spare height reclaimed below. Scale cleanly above docked soft keyboards on tablets + Duo.
   useEffect(() => {
-    controller.setDisplayAlignY(tabletRails && !split ? 'top' : 'center');
-    controller.setFitAboveKeyboard(!phone && !split && settings.tabletKeyboardLayout === 'fit');
-  }, [controller, tabletRails, phone, split, settings.tabletKeyboardLayout]);
+    controller.setDisplayAlignY((tabletRails || duoOuter) && !split ? 'top' : 'center');
+    controller.setFitAboveKeyboard(
+      (!phone || duoOuter) && !split && settings.tabletKeyboardLayout === 'fit',
+    );
+  }, [controller, tabletRails, duoOuter, phone, split, settings.tabletKeyboardLayout]);
   const [reserve, setReserve] = useState<Edges>(NO_EDGES);
   useEffect(() => {
-    // When the multi-row tablet bottom deck is shown above a bottom-docked toolbar, reserve
-    // the entire bottom dock height so the top-aligned desktop never goes behind the keys.
+    // When the multi-row tablet/Duo deck or Duo outer quick-action strip is shown above a
+    // bottom-docked toolbar, reserve the entire bottom dock height so the top-aligned desktop
+    // (or lower trackpad) never goes behind the keys.
     const measureEl =
-      dockBottom && tabletDeckShown ? (dockRef.current ?? toolbarRef.current) : toolbarRef.current;
+      dockBottom && dockDeckShown ? (dockRef.current ?? toolbarRef.current) : toolbarRef.current;
     if (!docked || !measureEl || !active) {
       setReserve((r) => (sameEdges(r, NO_EDGES) ? r : NO_EDGES));
       return;
     }
     const report = () => {
-      // Docked at the bottom on phones, the dock rides above the keyboard and drops its
-      // safe-area padding: keep the keyboard-closed reserve so the desktop does not rescale.
-      // On landscape tablets the 2-row key deck hides when the keyboard opens, so let
-      // `reserve.bottom` shrink to the actual toolbar height (~52 px) with zero dead gap.
+      // Docked at the bottom on standard phones, the dock rides above the keyboard and drops
+      // its safe-area padding: keep the keyboard-closed reserve so the desktop does not rescale.
+      // On tablets and iPhone Duo, track the live dock height so there is zero dead gap.
       const next = dockReserve(toolbarStyle, {
         width: measureEl.offsetWidth,
         height: measureEl.offsetHeight,
@@ -674,6 +721,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
           dockBottom &&
           keyboardActive &&
           !tabletRails &&
+          !duoOuter &&
           r.bottom > 0 &&
           r.top + r.left + r.right === 0;
         return keepBottom || sameEdges(r, next) ? r : next;
@@ -683,7 +731,16 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     ro.observe(measureEl);
     report();
     return () => ro.disconnect();
-  }, [docked, dockBottom, toolbarStyle, active, keyboardActive, tabletDeckShown, tabletRails]);
+  }, [
+    docked,
+    dockBottom,
+    toolbarStyle,
+    active,
+    keyboardActive,
+    dockDeckShown,
+    tabletRails,
+    duoOuter,
+  ]);
   // ---- Key column (landscape phones): the key bar at a side, in the spare width. Its space
   // is reserved like a side toolbar's (added to it when both share a side), so the desktop is
   // fitted beside it and nothing is pushed up; the column is not part of the keyboard inset.
@@ -986,7 +1043,10 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const closeMenu = useCallback(() => setMenu(null), [setMenu]);
 
   const atHinge = fold.horizontalFold && fold.foldTop !== null && settings.splitLayout !== 'off';
-  const splitTop = atHinge ? `${fold.foldTop}px` : `${Math.round(SPLIT_DISPLAY_SHARE * 100)}%`;
+  // On iPhone Duo inner portrait (626-669 x 890-951 pt), 46% top display fits a 100%-width
+  // 16:9 remote desktop cleanly while dedicating the lower half to the trackpad + 2-row deck.
+  const splitShare = duoInnerPortrait ? 0.46 : SPLIT_DISPLAY_SHARE;
+  const splitTop = atHinge ? `${fold.foldTop}px` : `${Math.round(splitShare * 100)}%`;
   // The desktop ends at the upper segment's bottom: on a dual-screen device with a hinge gap
   // nothing of it is drawn under the gap (seamless folding displays: the same as splitTop).
   const splitDisplay = atHinge ? `${fold.foldBottom ?? fold.foldTop}px` : splitTop;
@@ -1141,7 +1201,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         ? { onSwipeSet: (d: -1 | 1) => chooseSet(stepSet(sets, activeSet.id, d).id, true) }
         : {})}
       onCollapse={
-        split || !settings.keyBarCollapseButton ? undefined : () => setKeyBarMode('hidden')
+        splitFixedBar || !settings.keyBarCollapseButton ? undefined : () => setKeyBarMode('hidden')
       }
       keyboardActive={keyboardActive}
       onHideKeyboard={toggleKeyboard}
@@ -1180,7 +1240,9 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         data-toolbar={toolbarStyle}
         data-keybar={tabletRails ? 'deck' : (keyColumn ?? 'bottom')}
         data-tablet-deck={tabletRails ? (tabletDeckShown ? 'on' : 'hidden') : 'off'}
-        data-multiwindow={multiWindow ? 'true' : 'false'}
+        data-form-factor={formFactor}
+        data-duo-posture={duoPosture}
+        data-multiwindow={effectiveMultiWindow ? 'true' : 'false'}
         data-cutout={landscape ? cutout : 'unknown'}
         data-active={active ? 'true' : 'false'}
         aria-hidden={active ? undefined : true}
@@ -1293,7 +1355,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                     }}
                     onToggle={(key, on) => {
                       if (key === 'split') {
-                        onSettingsChange({ splitLayout: splitLayoutFor(on, fold.horizontalFold) });
+                        onSettingsChange({ splitLayout: splitLayoutFor(on, autoSplit) });
                       } else onSettingsChange({ [key]: on });
                     }}
                     onEditToolbar={() => setMenu('toolbar')}

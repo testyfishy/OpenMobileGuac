@@ -228,6 +228,35 @@ describe('tablet dual-rail U-frame (iPad 11"/13" landscape)', () => {
     expect(tabletRailsActive({ setting: 'off', landscape: true, phone: false, split: false })).toBe(
       false,
     );
+    // iPhone Duo unfolded inner screen gets its 2-row key deck in BOTH portrait (including
+    // with split trackpad active) and landscape unless explicitly disabled.
+    expect(
+      tabletRailsActive({
+        setting: 'auto',
+        landscape: false,
+        phone: false,
+        split: true,
+        duoInner: true,
+      }),
+    ).toBe(true);
+    expect(
+      tabletRailsActive({
+        setting: 'auto',
+        landscape: true,
+        phone: false,
+        split: false,
+        duoInner: true,
+      }),
+    ).toBe(true);
+    expect(
+      tabletRailsActive({
+        setting: 'off',
+        landscape: true,
+        phone: false,
+        split: false,
+        duoInner: true,
+      }),
+    ).toBe(false);
   });
 
   it('defaults to auto and repairs stored values', () => {

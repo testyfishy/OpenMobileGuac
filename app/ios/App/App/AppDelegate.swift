@@ -34,6 +34,24 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            return .all
+        }
+        let scene = window?.windowScene
+            ?? application.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first { $0.activationState == .foregroundActive }
+            ?? application.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first
+        if let scene, SceneDelegate.classifyDuoScreen(for: scene) == .outer {
+            return .portrait
+        }
+        return .allButUpsideDown
+    }
+
+    func application(_ application: UIApplication,
                      configurationForConnecting connectingSceneSession: UISceneSession,
                      options: UIScene.ConnectionOptions) -> UISceneConfiguration {
         let config = UISceneConfiguration(name: "Default Configuration",

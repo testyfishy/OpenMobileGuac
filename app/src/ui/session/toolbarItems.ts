@@ -209,14 +209,19 @@ export function keyBarPlacement(opts: {
 export const TABLET_RAILS_MODES = ['auto', 'on', 'off'] as const;
 export type TabletRailsMode = (typeof TABLET_RAILS_MODES)[number];
 
-/** Whether the dual-rail tablet U-frame should be active for this window shape. */
+/** Whether the multi-row bottom key deck should be active for this window shape. */
 export function tabletRailsActive(opts: {
   readonly setting: TabletRailsMode;
   readonly landscape: boolean;
   readonly phone: boolean;
   readonly split: boolean;
+  readonly duoInner?: boolean;
 }): boolean {
-  if (!opts.landscape || opts.split || opts.setting === 'off') return false;
+  if (opts.setting === 'off') return false;
+  // iPhone Duo unfolded inner screen gets its specialized 2-row key deck in BOTH portrait
+  // (beneath the lower trackpad) and landscape (compact dual-thumb deck).
+  if (opts.duoInner) return true;
+  if (!opts.landscape || opts.split) return false;
   if (opts.setting === 'on') return true;
   return !opts.phone;
 }
