@@ -658,12 +658,12 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     });
     return () => sub.dispose();
   }, []);
-  // iPhone Duo unfolded portrait automatically pairs the top-half full-width desktop with
-  // a dedicated lower precision trackpad surface (user can still turn Split off in More).
-  // Duo outer cover screen stays single-pane even if Split was toggled on while unfolded.
-  const autoSplit = fold.horizontalFold || duoInnerPortrait;
-  const split =
-    !duoOuter && (settings.splitLayout === 'on' || (settings.splitLayout === 'auto' && autoSplit));
+  // iPhone Duo outer (portrait-only) and unfolded inner portrait both automatically pair
+  // the top full-width remote desktop with a dedicated lower precision thumb trackpad
+  // surface, turning the unused vertical space into an ergonomic control deck (toggleable
+  // anytime via More › Split layout).
+  const autoSplit = fold.horizontalFold || duoInnerPortrait || duoOuter;
+  const split = settings.splitLayout === 'on' || (settings.splitLayout === 'auto' && autoSplit);
   useEffect(() => {
     controller.setTrackpadSurface(split ? surfaceRef.current : null);
     return () => controller.setTrackpadSurface(null);
@@ -684,19 +684,15 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     phone,
     split,
     duoInner,
+    duoOuter,
   });
   // Auto key bar visibility:
-  // - Landscape tablets & iPhone Duo inner (portrait + landscape): show the 2-row bottom deck
-  //   while no soft or hardware keyboard is active (1 tap on Keys always overrides).
-  // - iPhone Duo outer (portrait-only): keep the compact 1-row quick-action strip handy below
-  //   the top-anchored desktop (unless a hardware keyboard is active or user collapsed it).
+  // - Landscape tablets & iPhone Duo (outer + inner): show the uniform 2-row bottom deck
+  //   while no soft or hardware keyboard is active (1 tap on Keys always overrides, and
+  //   opening the keyboard tucks the deck cleanly over the lower trackpad on Duo).
   // - Non-Duo split foldables: keep the bar beneath the trackpad.
-  const autoKeyBar = tabletRails
-    ? !softKeyboardVisible && !snap.hardwareKeyboard
-    : duoOuter
-      ? !snap.hardwareKeyboard
-      : keyboardActive;
-  const splitFixedBar = split && !duoInnerPortrait;
+  const autoKeyBar = tabletRails ? !softKeyboardVisible && !snap.hardwareKeyboard : keyboardActive;
+  const splitFixedBar = split && !duoInnerPortrait && !duoOuter;
   const keyBarVisible =
     splitFixedBar ||
     (!promptOpen && (keyBarMode === 'shown' || (keyBarMode === 'auto' && autoKeyBar)));
@@ -1086,9 +1082,11 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const closeMenu = useCallback(() => setMenu(null), [setMenu]);
 
   const atHinge = fold.horizontalFold && fold.foldTop !== null && settings.splitLayout !== 'off';
-  // On iPhone Duo inner portrait (626-669 x 890-951 pt), 46% top display fits a 100%-width
-  // 16:9 remote desktop cleanly while dedicating the lower half to the trackpad + 2-row deck.
-  const splitShare = duoInnerPortrait ? 0.46 : SPLIT_DISPLAY_SHARE;
+  // On iPhone Duo outer (466 x 678 pt), 38% top display (~258 pt) fits a 100%-width 16:9 or
+  // 16:10 desktop cleanly while turning the remaining ~62% dead space into a thumb trackpad +
+  // no-scroll 2-row key deck. On Duo inner portrait (626-669 x 890-951 pt), 46% top display
+  // gives a balanced desktop + lower trackpad + 2-row deck workstation.
+  const splitShare = duoOuter ? 0.38 : duoInnerPortrait ? 0.46 : SPLIT_DISPLAY_SHARE;
   const splitTop = atHinge ? `${fold.foldTop}px` : `${Math.round(splitShare * 100)}%`;
   // The desktop ends at the upper segment's bottom: on a dual-screen device with a hinge gap
   // nothing of it is drawn under the gap (seamless folding displays: the same as splitTop).

@@ -9,6 +9,7 @@ import {
 } from './deviceShape.ts';
 import { InputCoalescer } from '../../session/pointer/InputCoalescer.ts';
 import { SafeDisplayAdapter, type DisplayLike, type StreamLike } from './displayAdapter.ts';
+import { sanitizeOpaqueCursorRgba } from '../../session/precision/CursorClassifier.ts';
 import { computeLayout, resolveNativeKeyboard, splitKeyboard, type LayoutInput } from './layout.ts';
 import { PIP_OPEN_FAIL_MS, pipOpenFailed, pipOpenRefused } from './pipFeed.ts';
 import { isTopmostLayer } from './sheetBack.ts';
@@ -430,5 +431,49 @@ describe('low-latency InputCoalescer leadingEdge & SafeDisplayAdapter earlySyncP
     await new Promise((r) => setTimeout(r, 0));
     expect(acks).toEqual([2002]);
     adapter.dispose();
+  });
+});
+
+describe('sanitizeOpaqueCursorRgba (VNC / WebKit black-box cursor matte fix)', () => {
+  it('strips an opaque #000000 box matte to transparent while preserving white glyph and 1px dark outline', () => {
+    const w = 16;
+    const h = 16;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    // Fill entire 16x16 cursor with solid opaque black (simulating alpha-stripped VNC cursor)
+    for (let i = 0; i < w * h; i++) {
+      rgba[i * 4 + 3] = 255;
+    }
+    // Paint a bright white 4x4 arrow body in the center (x=4..7, y=4..7)
+    for (let y = 4; y <= 7; y++) {
+      for (let x = 4; x <= 7; x++) {
+        const o = (y * w + x) * 4;
+        rgba[o] = 255;
+        rgba[o + 1] = 255;
+        rgba[o + 2] = 255;
+        rgba[o + 3] = 255;
+      }
+    }
+    expect(sanitizeOpaqueCursorRgba(rgba, w, h)).toBe(true);
+    // Exterior corner (0,0) and far edge (15,15) are now fully transparent
+    expect(rgba[3]).toBe(0);
+    expect(rgba[(15 * w + 15) * 4 + 3]).toBe(0);
+    // White foreground interior (5,5) is untouched
+    const fg = (5 * w + 5) * 4;
+    expect([rgba[fg], rgba[fg + 1], rgba[fg + 2], rgba[fg + 3]]).toEqual([255, 255, 255, 255]);
+    // 1px dark outline pixel adjacent to white body (3,4) is preserved for light-background contrast
+    const outline = (4 * w + 3) * 4;
+    expect(rgba[outline + 3]).toBeGreaterThanOrEqual(200);
+    expect(rgba[outline]).toBe(0);
+  });
+
+  it('leaves cursors that already contain valid alpha transparency untouched', () => {
+    const w = 8;
+    const h = 8;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    // Transparent border + solid black pixel at (3,3)
+    const o = (3 * w + 3) * 4;
+    rgba[o + 3] = 255;
+    expect(sanitizeOpaqueCursorRgba(rgba, w, h)).toBe(false);
+    expect(rgba[o + 3]).toBe(255);
   });
 });

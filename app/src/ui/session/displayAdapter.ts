@@ -512,7 +512,17 @@ export class SafeDisplayAdapter {
       }
     });
 
-    if (createBitmap && typeof Blob === 'function') {
+    // Offscreen buffer PNGs (Guacamole cursor/icon sprites on negative layer indices) decode
+    // via HTMLImageElement to avoid iOS WebKit's `createImageBitmap` + `copy`-composite alpha
+    // matte bug (which turns transparent indexed/RGBA PNG backgrounds into opaque black boxes).
+    // Visible display tiles keep the zero-copy `createImageBitmap` fast path.
+    const useImageElement =
+      !isVisibleLayer(this.display, layer) &&
+      mimetype === 'image/png' &&
+      typeof Image === 'function' &&
+      !this.opts.createImageBitmapFn;
+
+    if (createBitmap && typeof Blob === 'function' && !useImageElement) {
       const chunks: Uint8Array<ArrayBuffer>[] = [];
       let badChunk = false;
       slot.cancel = () => {

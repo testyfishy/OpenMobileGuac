@@ -257,6 +257,25 @@ describe('tablet dual-rail U-frame (iPad 11"/13" landscape)', () => {
         duoInner: true,
       }),
     ).toBe(false);
+    // iPhone Duo outer screen also gets the no-scroll 2-row bottom deck (with lower trackpad).
+    expect(
+      tabletRailsActive({
+        setting: 'auto',
+        landscape: false,
+        phone: true,
+        split: true,
+        duoOuter: true,
+      }),
+    ).toBe(true);
+    expect(
+      tabletRailsActive({
+        setting: 'off',
+        landscape: false,
+        phone: true,
+        split: true,
+        duoOuter: true,
+      }),
+    ).toBe(false);
   });
 
   it('defaults to auto and repairs stored values', () => {

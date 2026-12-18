@@ -216,11 +216,13 @@ export function tabletRailsActive(opts: {
   readonly phone: boolean;
   readonly split: boolean;
   readonly duoInner?: boolean;
+  readonly duoOuter?: boolean;
 }): boolean {
   if (opts.setting === 'off') return false;
-  // iPhone Duo unfolded inner screen gets its specialized 2-row key deck in BOTH portrait
-  // (beneath the lower trackpad) and landscape (compact dual-thumb deck).
-  if (opts.duoInner) return true;
+  // iPhone Duo outer (portrait-only) and unfolded inner (portrait + landscape) screens
+  // get a uniform 2-row bottom key deck so primary editing actions and modifiers are
+  // immediately reachable without horizontal scrolling.
+  if (opts.duoInner || opts.duoOuter) return true;
   if (!opts.landscape || opts.split) return false;
   if (opts.setting === 'on') return true;
   return !opts.phone;

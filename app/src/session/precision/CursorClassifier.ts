@@ -282,3 +282,150 @@ export function classifyBinaryMask(
 
   return { cursorClass: 'Unknown', confidence: 0 };
 }
+
+/**
+ * Strips an opaque `#000000` rectangular background matte from a cursor bitmap when a VNC
+ * server, `guacd`, or mobile WebKit decoder drops alpha transparency (all pixels `alpha >= 250`
+ * with a near-black perimeter). Flood-fills connected exterior black pixels to transparent and
+ * restores a crisp 1 px dark outline around bright foreground pixels so white arrows remain
+ * legible on light backgrounds. Leaves cursors that already contain transparency untouched.
+ *
+ * Returns `true` if `rgba` was modified in place.
+ */
+export function sanitizeOpaqueCursorRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+): boolean {
+  if (width < 4 || height < 4 || width > 128 || height > 128) return false;
+  const total = width * height;
+  if (rgba.length < total * 4) return false;
+
+  // Any existing transparent/translucent pixel means alpha is already intact: do not touch.
+  for (let i = 3; i < total * 4; i += 4) {
+    if ((rgba[i] ?? 0) < 250) return false;
+  }
+
+  const isDark = (idx: number): boolean => {
+    const o = idx * 4;
+    return (rgba[o] ?? 0) <= 16 && (rgba[o + 1] ?? 0) <= 16 && (rgba[o + 2] ?? 0) <= 16;
+  };
+
+  let borderTotal = 0;
+  let borderDark = 0;
+  const seeds: number[] = [];
+  const checkBorder = (x: number, y: number) => {
+    const idx = y * width + x;
+    borderTotal++;
+    if (isDark(idx)) {
+      borderDark++;
+      seeds.push(idx);
+    }
+  };
+  for (let x = 0; x < width; x++) {
+    checkBorder(x, 0);
+    checkBorder(x, height - 1);
+  }
+  for (let y = 1; y < height - 1; y++) {
+    checkBorder(0, y);
+    checkBorder(width - 1, y);
+  }
+  if (borderTotal === 0 || borderDark / borderTotal < 0.5 || seeds.length === 0) {
+    return false;
+  }
+
+  // 4-connected BFS flood fill from dark border pixels to identify exterior matte.
+  const exterior = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let head = 0;
+  let tail = 0;
+  for (const idx of seeds) {
+    if (exterior[idx] === 0) {
+      exterior[idx] = 1;
+      queue[tail++] = idx;
+    }
+  }
+  while (head < tail) {
+    const cur = queue[head++] ?? 0;
+    const x = cur % width;
+    const y = (cur - x) / width;
+    if (x > 0) {
+      const n = cur - 1;
+      if (exterior[n] === 0 && isDark(n)) {
+        exterior[n] = 1;
+        queue[tail++] = n;
+      }
+    }
+    if (x + 1 < width) {
+      const n = cur + 1;
+      if (exterior[n] === 0 && isDark(n)) {
+        exterior[n] = 1;
+        queue[tail++] = n;
+      }
+    }
+    if (y > 0) {
+      const n = cur - width;
+      if (exterior[n] === 0 && isDark(n)) {
+        exterior[n] = 1;
+        queue[tail++] = n;
+      }
+    }
+    if (y + 1 < height) {
+      const n = cur + width;
+      if (exterior[n] === 0 && isDark(n)) {
+        exterior[n] = 1;
+        queue[tail++] = n;
+      }
+    }
+  }
+
+  let hasForeground = false;
+  for (let idx = 0; idx < total; idx++) {
+    if (exterior[idx] === 1) {
+      const o = idx * 4;
+      rgba[o] = 0;
+      rgba[o + 1] = 0;
+      rgba[o + 2] = 0;
+      rgba[o + 3] = 0;
+    } else {
+      hasForeground = true;
+    }
+  }
+
+  // Restore a crisp 1 px dark outline on exterior pixels 8-adjacent to bright foreground
+  // pixels so a white arrow stays sharp over bright desktop windows.
+  if (hasForeground) {
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x;
+        if (exterior[idx] !== 1) continue;
+        let touchesBright = false;
+        for (let dy = -1; dy <= 1 && !touchesBright; dy++) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= height) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx;
+            if (nx < 0 || nx >= width) continue;
+            const nIdx = ny * width + nx;
+            if (exterior[nIdx] === 0) {
+              const no = nIdx * 4;
+              if ((rgba[no] ?? 0) > 40 || (rgba[no + 1] ?? 0) > 40 || (rgba[no + 2] ?? 0) > 40) {
+                touchesBright = true;
+                break;
+              }
+            }
+          }
+        }
+        if (touchesBright) {
+          const o = idx * 4;
+          rgba[o] = 0;
+          rgba[o + 1] = 0;
+          rgba[o + 2] = 0;
+          rgba[o + 3] = 230;
+        }
+      }
+    }
+  }
+
+  return true;
+}

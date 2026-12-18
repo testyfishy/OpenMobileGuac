@@ -75,7 +75,11 @@ import {
   type LinkHealth,
   type LivenessState,
 } from '../../session/network/SyncGovernor.ts';
-import { classifyRgbaBitmap, type CursorClass } from '../../session/precision/CursorClassifier.ts';
+import {
+  classifyRgbaBitmap,
+  sanitizeOpaqueCursorRgba,
+  type CursorClass,
+} from '../../session/precision/CursorClassifier.ts';
 import { DamageTracker } from '../../session/precision/DamageTracker.ts';
 import { computeTouchLens } from '../../session/precision/TouchLens.ts';
 import { PredictiveEcho } from '../../session/keys/PredictiveEcho.ts';
@@ -3918,7 +3922,7 @@ function caretToEnd(field: HTMLTextAreaElement): void {
   }
 }
 
-/** Classify the remote cursor bitmap and detect fully transparent (hidden) cursors in one pass. */
+/** Classify the remote cursor bitmap, stripping opaque black mattes and detecting hidden cursors. */
 function classifyCursorCanvas(
   canvas: HTMLCanvasElement | null,
   hx: number,
@@ -3930,7 +3934,11 @@ function classifyCursorCanvas(
   try {
     const ctx = canvas.getContext('2d');
     if (!ctx) return { transparent: true, cursorClass: 'Unknown' };
-    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const data = imgData.data;
+    if (sanitizeOpaqueCursorRgba(data, canvas.width, canvas.height)) {
+      ctx.putImageData(imgData, 0, 0);
+    }
     let transparent = true;
     for (let i = 3; i < data.length; i += 4) {
       if ((data[i] ?? 0) !== 0) {

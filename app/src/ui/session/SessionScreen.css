@@ -2737,31 +2737,115 @@
 /* ---- iPhone Duo specialized outer & inner display layouts --------------------------------- */
 
 /* 1. iPhone Duo outer cover screen (466 x 678 pt, portrait-only):
-   Top-anchored full-width remote desktop over a sleek 1-row quick-action key strip and
-   compact bottom toolbar, tuned for one-handed OLED ergonomics and zero dead letterbox. */
-.omg-session[data-duo-posture='outer'] .omg-keybar {
-  padding-top: 4px;
-  padding-right: calc(env(safe-area-inset-right, 0px) + 6px);
-  padding-left: calc(env(safe-area-inset-left, 0px) + 6px);
-  background: var(--omg-surface, #1a1f28);
-  border-top: 1px solid var(--_border);
+   Top 36% full-width remote desktop + middle dedicated one-handed thumb trackpad surface +
+   no-scroll 2-row uniform key deck (Row 1: primary actions, Row 2: modifiers + compact icon
+   set switcher) above a sleek zero-scroll bottom toolbar aligned with the cover safe area. */
+.omg-session[data-duo-posture='outer'] .omg-trackpad {
+  border-top: 1px solid color-mix(in srgb, var(--_accent) 32%, var(--_border));
+  background:
+    radial-gradient(
+      circle at calc(50% - env(safe-area-inset-right, 0px) / 2) 45%,
+      rgba(255, 255, 255, 0.06),
+      transparent 68%
+    ),
+    var(--omg-bg, #0d0f12);
 }
 
-.omg-session[data-duo-posture='outer'][data-toolbar='dock-bottom'] .omg-keybar,
-.omg-session[data-duo-posture='outer'][data-keyboard='open'] .omg-keybar {
+.omg-session[data-duo-posture='outer'] .omg-trackpad::after {
+  content: '';
+  position: absolute;
+  top: 6px;
+  left: calc(50% - env(safe-area-inset-right, 0px) / 2);
+  width: 34px;
+  height: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--_muted) 42%, transparent);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-trackpad__hint {
+  top: 15px;
+  left: calc(50% - env(safe-area-inset-right, 0px) / 2);
+  font-size: 10.5px;
+  letter-spacing: 0.1em;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-keybar--tablet-deck {
+  gap: 5px;
+  padding-top: 5px;
+  padding-right: calc(env(safe-area-inset-right, 0px) + 6px);
+  padding-left: calc(env(safe-area-inset-left, 0px) + 6px);
+}
+
+.omg-session[data-duo-posture='outer'][data-toolbar='dock-bottom'] .omg-keybar--tablet-deck,
+.omg-session[data-duo-posture='outer'][data-keyboard='open'] .omg-keybar--tablet-deck {
   padding-bottom: 4px;
 }
 
-.omg-session[data-duo-posture='outer'] .omg-keybar .omg-key {
-  min-width: 44px;
+.omg-session[data-duo-posture='outer'] .omg-keybar--tablet-deck .omg-keybar__rows {
+  gap: 4px;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-keybar--tablet-deck .omg-keybar__row {
+  padding: 0 0 2px;
+  justify-content: stretch;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-keybar__row--deck-primary,
+.omg-session[data-duo-posture='outer'] .omg-keybar__row--deck-secondary {
+  gap: 4px;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-keybar--tablet-deck .omg-key {
+  flex: 1 1 0;
+  min-width: 34px;
   min-height: 36px;
-  padding: 3px 8px;
-  border-radius: 9px;
-  font-size: 12.5px;
+  padding: 2px 3px;
+  border-radius: 8px;
+  font-size: 11.5px;
   font-weight: 600;
+  line-height: 1.1;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-keybar__row--deck-primary .omg-key {
+  min-height: 38px;
+  font-size: 12px;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-keybar__row--deck-secondary .omg-key {
+  min-height: 34px;
+  font-size: 11px;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-key--hinted {
+  gap: 1px;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-keybar--tablet-deck .omg-key__sub {
+  font-size: 9px;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-keybar--tablet-deck .omg-keybar__pinned {
+  padding-left: 5px;
+  gap: 4px;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-keybar--tablet-deck .omg-key--set {
+  flex: none;
+  min-width: 36px;
+  width: 36px;
+  max-width: 36px;
+  min-height: 36px;
+  padding: 0;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-keybar--tablet-deck .omg-key__set-name {
+  display: none;
 }
 
 .omg-session[data-duo-posture='outer'] .omg-toolbar--dock-bottom {
+  gap: 2px;
   padding-top: 3px;
   padding-bottom: 3px;
 }
@@ -2770,10 +2854,22 @@
   padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 3px);
 }
 
+.omg-session[data-duo-posture='outer'] .omg-toolbar--dock-bottom .omg-toolbar__scroll {
+  flex: 1 1 auto;
+  gap: 2px;
+}
+
 .omg-session[data-duo-posture='outer'] .omg-toolbar--dock-bottom .omg-tool {
+  flex: 1 1 0;
   min-height: 44px;
-  min-width: 54px;
-  padding: 3px 5px;
+  min-width: 44px;
+  padding: 3px 3px;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-toolbar--dock-bottom .omg-tool--more {
+  flex: none;
+  min-width: 48px;
+  padding-left: 6px;
 }
 
 .omg-session[data-duo-posture='outer'] .omg-toolbar--dock-bottom .omg-tool__label {
