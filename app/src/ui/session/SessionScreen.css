@@ -2877,13 +2877,13 @@
 }
 
 /* 2. iPhone Duo unfolded inner screen — Portrait (626-669 x 890-951 pt):
-   Top 46% full-width remote desktop (symmetrically centered clear of curved OLED corners) +
+   Top 46% full-width remote desktop (vertically centered with minimal 8px corner breather) +
    middle dedicated precision trackpad surface + compact 2-row uniform key deck (all 7
    modifiers + pinned switcher fit without scrolling) above a centered bottom toolbar. */
 .omg-session[data-duo-posture='inner-portrait'] .omg-safe-probe {
-  padding-top: max(env(safe-area-inset-top, 0px), 14px);
-  padding-right: max(env(safe-area-inset-right, 0px), env(safe-area-inset-left, 0px), 14px);
-  padding-left: max(env(safe-area-inset-left, 0px), env(safe-area-inset-right, 0px), 14px);
+  padding-top: max(env(safe-area-inset-top, 0px), 8px);
+  padding-right: max(env(safe-area-inset-right, 0px), 8px);
+  padding-left: max(env(safe-area-inset-left, 0px), 8px);
 }
 
 .omg-session[data-duo-posture='inner-portrait'] .omg-trackpad {
@@ -2968,24 +2968,20 @@
 }
 
 /* 3. iPhone Duo unfolded inner screen — Landscape (890-951 x 626-669 pt):
-   Symmetrically centered remote desktop (both horizontally across asymmetric side status
-   strips and vertically above the 2-row deck) with curved-corner OLED clearance, paired with
-   a symmetrically centered ultra-compact 2-row dual-thumb deck + slim bottom toolbar. */
+   Full usable width remote desktop vertically centered above the ultra-compact 2-row
+   dual-thumb deck + slim toolbar (vertical centering naturally drops the top ~25-30 pt
+   below the curved OLED bezel without shrinking desktop width). */
 .omg-session[data-duo-posture='inner-landscape'] .omg-safe-probe {
-  padding-top: max(env(safe-area-inset-top, 0px), 16px);
-  padding-right: max(env(safe-area-inset-right, 0px), env(safe-area-inset-left, 0px), 24px);
-  padding-left: max(env(safe-area-inset-left, 0px), env(safe-area-inset-right, 0px), 24px);
+  padding-top: max(env(safe-area-inset-top, 0px), 8px);
+  padding-right: max(env(safe-area-inset-right, 0px), 8px);
+  padding-left: max(env(safe-area-inset-left, 0px), 8px);
 }
 
 .omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck {
   gap: 8px;
   padding-top: 4px;
-  padding-right: calc(
-    max(env(safe-area-inset-right, 0px), env(safe-area-inset-left, 0px), 16px) + 8px
-  );
-  padding-left: calc(
-    max(env(safe-area-inset-left, 0px), env(safe-area-inset-right, 0px), 16px) + 8px
-  );
+  padding-right: calc(env(safe-area-inset-right, 0px) + 12px);
+  padding-left: calc(env(safe-area-inset-left, 0px) + 12px);
 }
 
 .omg-session[data-duo-posture='inner-landscape'][data-toolbar='dock-bottom']
@@ -3039,9 +3035,8 @@
 }
 
 .omg-session[data-duo-posture='inner-landscape'] .omg-toolbar--dock-bottom {
-  padding: 2px
-    calc(max(env(safe-area-inset-right, 0px), env(safe-area-inset-left, 0px), 16px) + 8px) 2px
-    calc(max(env(safe-area-inset-left, 0px), env(safe-area-inset-right, 0px), 16px) + 8px);
+  padding: 2px calc(env(safe-area-inset-right, 0px) + 10px) 2px
+    calc(env(safe-area-inset-left, 0px) + 10px);
   gap: 6px;
 }
 
