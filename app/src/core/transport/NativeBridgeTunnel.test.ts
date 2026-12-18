@@ -248,6 +248,16 @@ describe('NativeBridgeTunnel', () => {
     expect(bridge.acks.at(-1)).toBe(id); // acked anyway, so native never waits
   });
 
+  it('disconnect flushes queued outbox frames (key-up / disconnect) before closing the socket', async () => {
+    const { bridge, tunnel, id } = await openTunnel();
+    tunnel.sendMessage('key', 65507, 0);
+    tunnel.sendMessage('disconnect');
+    tunnel.disconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bridge.sent).toEqual([{ id, messages: ['3.key,5.65507,1.0;', '10.disconnect;'] }]);
+    expect(bridge.closed).toEqual([{ id, code: 1000 }]);
+  });
+
   it('a malformed instruction closes with SERVER_ERROR', async () => {
     const { bridge, rec, id } = await openTunnel();
     bridge.emit({ id, type: 'messages', messages: ['x.bad;'] });

@@ -83,11 +83,13 @@ export interface SafeDisplayAdapterOptions {
   readonly onDecodeError?: (mimetype: string, error: unknown) => void;
   /**
    * Speculative early-`sync` pipelining: once all image stream bytes for a frame have arrived
-   * on the wire and `pendingFrameCount <= 2`, invoke `onSyncReady` immediately in parallel
-   * with GPU bitmap decode so `guacd` starts encoding frame N+1 without waiting for decode
-   * completion. Automatically pauses if >= 2 frames back up (zero bufferbloat). Default false.
+   * on the wire and at most 1 frame is queued (`pendingFrameCount <= 1`), invoke `onSyncReady`
+   * immediately in parallel with GPU bitmap decode so `guacd` starts encoding frame N+1 without
+   * waiting for decode completion. Automatically pauses if >= 2 frames back up. Default false.
    */
   readonly earlySyncPipeline?: boolean;
+  /** Optional runtime guard to pause early-`sync` pipelining (e.g. while remote audio plays). */
+  readonly shouldEarlyAck?: () => boolean;
 }
 
 interface PendingDecode {
@@ -541,6 +543,8 @@ export class SafeDisplayAdapter {
           return;
         }
         const blob = new Blob(chunks, { type: mimetype });
+        chunks.length = 0;
+        slot.cancel = undefined;
         this.runBitmapDecode(slot, layer, x, y, blob, mimetype, targetDamage, createBitmap);
         this.tryEarlyAck();
       };
@@ -739,14 +743,15 @@ export class SafeDisplayAdapter {
   }
 
   /**
-   * Speculative early-`sync` pipelining: when `earlySyncPipeline` is enabled and at most 2
-   * frames are in flight, emit the `sync` ACK as soon as all tile bytes for a frame have
-   * finished arriving on the wire, overlapping `guacd`'s next frame encode with local GPU
-   * decode. Never double-ACKs (`frame.acked`) and pauses automatically if >= 2 frames back up.
+   * Speculative early-`sync` pipelining: when `earlySyncPipeline` is enabled, `shouldEarlyAck`
+   * allows it (e.g., no active audio stream), and at most 1 frame is in flight, emit the `sync`
+   * ACK as soon as all tile bytes for a frame have finished arriving on the wire, overlapping
+   * `guacd`'s next frame encode with local GPU decode. Never double-ACKs (`frame.acked`).
    */
   private tryEarlyAck(): void {
     if (!this.opts.earlySyncPipeline || this.disposed || this.frames.length === 0) return;
-    if (this.frames.length > 2) return;
+    if (this.opts.shouldEarlyAck && !this.opts.shouldEarlyAck()) return;
+    if (this.frames.length > 1) return;
     for (const frame of this.frames) {
       if (frame.cancelled) continue;
       if (frame.acked) continue;
@@ -826,6 +831,7 @@ export class SafeDisplayAdapter {
         for (const dec of head.decodes) dec.closeImage();
       }
     }
+    if (this.frames.length > 0) this.tryEarlyAck();
   }
 
   private cancelPending(): void {

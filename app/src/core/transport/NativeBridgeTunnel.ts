@@ -176,6 +176,7 @@ export class NativeBridgeTunnel implements TunnelLike {
 
   connect(data?: string): void {
     this.resetTimers();
+    this.uuid = null;
     this.setState(TunnelState.CONNECTING);
     this.failure = undefined;
     this.outbox = [];
@@ -273,10 +274,23 @@ export class NativeBridgeTunnel implements TunnelLike {
     this.setState(TunnelState.CLOSED);
     const id = this.socketId;
     this.socketId = undefined;
+    const pending = this.outbox;
     this.outbox = [];
+    this.sending = false;
     if (id !== undefined) {
       this.hub.detach(id);
-      void this.hub.native.closeSocket({ id, code: 1000, reason: '' }).catch(() => undefined);
+      if (status.code === Code.SUCCESS && pending.length > 0) {
+        // Flush any queued key-up/mouse-up/`disconnect` instructions before closing the socket
+        // so the remote host never keeps keys or mouse buttons stuck down.
+        void this.hub.native
+          .send({ id, messages: pending })
+          .catch(() => undefined)
+          .finally(() => {
+            void this.hub.native.closeSocket({ id, code: 1000, reason: '' }).catch(() => undefined);
+          });
+      } else {
+        void this.hub.native.closeSocket({ id, code: 1000, reason: '' }).catch(() => undefined);
+      }
     }
   }
 

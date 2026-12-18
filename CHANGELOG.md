@@ -13,6 +13,13 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ## [1.2.1] - 2026-12-10
 
+### Fixed
+
+- **Antagonistic quality & reliability audit fixes (iOS, iPhone Duo, iPadOS, VNC & input)**:
+  - **iPad Split View & Stage Manager isolation + iOS Display Zoom support**: distinguished explicit non-Duo native confirmation (`'none'`) and tablet host screen sizes from iPhone Duo heuristics so iPad 50/50 Split View and Stage Manager panes never misclassify as Duo and keep bottom-right resize-handle clearance; adjusted Duo logical-point thresholds (`360–500 pt` outer, `501–739 pt` inner) so iOS Display Zoom ("Larger Text") never locks the unfolded Duo inner screen to portrait; reused `Main.storyboard`'s `UIWindow` in `SceneDelegate.swift` to avoid double-instantiating `WKWebView`; and improved iPad floating-keyboard frame detection for narrow Split View panes.
+  - **VNC keep-alive & low-latency engine hardening**: stopped treating one-way Guacamole `nop` keep-alives as 5-second RTT/liveness probes (preventing 5 s zombie-reconnect loops on idle VNC/Demo sessions and fake multi-second RTT poisoning), flushed queued `NativeBridgeTunnel` key-up/disconnect frames synchronously on clean disconnect, guaranteed `frozenSnapshotUrl` clears on first canvas paint as well as on errors/disconnect/auth prompts, paused speculative `earlySyncPipeline` during active audio while capping pipelining to 1 frame and releasing decoded tile `chunks[]` immediately on iOS WKWebView, capped `InputCoalescer` continuous motion strictly to 1 packet/VSync, removed the direct-mode `pointerdown` bypass that broke double-clicks, and changed VNC `SetDesktopSize` jitter guard from 64 remote px to 12 CSS px.
+  - **Dictation, double-space punctuation, keyboard & Duo CSS polish**: included `dictationPreview` in `SessionController.publish()` so the live dictation capsule renders and clears reliably, restricted the capsule to genuine dictation bursts (never passwords/AutoFill), synced `DoubleSpacePunctuator` `baseline`/`field.value` cleanly without punctuating digits, ref-counted iOS `KeyboardResize.None` per active session, accounted for bottom dock height in `splitKeyboard` and `.omg-trackpad` CSS, fixed Duo toolbar/keybar safe-area bottom padding when keyboard is open or toolbar is floating, fixed `.omg-tool__label` sizing and `safe center` toolbar overflow scrolling, made the `Speed | Quality` toggle skip redundant reconnects and handle in-flight connecting states, and plugged DOM/canvas/timer/gesture-pacing leaks on hide/detach.
+
 ### Added
 
 - **iPhone Duo dual-display optimization (outer cover screen + unfolded inner portrait & landscape)**:
@@ -107,6 +114,13 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
   corrections by the keyboard, and why the kept sentence was dropped), never what was typed.
 
 ## [1.1.0] - 2026-11-21
+
+### Fixed
+
+- **Antagonistic quality & reliability audit fixes (iOS, iPhone Duo, iPadOS, VNC & input)**:
+  - **iPad Split View & Stage Manager isolation + iOS Display Zoom support**: distinguished explicit non-Duo native confirmation (`'none'`) and tablet host screen sizes from iPhone Duo heuristics so iPad 50/50 Split View and Stage Manager panes never misclassify as Duo and keep bottom-right resize-handle clearance; adjusted Duo logical-point thresholds (`360–500 pt` outer, `501–739 pt` inner) so iOS Display Zoom ("Larger Text") never locks the unfolded Duo inner screen to portrait; reused `Main.storyboard`'s `UIWindow` in `SceneDelegate.swift` to avoid double-instantiating `WKWebView`; and improved iPad floating-keyboard frame detection for narrow Split View panes.
+  - **VNC keep-alive & low-latency engine hardening**: stopped treating one-way Guacamole `nop` keep-alives as 5-second RTT/liveness probes (preventing 5 s zombie-reconnect loops on idle VNC/Demo sessions and fake multi-second RTT poisoning), flushed queued `NativeBridgeTunnel` key-up/disconnect frames synchronously on clean disconnect, guaranteed `frozenSnapshotUrl` clears on first canvas paint as well as on errors/disconnect/auth prompts, paused speculative `earlySyncPipeline` during active audio while capping pipelining to 1 frame and releasing decoded tile `chunks[]` immediately on iOS WKWebView, capped `InputCoalescer` continuous motion strictly to 1 packet/VSync, removed the direct-mode `pointerdown` bypass that broke double-clicks, and changed VNC `SetDesktopSize` jitter guard from 64 remote px to 12 CSS px.
+  - **Dictation, double-space punctuation, keyboard & Duo CSS polish**: included `dictationPreview` in `SessionController.publish()` so the live dictation capsule renders and clears reliably, restricted the capsule to genuine dictation bursts (never passwords/AutoFill), synced `DoubleSpacePunctuator` `baseline`/`field.value` cleanly without punctuating digits, ref-counted iOS `KeyboardResize.None` per active session, accounted for bottom dock height in `splitKeyboard` and `.omg-trackpad` CSS, fixed Duo toolbar/keybar safe-area bottom padding when keyboard is open or toolbar is floating, fixed `.omg-tool__label` sizing and `safe center` toolbar overflow scrolling, made the `Speed | Quality` toggle skip redundant reconnects and handle in-flight connecting states, and plugged DOM/canvas/timer/gesture-pacing leaks on hide/detach.
 
 ### Added
 

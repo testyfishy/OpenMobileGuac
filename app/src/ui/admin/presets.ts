@@ -92,6 +92,7 @@ const VNC: PresetTable = {
     'force-lossless': 'true',
     'quality-level': '9',
     'compress-level': '',
+    cursor: '',
     'enable-audio': '',
   },
   balanced: {
@@ -99,6 +100,7 @@ const VNC: PresetTable = {
     'force-lossless': '',
     'quality-level': '',
     'compress-level': '',
+    cursor: '',
     'enable-audio': '',
   },
   fast: {
@@ -117,6 +119,7 @@ const VNC: PresetTable = {
     'force-lossless': '',
     'quality-level': '3',
     'compress-level': '6',
+    cursor: '',
     'enable-audio': '',
   },
 };

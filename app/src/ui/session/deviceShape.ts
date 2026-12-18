@@ -130,8 +130,13 @@ export function sameShape(a: WindowShape, b: WindowShape): boolean {
   return a.landscape === b.landscape && a.compact === b.compact && a.width === b.width;
 }
 
-/** Native iPhone Duo screen classification pushed from `SceneDelegate` (never `UIScreen.main`). */
-export type DuoScreenKind = 'outer' | 'inner' | 'none';
+/**
+ * Native iPhone Duo screen classification pushed from `SceneDelegate`:
+ * - `'outer'` / `'inner'`: iPhone Duo cover / unfolded screen confirmed natively.
+ * - `'none'`: native iOS confirmed this device is NOT an iPhone Duo (e.g. iPad or regular iPhone).
+ * - `'unknown'`: web/Android or before native init (allows safe geometric fallback).
+ */
+export type DuoScreenKind = 'outer' | 'inner' | 'none' | 'unknown';
 
 /** High-level physical display class for layout specialization. */
 export type DisplayFormFactor = 'phone' | 'duo-outer' | 'duo-inner' | 'tablet';
@@ -140,13 +145,16 @@ export type DisplayFormFactor = 'phone' | 'duo-outer' | 'duo-inner' | 'tablet';
 export type DuoPosture = 'none' | 'outer' | 'inner-portrait' | 'inner-landscape';
 
 /**
- * Classify the current display form factor so iPhone Duo outer (`466 × 678 pt`, ratio ~1.45)
- * and inner (`626–669 × 890–951 pt`, ratio ~1.42) screens get dedicated layouts without
- * affecting regular tall iPhones (aspect ratio >= 1.75) or iPads (`shortSide >= 740`). Pure.
+ * Classify the current display form factor so iPhone Duo outer (`466 × 678 pt` standard,
+ * `~397 × 578 pt` Display Zoom) and inner (`626–669 × 890–951 pt` standard, `~532–569 × 757–808`
+ * Display Zoom) screens get dedicated layouts without misclassifying regular tall iPhones
+ * (`ratio >= 1.75`) or iPad Split View / Stage Manager panes (`nativeDuo === 'none'` or physical
+ * `screenSize` short side `>= 740`). Pure.
  */
 export function classifyFormFactor(
   size: Size,
-  nativeDuo: DuoScreenKind = 'none',
+  nativeDuo: DuoScreenKind = 'unknown',
+  screenSize?: Size | null,
 ): DisplayFormFactor {
   if (nativeDuo === 'outer') return 'duo-outer';
   if (nativeDuo === 'inner') return 'duo-inner';
@@ -154,12 +162,22 @@ export function classifyFormFactor(
   const short = Math.min(size.width, size.height);
   const long = Math.max(size.width, size.height);
   const ratio = long / short;
+  // Native iOS explicitly confirmed a non-Duo device (e.g. iPad in 50/50 Split View or Stage
+  // Manager): never apply geometric Duo fallbacks.
+  if (nativeDuo === 'none') return short > COMPACT_SHORT_SIDE ? 'tablet' : 'phone';
   if (short >= 740) return 'tablet';
-  if (short > COMPACT_SHORT_SIDE && short < 740 && ratio >= 1.15 && ratio <= 1.65) {
-    return 'duo-inner';
-  }
-  if (short >= 410 && short <= COMPACT_SHORT_SIDE && ratio >= 1.25 && ratio <= 1.65) {
-    return 'duo-outer';
+  const tabletHost =
+    screenSize != null &&
+    ok(screenSize.width) &&
+    ok(screenSize.height) &&
+    Math.min(screenSize.width, screenSize.height) >= 740;
+  if (!tabletHost) {
+    if (short > 500 && short < 740 && ratio >= 1.15 && ratio <= 1.65) {
+      return 'duo-inner';
+    }
+    if (short >= 360 && short <= 500 && ratio >= 1.25 && ratio <= 1.65) {
+      return 'duo-outer';
+    }
   }
   return short > COMPACT_SHORT_SIDE ? 'tablet' : 'phone';
 }

@@ -1807,9 +1807,13 @@
   right: var(--omg-dock-right, 0px);
 }
 
-/* Split layout with a bottom dock: the trackpad surface ends above the dock. */
+/* Split layout: the trackpad surface ends above any open soft keyboard and bottom dock. */
+.omg-session[data-split='on'] .omg-trackpad {
+  bottom: var(--_kb);
+}
+
 .omg-session[data-split='on'][data-toolbar='dock-bottom'] .omg-trackpad {
-  bottom: var(--omg-dock-bottom, 0px);
+  bottom: calc(var(--_kb) + var(--omg-dock-bottom, 0px));
 }
 
 /* ---- Sheets: grab handle, swipe down to close --------------------------------------------- */
@@ -2660,15 +2664,11 @@
     min-width: 72px;
     font-size: 13px;
   }
-}
 
-.omg-session[data-keyboard='open'] .omg-keybar--tablet-deck {
-  padding-top: 4px;
-  padding-bottom: 4px;
-}
-
-.omg-session[data-keyboard='open'] .omg-keybar--tablet-deck .omg-key {
-  min-height: 36px;
+  .omg-keybar--tablet-deck .omg-key--set {
+    min-width: 118px;
+    min-height: 40px;
+  }
 }
 
 @media (min-width: 1200px) and (min-height: 900px) {
@@ -2694,7 +2694,8 @@
 .omg-session[data-tablet-deck='on'] .omg-toolbar--dock-bottom .omg-toolbar__scroll,
 .omg-session[data-tablet-deck='hidden'] .omg-toolbar--dock-bottom .omg-toolbar__scroll {
   flex: 0 1 auto;
-  justify-content: center;
+  min-width: 0;
+  justify-content: safe center;
   gap: 8px;
 }
 
@@ -2739,10 +2740,16 @@
    Top-anchored full-width remote desktop over a sleek 1-row quick-action key strip and
    compact bottom toolbar, tuned for one-handed OLED ergonomics and zero dead letterbox. */
 .omg-session[data-duo-posture='outer'] .omg-keybar {
-  padding: 4px calc(env(safe-area-inset-right, 0px) + 6px) 4px
-    calc(env(safe-area-inset-left, 0px) + 6px);
+  padding-top: 4px;
+  padding-right: calc(env(safe-area-inset-right, 0px) + 6px);
+  padding-left: calc(env(safe-area-inset-left, 0px) + 6px);
   background: var(--omg-surface, #1a1f28);
   border-top: 1px solid var(--_border);
+}
+
+.omg-session[data-duo-posture='outer'][data-toolbar='dock-bottom'] .omg-keybar,
+.omg-session[data-duo-posture='outer'][data-keyboard='open'] .omg-keybar {
+  padding-bottom: 4px;
 }
 
 .omg-session[data-duo-posture='outer'] .omg-keybar .omg-key {
@@ -2756,6 +2763,10 @@
 
 .omg-session[data-duo-posture='outer'] .omg-toolbar--dock-bottom {
   padding-top: 3px;
+  padding-bottom: 3px;
+}
+
+.omg-session[data-duo-posture='outer'][data-keyboard='closed'] .omg-toolbar--dock-bottom {
   padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 3px);
 }
 
@@ -2763,6 +2774,9 @@
   min-height: 44px;
   min-width: 54px;
   padding: 3px 5px;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-toolbar--dock-bottom .omg-tool__label {
   font-size: 10.5px;
 }
 
@@ -2798,8 +2812,15 @@
 
 .omg-session[data-duo-posture='inner-portrait'] .omg-keybar--tablet-deck {
   gap: 8px;
-  padding: 6px calc(env(safe-area-inset-right, 0px) + 10px) 5px
-    calc(env(safe-area-inset-left, 0px) + 10px);
+  padding-top: 6px;
+  padding-right: calc(env(safe-area-inset-right, 0px) + 10px);
+  padding-left: calc(env(safe-area-inset-left, 0px) + 10px);
+}
+
+.omg-session[data-duo-posture='inner-portrait'][data-toolbar='dock-bottom']
+  .omg-keybar--tablet-deck,
+.omg-session[data-duo-posture='inner-portrait'][data-keyboard='open'] .omg-keybar--tablet-deck {
+  padding-bottom: 5px;
 }
 
 .omg-session[data-duo-posture='inner-portrait'] .omg-keybar--tablet-deck .omg-keybar__rows {
@@ -2849,8 +2870,15 @@
    2-row dual-thumb deck + slim toolbar (~123 pt total) so zero desktop width is lost. */
 .omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck {
   gap: 8px;
-  padding: 4px calc(env(safe-area-inset-right, 0px) + 12px) 3px
-    calc(env(safe-area-inset-left, 0px) + 12px);
+  padding-top: 4px;
+  padding-right: calc(env(safe-area-inset-right, 0px) + 12px);
+  padding-left: calc(env(safe-area-inset-left, 0px) + 12px);
+}
+
+.omg-session[data-duo-posture='inner-landscape'][data-toolbar='dock-bottom']
+  .omg-keybar--tablet-deck,
+.omg-session[data-duo-posture='inner-landscape'][data-keyboard='open'] .omg-keybar--tablet-deck {
+  padding-bottom: 3px;
 }
 
 .omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck .omg-keybar__rows {
@@ -2898,10 +2926,13 @@
 }
 
 .omg-session[data-duo-posture='inner-landscape'] .omg-toolbar--dock-bottom {
-  padding: 2px calc(env(safe-area-inset-right, 0px) + 10px)
-    calc(min(env(safe-area-inset-bottom, 0px), 12px) + 2px)
+  padding: 2px calc(env(safe-area-inset-right, 0px) + 10px) 2px
     calc(env(safe-area-inset-left, 0px) + 10px);
   gap: 6px;
+}
+
+.omg-session[data-duo-posture='inner-landscape'][data-keyboard='closed'] .omg-toolbar--dock-bottom {
+  padding-bottom: calc(min(env(safe-area-inset-bottom, 0px), 12px) + 2px);
 }
 
 .omg-session[data-duo-posture='inner-landscape'] .omg-toolbar--dock-bottom .omg-tool {
@@ -2910,10 +2941,23 @@
   min-height: 36px;
   padding: 2px 6px;
   gap: 2px;
+}
+
+.omg-session[data-duo-posture='inner-landscape'] .omg-toolbar--dock-bottom .omg-tool__label {
   font-size: 10.5px;
 }
 
 .omg-session[data-duo-posture='inner-landscape'] .omg-toolbar--dock-bottom .omg-tool svg {
   width: 17px;
   height: 17px;
+}
+
+/* Compact deck height whenever a soft keyboard is open (placed after Duo rules so it wins). */
+.omg-session[data-keyboard='open'] .omg-keybar--tablet-deck {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.omg-session[data-keyboard='open'] .omg-keybar--tablet-deck .omg-key {
+  min-height: 34px;
 }

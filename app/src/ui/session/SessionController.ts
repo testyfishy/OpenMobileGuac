@@ -84,14 +84,12 @@ import { SafeDisplayAdapter, captureDisplayCanvas, type DisplayLike } from './di
 import { releaseCanvasElements } from '../sessions/CanvasHibernation.ts';
 import {
   applyViewportCommands,
-  clampToRemotePixel,
   createViewport,
   setAlignX,
   setAlignY,
   setFitAboveKeyboard,
   ensureVisible,
   isFlinging,
-  isOverContent,
   isZoomedIn,
   relayout,
   remoteToScreen,
@@ -337,7 +335,7 @@ export interface SessionInfo {
 const MATCH_SIZE_DEBOUNCE_MS = 400;
 
 /** The settings a connection is made with; a change means "Reconnect to apply". */
-function connectSettingsKey(s: ResolvedSessionSettings): string {
+export function connectSettingsKey(s: ResolvedSessionSettings): string {
   return [
     s.quality,
     s.audio === 'off' ? 'noaudio' : 'audio',
@@ -435,6 +433,8 @@ export class SessionController {
   private requested: (DisplayRequest & { audio: boolean; quality: Quality }) | null = null;
   /** The last `size` sent (connect or resize), to skip repeats. */
   private lastSentSize: { width: number; height: number } | null = null;
+  /** Available CSS size used for the last `size` request (for VNC jitter guard). */
+  private lastSentCssSize: { width: number; height: number } | null = null;
   /** (time, received bytes) samples for the data rate. */
   private rateSamples: { at: number; bytes: number }[] = [];
   /** Fields of an open `required` prompt. */
@@ -520,14 +520,21 @@ export class SessionController {
 
   // Redesign pillars: coalesced input/render loop, SyncGovernor, CursorClassifier, DamageTracker, Loupe, Echo
   private readonly coalescer = new InputCoalescer({ leadingEdge: true });
-  private readonly governor = new SyncGovernor();
+  // guacd sends server-side keepalive `nop` every 5,000 ms (and does NOT echo client `nop`).
+  // Require >12.5 s of complete inbound silence (>2.5x guacd keepalive) before flagging zombie.
+  private readonly governor = new SyncGovernor({
+    probeIdleThresholdMs: 6500,
+    probeResponseTimeoutMs: 6000,
+  });
   private readonly damageTracker = new DamageTracker();
   private readonly echo = new PredictiveEcho({ activationRttMs: 20 });
+  private passwordMode = false;
   private lastPublishedEchoText = '';
   private displayAdapter: SafeDisplayAdapter | null = null;
   private pendingSyncAck: (() => void) | null = null;
   private syncAckTimer: ReturnType<typeof setTimeout> | null = null;
-  private probeSentAt = 0;
+  private orientationTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly aliveTimers = new Set<ReturnType<typeof setInterval>>();
   private governorTimer: ReturnType<typeof setInterval> | null = null;
   private idleThumbHandle: number | ReturnType<typeof setTimeout> | null = null;
   private idleThumbIsIdle = false;
@@ -670,6 +677,7 @@ export class SessionController {
       prev.cursorClass === next.cursorClass &&
       prev.showTypePill === next.showTypePill &&
       prev.predictiveEchoText === next.predictiveEchoText &&
+      prev.dictationPreview === next.dictationPreview &&
       prev.loupeActive === next.loupeActive &&
       prev.frozenSnapshotUrl === next.frozenSnapshotUrl &&
       prev.hibernated === next.hibernated &&
@@ -723,6 +731,13 @@ export class SessionController {
     this.clearTimers();
     this.audio.unlisten();
     for (const c of this.cleanups.splice(0)) c();
+    for (const c of this.surfaceCleanups.splice(0)) c();
+    this.surface = null;
+    this.frozenSnapshotUrl = null;
+    this.dictationPreview = '';
+    this.els = null;
+    this.infoTunnel = null;
+    this.cursorCanvas = null;
     this.cursorImageEl = null;
     this.cursorFallbackEl = null;
     this.stageRect = null;
@@ -761,8 +776,9 @@ export class SessionController {
     this.hibernated = false;
     if (!this.disposed && this.machine.phase.kind === 'connected') {
       this.quietUntil = Date.now() + QUIET_RECONNECT_MS;
-      this.reconnect();
+      this.reconnect('Restoring live canvas after hibernation');
     } else {
+      this.frozenSnapshotUrl = null;
       this.publish();
     }
   }
@@ -776,7 +792,15 @@ export class SessionController {
 
   /** Hard-suppress or allow predictive echo (e.g. when a password field is focused). */
   setPasswordMode(enabled: boolean): void {
+    this.passwordMode = enabled;
     this.echo.setPasswordMode(enabled);
+    if (enabled && this.dictationPreview !== '') {
+      this.dictationPreview = '';
+      if (this.dictationClearTimer) {
+        clearTimeout(this.dictationClearTimer);
+        this.dictationClearTimer = null;
+      }
+    }
     this.publish();
   }
 
@@ -814,10 +838,23 @@ export class SessionController {
       this.exitPointerLock();
       if (this.flingFrame !== null) cancelAnimationFrame(this.flingFrame);
       this.flingFrame = null;
+      this.setGesturePacing(false);
+      if (this.renderFrame !== null) cancelAnimationFrame(this.renderFrame);
+      this.renderFrame = null;
+      this.renderViewportDirty = false;
+      this.renderCursorDirty = false;
+      this.renderLoupeDirty = false;
       if (this.tickTimer) clearTimeout(this.tickTimer);
       this.tickTimer = null;
       if (this.caretTimer) clearTimeout(this.caretTimer);
       this.caretTimer = null;
+      if (this.matchSizeTimer) clearTimeout(this.matchSizeTimer);
+      this.matchSizeTimer = null;
+      if (this.dictationBurstTimer) clearTimeout(this.dictationBurstTimer);
+      this.dictationBurstTimer = null;
+      if (this.dictationClearTimer) clearTimeout(this.dictationClearTimer);
+      this.dictationClearTimer = null;
+      this.dictationPreview = '';
     }
     this.active = active;
     this.audio.setActive(active);
@@ -917,28 +954,42 @@ export class SessionController {
     );
   }
 
-  /** "Reconnect to apply": a fresh connection with the current Quality settings. */
-  reconnect(): void {
+  /** Reconnect cleanly with a frozen last-frame overlay so the desktop never flashes black. */
+  reconnect(reason = 'Reconnecting to apply changed settings'): void {
     if (this.disposed) return;
     // Hold a frozen last-frame snapshot while reconnecting so the desktop never flashes black.
     const snap = this.captureSnapshotUrl(960, 0.72);
     if (snap) this.frozenSnapshotUrl = snap;
-    this.log('info', 'Reconnecting to apply changed settings');
+    this.log('info', reason);
     this.releaseInputs();
-    this.machine = { ...INITIAL_SESSION_MACHINE, everConnected: true };
+    this.machine = {
+      ...INITIAL_SESSION_MACHINE,
+      everConnected: true,
+      ...(this.machine.offline ? { offline: true } : {}),
+    };
     this.connect();
   }
 
   /** User pressed Retry. */
   retry(): void {
     if (this.disposed) return;
-    this.machine = INITIAL_SESSION_MACHINE;
+    this.frozenSnapshotUrl = null;
+    this.machine = {
+      ...INITIAL_SESSION_MACHINE,
+      ...(this.machine.offline ? { offline: true } : {}),
+    };
     this.connect();
   }
 
   /** User pressed Disconnect. */
   disconnect(): void {
     if (this.machine.phase.kind === 'connected') this.captureThumbnail();
+    this.frozenSnapshotUrl = null;
+    this.dictationPreview = '';
+    if (this.dictationBurstTimer) clearTimeout(this.dictationBurstTimer);
+    this.dictationBurstTimer = null;
+    if (this.dictationClearTimer) clearTimeout(this.dictationClearTimer);
+    this.dictationClearTimer = null;
     this.releaseInputs();
     this.dispatch({ type: 'user-disconnect' });
     this.teardownClient(true);
@@ -948,6 +999,9 @@ export class SessionController {
     const prev = this.machine.phase;
     this.machine = reduceSession(this.machine, e);
     const phase = this.machine.phase;
+    if (phase.kind === 'error' || phase.kind === 'disconnected') {
+      this.frozenSnapshotUrl = null;
+    }
     // A new phase object with the same meaning (the held connect after unlock, a network
     // event while reconnecting) is not logged again: it read as a second reconnect.
     if (phaseChanged(prev, phase)) this.logPhase(phase);
@@ -1192,7 +1246,9 @@ export class SessionController {
       const asked = fields.map((f) => f.name);
       const ask = () => {
         this.credentials = fields;
+        this.frozenSnapshotUrl = null;
         // Password/credential prompt is up: hard-suppress speculative local echo.
+        this.passwordMode = true;
         this.echo.setPasswordMode(true);
         this.publish();
       };
@@ -1233,10 +1289,6 @@ export class SessionController {
       this.pip?.displayChanged();
       if (!live()) return;
       this.stats.frames++;
-      if (this.frozenSnapshotUrl !== null) {
-        this.frozenSnapshotUrl = null;
-        this.publish();
-      }
       if (
         this.active &&
         this.machine.phase.kind === 'connected' &&
@@ -1287,9 +1339,15 @@ export class SessionController {
     this.displayAdapter?.dispose();
     this.displayAdapter = new SafeDisplayAdapter(display as unknown as DisplayLike, {
       earlySyncPipeline: true,
+      shouldEarlyAck: () => this.audio.streamCount() === 0,
       onFrameFlushed: (_timestamp, rects) => {
         if (!live()) return;
         const now = performance.now();
+        let dirty = false;
+        if (this.frozenSnapshotUrl !== null) {
+          this.frozenSnapshotUrl = null;
+          dirty = true;
+        }
         const follow = this.damageTracker.onFrameDamage(now, rects);
         const hasLocalized = follow.shouldFollow;
         this.echo.onSync(now, hasLocalized);
@@ -1304,7 +1362,10 @@ export class SessionController {
           }
         }
         if (this.loupeVisible) this.scheduleFrameCommit(false, false, true);
-        if (this.settings.predictiveEcho && this.echo.text !== this.lastPublishedEchoText) {
+        if (
+          dirty ||
+          (this.settings.predictiveEcho && this.echo.text !== this.lastPublishedEchoText)
+        ) {
           this.publish();
         }
       },
@@ -1351,15 +1412,15 @@ export class SessionController {
     this.setCursorImage(null, 0, 0);
 
     const avail = this.availableSize();
-    const size = this.displayRequest(
-      avail.width || window.innerWidth,
-      avail.height || window.innerHeight,
-    );
+    const cssW = avail.width || window.innerWidth;
+    const cssH = avail.height || window.innerHeight;
+    const size = this.displayRequest(cssW, cssH);
     const audio = requestsAudio(this.settings.quality, this.settings.audio);
     const fastCodecs = prefersFastCodecs(this.settings.quality);
     this.requested = { ...size, audio, quality: this.settings.quality };
     this.connectKey = connectSettingsKey(this.settings);
     this.lastSentSize = { width: size.width, height: size.height };
+    this.lastSentCssSize = { width: cssW, height: cssH };
     this.log(
       'info',
       `Requesting ${size.width}x${size.height} at ${size.dpi} DPI (quality ${this.settings.quality}, audio ${audio ? 'on' : 'off'}${fastCodecs ? ', fast JPEG/PNG' : ''})`,
@@ -1406,17 +1467,25 @@ export class SessionController {
     this.displayAdapter = null;
     this.clearSyncAckTimer();
     this.pendingSyncAck = null;
-    this.probeSentAt = 0;
     this.stopGovernorWatchdog();
     this.cancelIdleThumbnail();
+    if (this.dictationBurstTimer) clearTimeout(this.dictationBurstTimer);
+    this.dictationBurstTimer = null;
+    if (this.dictationClearTimer) clearTimeout(this.dictationClearTimer);
+    this.dictationClearTimer = null;
+    this.dictationPreview = '';
     this.coalescer.reset();
     this.governor.reset();
     this.damageTracker.reset();
     this.echo.reset();
+    this.passwordMode = false;
     this.showTypePill = false;
     this.loupeVisible = false;
+    this.cursorCanvas = null;
     const display = client.getDisplay();
     display.onstatistics = null;
+    display.onresize = null;
+    display.oncursor = null;
     display.statisticWindow = 0;
     this.transfers.detachClient();
     this.audio.reset();
@@ -1433,6 +1502,7 @@ export class SessionController {
       // ignore
     }
     if (tunnel) {
+      tunnel.oninstruction = null;
       tunnel.onstatechange = null;
       tunnel.onerror = null;
     }
@@ -1441,6 +1511,7 @@ export class SessionController {
   private onConnected(): void {
     // Sync the remote pointer with the model so the cursor overlay starts in a known place.
     this.lastMouse = null;
+    this.passwordMode = false;
     this.echo.setPasswordMode(false);
     this.scheduleFrameCommit(false, true, false);
     this.scheduleMatchSize();
@@ -1451,12 +1522,6 @@ export class SessionController {
     this.syncMicrophone();
     this.syncPip();
     this.stats.connectedAt = Date.now();
-    // Measure true wire RTT right after connect so SyncGovernor & PredictiveEcho have an
-    // accurate baseline immediately (crucial on bursty event-driven VNC sessions).
-    if (this.tunnel?.isConnected()) {
-      this.probeSentAt = performance.now();
-      this.tunnel.sendMessage('nop');
-    }
     // The first thumbnail comes from the timer below, not from the next `sync`.
     this.lastThumbAt = Date.now();
     if (this.thumbTimer) clearTimeout(this.thumbTimer);
@@ -1520,16 +1585,16 @@ export class SessionController {
         this.machine.phase.kind === 'connected' &&
         this.tunnel?.isConnected()
       ) {
-        this.probeSentAt = now;
+        // One-way Guacamole keep-alive to keep NAT/firewall mappings warm (never used as RTT).
         this.tunnel.sendMessage('nop');
       }
-      if (res.liveness === 'zombie' && this.machine.phase.kind === 'connected') {
-        this.log(
-          'warn',
-          'Proactive liveness probe timed out: zombie tunnel detected, reconnecting',
-        );
+      const tunnelName =
+        (this.tunnel as { constructor?: { name?: string } } | null)?.constructor?.name ?? '';
+      const isLocalDemo = /demo/i.test(tunnelName) || this.protocol === 'demo';
+      if (!isLocalDemo && res.liveness === 'zombie' && this.machine.phase.kind === 'connected') {
+        this.log('warn', 'Inbound keep-alive timed out: zombie tunnel detected, reconnecting');
         this.quietUntil = Date.now() + QUIET_RECONNECT_MS;
-        this.reconnect();
+        this.reconnect('Reconnecting after inbound keep-alive timeout');
       }
     }, 250);
   }
@@ -1584,6 +1649,7 @@ export class SessionController {
     const client = this.client;
     if (!client) return null;
     let src: HTMLCanvasElement | null = null;
+    let out: HTMLCanvasElement | null = null;
     let disposable = false;
     try {
       const display = client.getDisplay() as unknown as DisplayLike;
@@ -1592,7 +1658,7 @@ export class SessionController {
       src = captured.canvas;
       disposable = captured.disposable;
       const k = Math.min(1, maxWidth / src.width);
-      const out = document.createElement('canvas');
+      out = document.createElement('canvas');
       out.width = Math.max(1, Math.round(src.width * k));
       out.height = Math.max(1, Math.round(src.height * k));
       const ctx = out.getContext('2d');
@@ -1608,6 +1674,10 @@ export class SessionController {
       if (src && disposable) {
         src.width = 0;
         src.height = 0;
+      }
+      if (out) {
+        out.width = 0;
+        out.height = 0;
       }
     }
   }
@@ -1633,14 +1703,6 @@ export class SessionController {
           const nowPerf = performance.now();
           this.lastRxAt = Date.now();
           this.governor.onInboundActivity(nowPerf);
-          if (this.probeSentAt > 0) {
-            const probeRtt = nowPerf - this.probeSentAt;
-            this.probeSentAt = 0;
-            if (probeRtt >= 0 && probeRtt < 5000) {
-              const q = this.governor.onRttSample(probeRtt);
-              this.echo.setRtt(q.srttMs);
-            }
-          }
           stats.rxInstr++;
           stats.rxBytes += instructionLength(opcode, args);
         }
@@ -1739,12 +1801,16 @@ export class SessionController {
       this.dictationBurstTimer,
       this.dictationClearTimer,
       this.thumbTimer,
+      this.orientationTimer,
     ];
     for (const t of timers) if (t) clearTimeout(t);
     this.retryTimer = this.tickTimer = this.matchSizeTimer = this.caretTimer = null;
     this.dictationBurstTimer = this.dictationClearTimer = null;
     this.resumeTimer = null;
     this.thumbTimer = null;
+    this.orientationTimer = null;
+    for (const iv of this.aliveTimers) clearInterval(iv);
+    this.aliveTimers.clear();
     if (this.flingFrame !== null) cancelAnimationFrame(this.flingFrame);
     this.flingFrame = null;
     if (this.renderFrame !== null) cancelAnimationFrame(this.renderFrame);
@@ -2091,6 +2157,7 @@ export class SessionController {
         rootTop: rootRect.top,
         rootHeight: rootRect.height,
         root: rootOut,
+        dockHeight: this.keyBarHeight,
       });
       this.keyboardCover = s.keyboardCover;
       stageKeyboardInset = s.keyboardInset;
@@ -2099,9 +2166,9 @@ export class SessionController {
       this.keyboardCover = Math.max(0, out.keyboardInset - shrink);
     }
     const insets = this.readInsets();
-    // The key bar slot sits right above the keyboard; when the keyboard is hidden its
-    // measured height already includes the bottom safe-area padding (see the CSS).
-    const keyboardInset = stageKeyboardInset + this.keyBarHeight;
+    // In split layout, `splitKeyboard` already factored `dockHeight` against the stage bottom.
+    // Outside split layout, the key bar slot sits right above the keyboard.
+    const keyboardInset = split ? stageKeyboardInset : stageKeyboardInset + this.keyBarHeight;
     const prev = this.viewport;
     const screenChanged =
       Math.abs(prev.screen.width - out.screen.width) >= 0.5 ||
@@ -2236,17 +2303,21 @@ export class SessionController {
         // request (DPI, multiple of 4), so the two rarely match and would resize forever.
         const last = this.lastSentSize;
         if (last && last.width === size.width && last.height === size.height) return;
-        // On VNC, `SetDesktopSize` can stall servers with a full-screen keyframe reset: ignore
-        // minor chrome-only inset nudges (< 64 px) and only resize on real layout/rotation changes.
+        // On VNC, `SetDesktopSize` can trigger a full-screen keyframe reset: ignore tiny
+        // sub-12 CSS px chrome jitter, while always applying toolbar, immersive, and scaled
+        // layout changes cleanly.
+        const lastCss = this.lastSentCssSize;
         if (
           this.protocol === 'vnc' &&
           last &&
-          Math.abs(last.width - size.width) < 64 &&
-          Math.abs(last.height - size.height) < 64
+          lastCss &&
+          Math.abs(lastCss.width - width) < 12 &&
+          Math.abs(lastCss.height - height) < 12
         ) {
           return;
         }
         this.lastSentSize = { width: size.width, height: size.height };
+        this.lastSentCssSize = { width, height };
         client.sendSize(size.width, size.height);
       },
       Math.max(MATCH_SIZE_DEBOUNCE_MS, resizeDebounceMs(this.settings.quality)),
@@ -2746,12 +2817,15 @@ export class SessionController {
       const timer = setInterval(() => {
         if (this.disposed || Date.now() - since >= timeoutMs) {
           clearInterval(timer);
+          this.aliveTimers.delete(timer);
           resolve(false);
         } else if (alive()) {
           clearInterval(timer);
+          this.aliveTimers.delete(timer);
           resolve(true);
         }
       }, TUNNEL_ALIVE_POLL_MS);
+      this.aliveTimers.add(timer);
     });
   }
 
@@ -2894,6 +2968,11 @@ export class SessionController {
   private releaseInputs(): void {
     this.cancelCombo();
     this.swallowed.clear();
+    // Flush any pending coalesced pointer move before releasing keys/buttons so ordering never
+    // inverts on the wire.
+    const pendingMoves = this.coalescer.flushTick();
+    if (pendingMoves.length > 0) this.emitCoalesced(pendingMoves);
+    this.coalescer.reset();
     const client = this.client;
     const released: KeyEvent[] = [...this.hwOut(this.hw.releaseAll()), ...this.keys.releaseAll()];
     if (client) for (const e of released) client.sendKeyEvent(e.pressed ? 1 : 0, e.keysym);
@@ -2966,10 +3045,9 @@ export class SessionController {
     caretToEnd(field);
   }
 
-  private updateDictationPreview(raw: string): void {
-    const sentinel = this.sentinel();
-    const body = raw.startsWith(sentinel) ? raw.slice(sentinel.length) : raw;
-    const cleaned = body.replace(/\s+/gu, ' ').trim();
+  private updateDictationPreview(segment: string): void {
+    if (this.passwordMode || this.credentials !== null) return;
+    const cleaned = segment.replace(/\s+/gu, ' ').trim();
     const chars = [...cleaned];
     const next = chars.length > 56 ? `…${chars.slice(-55).join('')}` : cleaned;
     if (this.dictationClearTimer) clearTimeout(this.dictationClearTimer);
@@ -3003,10 +3081,16 @@ export class SessionController {
       keepContext,
       nonDestructive,
     });
+    // Guard against mid-buffer caret jumps inside the 2,048-char non-destructive buffer
+    // blasting hundreds of Backspaces into the remote app.
+    if (!composing && rawUpdate.backspaces > 64) {
+      this.resetField('caret');
+      return;
+    }
     const allowDoubleSpace =
       !composing &&
       !TERMINAL_PROTOCOLS.has(this.protocol) &&
-      !this.echo.suppressed &&
+      !this.passwordMode &&
       this.credentials === null;
     const update = this.doubleSpace.transform(rawUpdate, Date.now(), allowDoubleSpace);
     // The keyboard rewrote text already sent (a correction, a double-space full stop).
@@ -3248,33 +3332,6 @@ export class SessionController {
         return;
       }
       const pt = localPoint(e);
-      // Novel Direct-mode hover-on-touchdown: pre-position the remote cursor immediately on
-      // finger contact (~70-100 ms before finger-up tap) so the remote hover target is already
-      // under the pointer by the time the tap clicks.
-      if (
-        type === 'down' &&
-        kind === 'touch' &&
-        this.effectiveMode() === 'direct' &&
-        e.isPrimary &&
-        isOverContent(this.viewport, pt)
-      ) {
-        const remote = clampToRemotePixel(this.viewport, screenToRemote(this.viewport, pt));
-        const client = this.inputClient();
-        if (client) {
-          const out = this.coalescer.enqueueMouse(remote.x, remote.y, 0);
-          if (out.length > 0) this.emitCoalesced(out);
-          this.lastMouse = {
-            x: remote.x,
-            y: remote.y,
-            left: false,
-            middle: false,
-            right: false,
-            up: false,
-            down: false,
-          };
-          this.scheduleFrameCommit(false, true, false);
-        }
-      }
       this.handleGestures(this.recognizer.handle(toPointerInput(e, type, pt, kind)));
     };
     this.on(layer, 'pointerdown', pointerHandler('down'));
@@ -3360,18 +3417,36 @@ export class SessionController {
         if (inFirstWord(this.baseline, field.value)) this.typing.firstWord++;
       }
       const deltaLen = Math.abs(field.value.length - this.baseline.length);
+      const endsWithNewline = field.value.endsWith('\n') || field.value.endsWith('\r');
+      const isDictationInput = inputType === 'insertFromDictation';
       const isDictationBurst =
         !composing &&
+        !endsWithNewline &&
         this.settings.textInputMode === 'live' &&
-        (inputType === 'insertFromDictation' || isReplacement || deltaLen >= 4);
+        (isDictationInput || isReplacement || deltaLen >= 4);
       if (isDictationBurst) {
-        // Show the slim auto-hiding dictation capsule and coalesce rapid Apple Dictation
-        // word/punctuation revisions for 45 ms locally before emitting wire backspaces.
-        this.updateDictationPreview(field.value);
+        // Show the slim auto-hiding dictation capsule only for genuine dictation (never
+        // passwords/AutoFill) and coalesce rapid Apple Dictation word/punctuation revisions
+        // for 45 ms locally before emitting wire backspaces.
+        if (isDictationInput) {
+          const preview =
+            typeof ie.data === 'string' && ie.data.trim() !== ''
+              ? ie.data
+              : field.value.slice(Math.max(this.sentinel().length, this.baseline.length - 24));
+          this.updateDictationPreview(preview);
+        }
         if (this.dictationBurstTimer) clearTimeout(this.dictationBurstTimer);
         this.dictationBurstTimer = setTimeout(() => {
           this.dictationBurstTimer = null;
-          if (!this.disposed && !this.composing) this.processField(false);
+          if (
+            !this.disposed &&
+            this.active &&
+            !this.composing &&
+            !this.dialogOpen() &&
+            this.isConnected()
+          ) {
+            this.processField(false);
+          }
         }, 45);
         return;
       }
@@ -3516,7 +3591,11 @@ export class SessionController {
     this.onWindow('orientationchange', () => {
       // Some WebViews report the new size a little after the event.
       this.measure();
-      setTimeout(this.measure, 250);
+      if (this.orientationTimer) clearTimeout(this.orientationTimer);
+      this.orientationTimer = setTimeout(() => {
+        this.orientationTimer = null;
+        this.measure();
+      }, 250);
     });
     const vv = window.visualViewport;
     if (vv) {
@@ -3649,10 +3728,17 @@ export class SessionController {
    * display. Its gestures always drive the pointer like a trackpad.
    */
   setTrackpadSurface(el: HTMLElement | null): void {
+    const splitToggled = (this.surface !== null) !== (el !== null);
     for (const c of this.surfaceCleanups.splice(0)) c();
     this.handleGestures(this.surfaceRecognizer.reset(performance.now()), true);
     this.surface = el;
     this.surfaceRect = null;
+    if (splitToggled) {
+      // Split layout changes `.omg-stage`'s height even while the soft keyboard is open at
+      // the same width: drop cached `stable` so `computeLayout` re-learns the new stage height.
+      this.stable = null;
+      this.measure();
+    }
     this.updateCursor();
     if (!el) return;
     const refreshSurfaceRect = () => {

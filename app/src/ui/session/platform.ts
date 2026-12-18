@@ -128,12 +128,12 @@ function readKeyboardFloating(): boolean {
 }
 
 function parseDuoScreen(raw: unknown): DuoScreenKind {
-  return raw === 'outer' || raw === 'inner' ? raw : 'none';
+  return raw === 'outer' || raw === 'inner' || raw === 'none' ? raw : 'unknown';
 }
 
-/** Read the native iPhone Duo display state published by `SceneDelegate` (web: `'none'`). */
+/** Read the native iPhone Duo display state published by `SceneDelegate` (web: `'unknown'`). */
 export function readNativeDuoScreen(): DuoScreenKind {
-  if (typeof window === 'undefined') return 'none';
+  if (typeof window === 'undefined') return 'unknown';
   return parseDuoScreen((window as { __omgDuoScreen?: unknown }).__omgDuoScreen);
 }
 
@@ -152,6 +152,8 @@ export function onNativeDuoScreenChange(cb: (screen: DuoScreenKind) => void): Di
   };
 }
 
+let noKeyboardResizeHolders = 0;
+
 /**
  * Switch Capacitor's iOS keyboard WebView resize policy (`'none'` during an active session so
  * `Keyboard.m`'s delayed `ResizeNative` frame shrink and Stage Manager offset cannot fight the
@@ -162,6 +164,25 @@ export function setNativeKeyboardResizeMode(mode: 'none' | 'native'): void {
   Keyboard.setResizeMode({
     mode: mode === 'none' ? KeyboardResize.None : KeyboardResize.Native,
   }).catch(() => undefined);
+}
+
+/**
+ * Ref-counted holder for `KeyboardResize.None` tied to active session visibility: switching
+ * between multiple mounted sessions never clobbers another active session, and minimizing all
+ * sessions restores `KeyboardResize.Native` for app-shell forms immediately.
+ */
+export function acquireNoKeyboardResize(): Disposable {
+  let released = false;
+  if (noKeyboardResizeHolders === 0) setNativeKeyboardResizeMode('none');
+  noKeyboardResizeHolders++;
+  return {
+    dispose() {
+      if (released) return;
+      released = true;
+      noKeyboardResizeHolders = Math.max(0, noKeyboardResizeHolders - 1);
+      if (noKeyboardResizeHolders === 0) setNativeKeyboardResizeMode('native');
+    },
+  };
 }
 
 /** Native keyboard show/hide with height (CSS px), phase (`will` | `did`), and iPad floating flag. */

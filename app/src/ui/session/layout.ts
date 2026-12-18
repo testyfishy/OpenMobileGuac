@@ -80,15 +80,16 @@ export interface SplitKeyboardInput {
   readonly rootHeight: number;
   /** `computeLayout` for the container. */
   readonly root: LayoutOutput;
+  /** Height of bottom dock / key bar riding above the keyboard (CSS px). */
+  readonly dockHeight?: number;
 }
 
 /**
- * Split layout: the stage is only the upper part of the session, so the keyboard is measured
- * against the whole container and only the part that hides the stage is the viewport's inset.
- * `keyboardCover`: how much of the container's bottom the keyboard covers (what the dock and
- * sheets sit above). `keyboardInset`: the stage's stable height minus what is still visible
- * of it (the stage may itself have shrunk, or end above the keyboard). With the stage equal
- * to the container this gives the same answer as the full-screen layout. Pure.
+ * Split layout: the stage is only the upper part of the session, so the keyboard (plus any
+ * bottom dock riding above it) is measured against the whole container and only the part that
+ * hides the stage is the viewport's inset. `keyboardCover`: how much of the container's bottom
+ * the keyboard covers (what the dock and sheets sit above). `keyboardInset`: the stage's
+ * stable height minus what is still visible of it. Pure.
  */
 export function splitKeyboard(i: SplitKeyboardInput): {
   keyboardCover: number;
@@ -96,8 +97,9 @@ export function splitKeyboard(i: SplitKeyboardInput): {
 } {
   const rootShrink = i.root.screen.height - nn(i.rootHeight);
   const keyboardCover = Math.max(0, i.root.keyboardInset - rootShrink);
-  const keyboardTop = i.rootTop + nn(i.rootHeight) - keyboardCover;
-  const visibleBottom = Math.min(i.stageTop + nn(i.stageHeight), keyboardTop);
+  const dockH = nn(i.dockHeight ?? 0);
+  const coveredTop = i.rootTop + nn(i.rootHeight) - keyboardCover - dockH;
+  const visibleBottom = Math.min(i.stageTop + nn(i.stageHeight), coveredTop);
   const stable = i.stage.screen.height;
   const keyboardInset = Math.min(stable, Math.max(0, i.stageTop + stable - visibleBottom));
   return { keyboardCover, keyboardInset };

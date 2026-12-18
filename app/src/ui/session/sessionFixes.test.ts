@@ -206,6 +206,33 @@ describe('splitKeyboard', () => {
     });
     expect(s.keyboardCover).toBe(300);
     expect(s.keyboardInset).toBe(0);
+
+    // When bottom dock riding above the keyboard reaches into the upper stage (e.g. Duo Inner
+    // Portrait with Keys / TextInputBar open), `splitKeyboard` exposes the covered strip so it
+    // can be panned into view.
+    const withDock = splitKeyboard({
+      stageTop: 0,
+      stageHeight: 409,
+      stage: computeLayout({
+        measured: { width: 626, height: 409 },
+        stable: null,
+        keyboardOpen: true,
+        nativeKeyboardHeight: 330,
+        visualViewportInset: 0,
+      }),
+      rootTop: 0,
+      rootHeight: 890,
+      root: computeLayout({
+        measured: { width: 626, height: 890 },
+        stable: null,
+        keyboardOpen: true,
+        nativeKeyboardHeight: 330,
+        visualViewportInset: 0,
+      }),
+      dockHeight: 195,
+    });
+    expect(withDock.keyboardCover).toBe(330);
+    expect(withDock.keyboardInset).toBe(44);
   });
 });
 
@@ -296,14 +323,19 @@ describe('resolveNativeKeyboard (iPadOS Stage Manager, floating & hardware keybo
 });
 
 describe('low-latency InputCoalescer leadingEdge & SafeDisplayAdapter earlySyncPipeline', () => {
-  it('emits the first pointer move immediately (0 ms) and coalesces intra-frame moves until tick', () => {
+  it('emits the first pointer move from idle at 0 ms and caps continuous motion at 1 packet per VSync', () => {
     const c = new InputCoalescer({ leadingEdge: true });
     expect(c.enqueueMouse(10, 20, 0)).toEqual([{ opcode: 'mouse', x: 10, y: 20, buttonMask: 0 }]);
     // Subsequent moves within the same frame coalesce instead of flooding the wire
     expect(c.enqueueMouse(12, 22, 0)).toEqual([]);
     expect(c.enqueueMouse(15, 25, 0)).toEqual([]);
+    // Tick emits the coalesced move (1 packet for this VSync)
     expect(c.flushTick()).toEqual([{ opcode: 'mouse', x: 15, y: 25, buttonMask: 0 }]);
-    // After flushTick, the next move again fires immediately on the leading edge
+    // Continuous motion stays capped at 1 packet per VSync (waits for next tick)
+    expect(c.enqueueMouse(22, 32, 0)).toEqual([]);
+    expect(c.flushTick()).toEqual([{ opcode: 'mouse', x: 22, y: 32, buttonMask: 0 }]);
+    // After an idle tick, the next move from rest again fires immediately on the leading edge
+    expect(c.flushTick()).toEqual([]);
     expect(c.enqueueMouse(30, 40, 0)).toEqual([{ opcode: 'mouse', x: 30, y: 40, buttonMask: 0 }]);
   });
 
@@ -355,6 +387,48 @@ describe('low-latency InputCoalescer leadingEdge & SafeDisplayAdapter earlySyncP
     expect(flushed).toEqual([1001]);
     expect(acks).toEqual([1001]);
     expect(cbCount).toBe(1);
+    adapter.dispose();
+  });
+
+  it('pauses early-sync pipelining when shouldEarlyAck returns false (e.g. active audio)', async () => {
+    const acks: number[] = [];
+    const pendingResolvers: Array<() => void> = [];
+    const layer = { width: 100, height: 100, x: 0, y: 0 };
+    const display: DisplayLike = {
+      getDefaultLayer: () => layer,
+      getWidth: () => 100,
+      getHeight: () => 100,
+      flatten: () => ({}) as HTMLCanvasElement,
+      drawStream: () => undefined,
+      drawBlob: () => undefined,
+      draw: () => undefined,
+      drawImage: () => undefined,
+      flush: (cb) => cb?.(),
+      cancel: () => undefined,
+    };
+    const adapter = new SafeDisplayAdapter(display, {
+      earlySyncPipeline: true,
+      shouldEarlyAck: () => false,
+      imageDecoderCtor: null,
+      createImageBitmapFn: () =>
+        new Promise((resolve) => {
+          pendingResolvers.push(() => resolve({ width: 10, height: 10, close: () => undefined }));
+        }),
+      onSyncReady: (sendAck, ts) => {
+        acks.push(ts);
+        sendAck();
+      },
+    });
+    const stream: StreamLike = { onblob: null, onend: null };
+    display.drawStream(layer, 0, 0, stream, 'image/jpeg');
+    display.flush(() => undefined, 2002, 1);
+    stream.onblob?.('AAAA');
+    stream.onend?.();
+    // Paused for audio sync -> must NOT early-ACK before decode completes
+    expect(acks).toEqual([]);
+    pendingResolvers.shift()?.();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(acks).toEqual([2002]);
     adapter.dispose();
   });
 });

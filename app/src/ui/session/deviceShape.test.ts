@@ -248,6 +248,25 @@ describe('classifyFormFactor & duoPostureOf (iPhone Duo outer vs inner)', () => 
     // Alternate 1878x2670 @3x inner display spec (626x890 pt).
     expect(classifyFormFactor({ width: 626, height: 890 })).toBe('duo-inner');
     expect(classifyFormFactor({ width: 890, height: 626 })).toBe('duo-inner');
+    // iOS Display Zoom ("Larger Text", ~0.85x points) keeps outer and inner cleanly separated.
+    expect(classifyFormFactor({ width: 397, height: 578 })).toBe('duo-outer');
+    expect(classifyFormFactor({ width: 532, height: 757 })).toBe('duo-inner');
+    expect(classifyFormFactor({ width: 757, height: 532 })).toBe('duo-inner');
+  });
+
+  it('never misclassifies iPad 50/50 Split View or Stage Manager windows as iPhone Duo', () => {
+    const ipad13 = { width: 1366, height: 1024 };
+    const ipad11 = { width: 1180, height: 820 };
+    const ipadMini = { width: 1133, height: 744 };
+    // Native iOS confirms non-Duo ('none') -> never applies Duo geometry heuristics.
+    expect(classifyFormFactor({ width: 678, height: 1024 }, 'none')).toBe('tablet');
+    expect(classifyFormFactor({ width: 585, height: 820 }, 'none')).toBe('tablet');
+    expect(classifyFormFactor({ width: 680, height: 480 }, 'none')).toBe('phone');
+    // Even before native bridge initializes ('unknown'), physical tablet screenSize blocks Duo.
+    expect(classifyFormFactor({ width: 678, height: 1024 }, 'unknown', ipad13)).toBe('tablet');
+    expect(classifyFormFactor({ width: 585, height: 820 }, 'unknown', ipad11)).toBe('tablet');
+    expect(classifyFormFactor({ width: 561, height: 744 }, 'unknown', ipadMini)).toBe('tablet');
+    expect(classifyFormFactor({ width: 680, height: 480 }, 'unknown', ipad13)).toBe('phone');
   });
 
   it('never misclassifies standard tall iPhones, iPads, or narrow iPad Split View panes as Duo', () => {

@@ -51,6 +51,7 @@ import { ShareSheet, type SessionSharing } from './ShareSheet.tsx';
 import { SheetBackContext, SheetSwipeContext } from './sheetBack.ts';
 import { nextColorScheme, parseFontSize, stepFontSize } from '../../session/terminalFont.ts';
 import {
+  acquireNoKeyboardResize,
   enterImmersive,
   keepScreenAwake,
   nativeHideKeyboard,
@@ -63,13 +64,13 @@ import {
   readDeviceClipboard,
   readFold,
   readNativeDuoScreen,
-  setNativeKeyboardResizeMode,
   writeDeviceClipboard,
   type FoldInfo,
   type KeepAwakeState,
 } from './platform.ts';
 import {
   SessionController,
+  connectSettingsKey,
   type CredentialMemory,
   type SessionLogLevel,
 } from './SessionController.ts';
@@ -438,7 +439,11 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       tb?.classList.contains(`omg-toolbar--${s}`),
     );
     if (tb && docked) {
-      const r = dockReserve(docked, { width: tb.offsetWidth, height: tb.offsetHeight });
+      const initialEl = docked === 'dock-bottom' ? (dockRef.current ?? tb) : tb;
+      const r = dockReserve(docked, {
+        width: initialEl.offsetWidth,
+        height: initialEl.offsetHeight,
+      });
       const splitOn = rootRef.current?.dataset['split'] === 'on';
       controller.setReservedInsets(splitOn ? { ...r, bottom: 0 } : r);
     }
@@ -461,7 +466,6 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       hibernate: () => controller.hibernateCanvas(),
       restore: () => controller.restoreCanvas(),
     });
-    setNativeKeyboardResizeMode('none');
     const kb = onNativeKeyboard((open, height, phase, floating) => {
       // Only let active-window docked keyboard events guard window-shape classification;
       // background Stage Manager scenes and floating iPad keyboards are ignored.
@@ -469,7 +473,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         typeof document === 'undefined' ||
         (document.visibilityState !== 'hidden' &&
           (typeof document.hasFocus !== 'function' || document.hasFocus()));
-      nativeKeyboardRef.current = open && focused && !floating && height >= 120;
+      nativeKeyboardRef.current = open && focused && !floating && (height === 0 || height >= 120);
       controller.setNativeKeyboard(open, height, phase, floating);
     });
     const clearNativeKb = () => {
@@ -479,7 +483,6 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     window.addEventListener('blur', clearNativeKb);
     return () => {
       window.removeEventListener('blur', clearNativeKb);
-      setNativeKeyboardResizeMode('native');
       unregHibernation?.();
       kb.dispose();
       controller.detach();
@@ -500,6 +503,13 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   useEffect(() => {
     controller.setActive(active);
   }, [controller, active]);
+  // Ref-counted iOS `KeyboardResize.None` tied to active visibility: switching between
+  // multiple sessions never clobbers another active session, and minimizing restores `Native`.
+  useEffect(() => {
+    if (!active) return;
+    const sub = acquireNoKeyboardResize();
+    return () => sub.dispose();
+  }, [active]);
 
   // ---- Audio (AUD-1)
   useEffect(() => {
@@ -531,6 +541,8 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
 
   // ---- Window shape & iPhone Duo display posture
   const keyboardActive = snap.keyboardActive;
+  // Any soft keyboard covering the viewport (hidden field OR TextInputBar / sheet inputs).
+  const softKeyboardVisible = keyboardActive || snap.keyboardCover > 0;
   const [nativeDuo, setNativeDuo] = useState<DuoScreenKind>(() => readNativeDuoScreen());
   useEffect(() => {
     const sub = onNativeDuoScreenChange((next) =>
@@ -544,11 +556,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   // (a rotation or a fold) applies at once (classifyWindow).
   const [shape, setShape] = useState<WindowShape>(() => shapeOf(readWindowSize()));
   const [stableSize, setStableSize] = useState(() => readWindowSize());
-  const [multiWindow, setMultiWindow] = useState<boolean>(() =>
-    typeof screen !== 'undefined'
-      ? isMultiWindow(readWindowSize(), { width: screen.width, height: screen.height })
-      : false,
-  );
+  const stableSizeRef = useRef(stableSize);
   const shapeRef = useRef<WindowShape>(shape);
   const seenSizes = useRef(new Map<number, { width: number; height: number }>());
   const [cutout, setCutout] = useState<CutoutSide>(() => readCutout(null));
@@ -558,6 +566,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   useEffect(() => {
     fieldKeyboardRef.current = keyboardActive;
   }, [keyboardActive]);
+  const readWindowRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     const read = () => {
       const size = readWindowSize();
@@ -571,31 +580,33 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         screenShortSide:
           typeof screen !== 'undefined' ? Math.min(screen.width, screen.height) : undefined,
       });
+      const updateStable = (s: { width: number; height: number }) => {
+        if (stableSizeRef.current.width === s.width && stableSizeRef.current.height === s.height) {
+          return;
+        }
+        stableSizeRef.current = s;
+        setStableSize(s);
+      };
       if (remember) {
         seenSizes.current.set(Math.round(size.width), size);
-        setStableSize((prev) =>
-          prev.width === size.width && prev.height === size.height ? prev : size,
-        );
+        updateStable(size);
       } else {
         const remembered = seenSizes.current.get(Math.round(size.width));
         if (remembered) {
-          setStableSize((prev) =>
-            prev.width === remembered.width && prev.height === remembered.height
-              ? prev
-              : remembered,
-          );
+          updateStable(remembered);
+        } else if (Math.abs(size.width - stableSizeRef.current.width) >= 1) {
+          // Fold/unfold or Stage Manager drag to an unseen width while keyboard is open:
+          // accept current size immediately so `stableSize` never gets permanently stale.
+          updateStable(size);
         }
       }
       if (!sameShape(next, shapeRef.current)) {
         shapeRef.current = next;
         setShape(next);
       }
-      if (typeof screen !== 'undefined') {
-        const mw = isMultiWindow(size, { width: screen.width, height: screen.height });
-        setMultiWindow((prev) => (prev === mw ? prev : mw));
-      }
       setCutout(readCutout(probeRef.current));
     };
+    readWindowRef.current = read;
     let later: ReturnType<typeof setTimeout> | null = null;
     const rotated = () => {
       read();
@@ -612,13 +623,21 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     const so = typeof screen !== 'undefined' ? screen.orientation : undefined;
     so?.addEventListener?.('change', rotated);
     return () => {
+      readWindowRef.current = null;
       if (later !== null) clearTimeout(later);
       window.removeEventListener('resize', read);
       window.removeEventListener('orientationchange', rotated);
       so?.removeEventListener?.('change', rotated);
     };
   }, []);
-  const formFactor = classifyFormFactor(stableSize, nativeDuo);
+  // On `KeyboardResize.None` WebViews, closing the keyboard does not fire `resize`: re-read
+  // once the keyboard closes so any fold/unfold/resize that happened while typing settles.
+  useEffect(() => {
+    if (!softKeyboardVisible) readWindowRef.current?.();
+  }, [softKeyboardVisible]);
+  const screenSize =
+    typeof screen !== 'undefined' ? { width: screen.width, height: screen.height } : null;
+  const formFactor = classifyFormFactor(stableSize, nativeDuo, screenSize);
   // iPhone Duo outer cover screen is portrait-only (enforced natively in SceneDelegate + here).
   const landscape = formFactor === 'duo-outer' ? false : shape.landscape;
   const duoPosture = duoPostureOf(formFactor, landscape);
@@ -626,7 +645,9 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const duoInner = formFactor === 'duo-inner';
   const duoInnerPortrait = duoPosture === 'inner-portrait';
   const phone = duoOuter ? true : duoInner ? false : shape.compact;
-  const effectiveMultiWindow = formFactor === 'tablet' && multiWindow;
+  // Compute multi-window from `stableSize` (never keyboard-shrunk `size`) and keep it active
+  // for all non-Duo iPad Split View / Stage Manager panes (including narrow 1/3 Split View).
+  const effectiveMultiWindow = !duoOuter && !duoInner && isMultiWindow(stableSize, screenSize);
 
   // ---- Split layout (DSP-8): display above, trackpad surface + key bar below
   const [fold, setFold] = useState<FoldInfo>(() => readFold());
@@ -639,8 +660,10 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   }, []);
   // iPhone Duo unfolded portrait automatically pairs the top-half full-width desktop with
   // a dedicated lower precision trackpad surface (user can still turn Split off in More).
+  // Duo outer cover screen stays single-pane even if Split was toggled on while unfolded.
   const autoSplit = fold.horizontalFold || duoInnerPortrait;
-  const split = settings.splitLayout === 'on' || (settings.splitLayout === 'auto' && autoSplit);
+  const split =
+    !duoOuter && (settings.splitLayout === 'on' || (settings.splitLayout === 'auto' && autoSplit));
   useEffect(() => {
     controller.setTrackpadSurface(split ? surfaceRef.current : null);
     return () => controller.setTrackpadSurface(null);
@@ -669,7 +692,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   //   the top-anchored desktop (unless a hardware keyboard is active or user collapsed it).
   // - Non-Duo split foldables: keep the bar beneath the trackpad.
   const autoKeyBar = tabletRails
-    ? !keyboardActive && !snap.hardwareKeyboard
+    ? !softKeyboardVisible && !snap.hardwareKeyboard
     : duoOuter
       ? !snap.hardwareKeyboard
       : keyboardActive;
@@ -699,12 +722,13 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   }, [controller, tabletRails, duoOuter, phone, split, settings.tabletKeyboardLayout]);
   const [reserve, setReserve] = useState<Edges>(NO_EDGES);
   useEffect(() => {
-    // When the multi-row tablet/Duo deck or Duo outer quick-action strip is shown above a
-    // bottom-docked toolbar, reserve the entire bottom dock height so the top-aligned desktop
-    // (or lower trackpad) never goes behind the keys.
-    const measureEl =
-      dockBottom && dockDeckShown ? (dockRef.current ?? toolbarRef.current) : toolbarRef.current;
-    if (!docked || !measureEl || !active) {
+    // Reserve edge space for a docked toolbar, and whenever a persistent bottom key deck or
+    // Duo outer strip is shown (even when the toolbar itself is floating/top/side) so the
+    // desktop or lower trackpad never slides behind the keys.
+    const tbEl = docked ? toolbarRef.current : null;
+    const dockEl = dockBottom && dockDeckShown ? (dockRef.current ?? tbEl) : tbEl;
+    const extraKeyEl = !dockBottom && dockDeckShown && !split ? keyBarRef.current : null;
+    if ((!dockEl && !extraKeyEl) || !active) {
       setReserve((r) => (sameEdges(r, NO_EDGES) ? r : NO_EDGES));
       return;
     }
@@ -712,14 +736,18 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       // Docked at the bottom on standard phones, the dock rides above the keyboard and drops
       // its safe-area padding: keep the keyboard-closed reserve so the desktop does not rescale.
       // On tablets and iPhone Duo, track the live dock height so there is zero dead gap.
-      const next = dockReserve(toolbarStyle, {
-        width: measureEl.offsetWidth,
-        height: measureEl.offsetHeight,
-      });
+      const base = dockEl
+        ? dockReserve(toolbarStyle, {
+            width: dockEl.offsetWidth,
+            height: dockEl.offsetHeight,
+          })
+        : NO_EDGES;
+      const extraBottom = extraKeyEl ? Math.max(0, Math.round(extraKeyEl.offsetHeight)) : 0;
+      const next = extraBottom > 0 ? { ...base, bottom: Math.max(base.bottom, extraBottom) } : base;
       setReserve((r) => {
         const keepBottom =
           dockBottom &&
-          keyboardActive &&
+          softKeyboardVisible &&
           !tabletRails &&
           !duoOuter &&
           r.bottom > 0 &&
@@ -728,7 +756,8 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       });
     };
     const ro = new ResizeObserver(report);
-    ro.observe(measureEl);
+    if (dockEl) ro.observe(dockEl);
+    if (extraKeyEl && extraKeyEl !== dockEl) ro.observe(extraKeyEl);
     report();
     return () => ro.disconnect();
   }, [
@@ -736,10 +765,11 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     dockBottom,
     toolbarStyle,
     active,
-    keyboardActive,
+    softKeyboardVisible,
     dockDeckShown,
     tabletRails,
     duoOuter,
+    split,
   ]);
   // ---- Key column (landscape phones): the key bar at a side, in the spare width. Its space
   // is reserved like a side toolbar's (added to it when both share a side), so the desktop is
@@ -810,12 +840,12 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   }, [controller, totalReserve, split]);
 
   // ---- Key bar height: part of the keyboard inset (the view pans above it; no rescale).
-  // Docked at the bottom, the whole dock (key bar + toolbar) rides above the keyboard. A key
-  // column is outside the slot, so only the text bar (if shown) counts here.
+  // Docked at the bottom, the whole dock (key bar + toolbar) rides above the keyboard —
+  // including in split mode so `splitKeyboard` knows when keyboard + dock reaches `.omg-stage`.
   useEffect(() => {
     const el = dockBottom ? dockRef.current : keyBarRef.current;
     if (!el) return;
-    const report = () => controller.setKeyBarHeight(split ? 0 : el.offsetHeight);
+    const report = () => controller.setKeyBarHeight(el.offsetHeight);
     const ro = new ResizeObserver(report);
     ro.observe(el);
     report();
@@ -936,13 +966,26 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   };
 
   const switchPerformanceMode = (mode: 'speed' | 'quality') => {
+    const isSpeedNow = settings.quality === 'fast' || settings.quality === 'low';
+    const alreadySelected = mode === 'speed' ? isSpeedNow : !isSpeedNow;
+    if (alreadySelected) return;
     const patch: Partial<SessionSettings> =
-      mode === 'speed' ? { quality: 'fast', tapDrag: false } : { quality: 'best' };
-    const changed = settings.quality !== patch.quality || (mode === 'speed' && settings.tapDrag);
+      mode === 'speed' ? { quality: 'fast' } : { quality: 'best' };
+    const nextSettings = { ...settings, ...patch };
+    const needsReconnect = connectSettingsKey(settings) !== connectSettingsKey(nextSettings);
     onSettingsChange(patch);
-    controller.updateSettings({ ...settings, ...patch });
-    if (changed && controller.isConnected()) {
-      controller.reconnect();
+    controller.updateSettings(nextSettings);
+    const activePhase =
+      snap.phase.kind === 'connected' ||
+      snap.phase.kind === 'connecting' ||
+      snap.phase.kind === 'reconnecting';
+    if (needsReconnect && activePhase && !isDemo) {
+      setMenu(null);
+      controller.reconnect(
+        mode === 'speed'
+          ? 'Reconnecting in Speed mode (low latency)'
+          : 'Reconnecting in Quality mode (sharp display)',
+      );
     }
     showToast(mode === 'speed' ? t.toasts.modeSpeed : t.toasts.modeQuality);
   };
@@ -1172,7 +1215,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     ? {
         onSwipeDown: () => {
           if (keyboardActive) toggleKeyboard();
-          else if (!split) setKeyBarMode('hidden');
+          else if (!splitFixedBar) setKeyBarMode('hidden');
         },
       }
     : {};
@@ -1234,7 +1277,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         className="omg-session"
         style={rootStyle}
         data-pointer-mode={effectiveMode}
-        data-keyboard={snap.keyboardActive ? 'open' : 'closed'}
+        data-keyboard={softKeyboardVisible ? 'open' : 'closed'}
         data-split={split ? 'on' : 'off'}
         data-immersive={settings.immersive ? 'on' : 'off'}
         data-toolbar={toolbarStyle}

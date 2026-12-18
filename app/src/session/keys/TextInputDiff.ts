@@ -90,9 +90,9 @@ export interface TextInputOptions {
 const CONTEXT_TAIL = 24;
 /** Generous rolling cap for dictation-safe non-destructive buffering before trimming. */
 const NON_DESTRUCTIVE_MAX_LENGTH = 2048;
-/** Max gap (ms) between two single spaces after a word char to emit `. `. */
+/** Max gap (ms) between two single spaces after a letter to emit `. `. */
 export const DOUBLE_SPACE_WINDOW_MS = 420;
-const WORD_CHAR = /[\p{L}\p{N}]/u;
+const WORD_CHAR = /\p{L}/u;
 
 /** The last whole words of `body` (at most `CONTEXT_TAIL` code points). */
 function contextTail(body: string): string {
@@ -226,7 +226,15 @@ export class DoubleSpacePunctuator {
       ) {
         this.lastSpaceAtMs = null;
         this.lastWasWordChar = false;
-        return { ...update, backspaces: 1, text: '. ' };
+        const rewrote = update.baseline.endsWith('  ');
+        const nextBaseline = rewrote ? `${update.baseline.slice(0, -2)}. ` : update.baseline;
+        return {
+          ...update,
+          backspaces: 1,
+          text: '. ',
+          baseline: nextBaseline,
+          reset: update.reset || rewrote,
+        };
       }
       if (this.lastWasWordChar) {
         this.lastSpaceAtMs = nowMs;

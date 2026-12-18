@@ -122,8 +122,12 @@ export class InputCoalescer {
 
   /** Called once per VSync / animation frame tick to flush any coalesced move. */
   flushTick(): CoalescedInstruction[] {
-    this.sentMoveThisTick = false;
-    return this.flushPendingMove();
+    const out = this.flushPendingMove();
+    // If this tick emitted a coalesced move, keep `sentMoveThisTick = true` so continuous
+    // high-rate motion stays capped at 1 packet per VSync instead of 2x; an idle tick
+    // clears the flag so the next move from rest fires at 0 ms on the leading edge.
+    this.sentMoveThisTick = out.length > 0;
+    return out;
   }
 
   /** Clears deduplication and pending move state (e.g. on reconnect or mode change). */

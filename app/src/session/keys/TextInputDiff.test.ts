@@ -459,7 +459,20 @@ describe('nonDestructive dictation buffer and DoubleSpacePunctuator', () => {
       200 + DOUBLE_SPACE_WINDOW_MS - 50,
       true,
     );
-    expect(u3).toMatchObject({ backspaces: 1, text: '. ' });
+    // Keeps baseline & textarea synchronized with '. ' (not '  ')
+    expect(u3).toMatchObject({ backspaces: 1, text: '. ', baseline: 'hello. ', reset: true });
+  });
+
+  it('does not punctuate after digits (e.g. numbers/IPs/tables)', () => {
+    const p = new DoubleSpacePunctuator();
+    p.transform({ backspaces: 0, text: '1', baseline: '1', reset: false }, 100, true);
+    p.transform({ backspaces: 0, text: ' ', baseline: '1 ', reset: false }, 150, true);
+    const numSpace = p.transform(
+      { backspaces: 0, text: ' ', baseline: '1  ', reset: false },
+      200,
+      true,
+    );
+    expect(numSpace).toMatchObject({ backspaces: 0, text: ' ', baseline: '1  ', reset: false });
   });
 
   it('does not punctuate after slow spaces, punctuation, or when disabled (terminals/passwords)', () => {
