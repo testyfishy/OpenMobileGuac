@@ -189,6 +189,30 @@ export function duoPostureOf(formFactor: DisplayFormFactor, landscape: boolean):
   return 'none';
 }
 
+/** Which edge holds Apple's iPhone Duo side system/navigation column (AMOLED rail). */
+export type DuoRailSide = 'none' | 'left' | 'right';
+
+/** Minimum asymmetric side safe-area inset (CSS px) indicating Duo's system interaction column. */
+export const DUO_RAIL_MIN_INSET = 40;
+
+/**
+ * Identify the iPhone Duo side system column from raw `env(safe-area-inset-left/right)` values.
+ * Only activates on Duo form factors with a wide asymmetric side inset (e.g. ~86 pt right clock /
+ * Live Activity / navigation column), never on regular iPhones or iPads. Pure.
+ */
+export function duoSystemRailSide(
+  formFactor: DisplayFormFactor,
+  insets: { readonly left: number; readonly right: number } | null,
+): DuoRailSide {
+  if (formFactor !== 'duo-outer' && formFactor !== 'duo-inner') return 'none';
+  if (!insets) return 'none';
+  const left = ok(insets.left) ? insets.left : 0;
+  const right = ok(insets.right) ? insets.right : 0;
+  if (right >= DUO_RAIL_MIN_INSET && right >= left + 16) return 'right';
+  if (left >= DUO_RAIL_MIN_INSET && left >= right + 16) return 'left';
+  return 'none';
+}
+
 /**
  * True when the app window is noticeably smaller than the physical display (iPadOS Stage
  * Manager or Split View multi-window), so controls can stay clear of the bottom-right

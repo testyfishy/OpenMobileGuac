@@ -45,6 +45,7 @@
   }
 }
 
+.omg-raw-safe-probe,
 .omg-safe-probe {
   position: absolute;
   visibility: hidden;
@@ -3069,4 +3070,177 @@
 
 .omg-session[data-keyboard='open'] .omg-keybar--tablet-deck .omg-key {
   min-height: 34px;
+}
+
+/* ---- iPhone Duo AMOLED #000000 System Navigation Column & Workspace Demarcation ---------- */
+
+/* Demarcate the entire OMG application proper strictly to the left (or right when rotated
+   180 deg) of Apple's side interaction/status column so accidental touchpad touches never
+   trigger from the system column, and zero safe-area width is double-counted. */
+.omg-session[data-duo-rail='right'] .omg-stage,
+.omg-session[data-duo-rail='right'] .omg-trackpad,
+.omg-session[data-duo-rail='right'] .omg-dock,
+.omg-session[data-duo-rail='right'] .omg-sheet-layer,
+.omg-session[data-duo-rail='right'] .omg-toast-region {
+  right: env(safe-area-inset-right, 0px);
+}
+
+.omg-session[data-duo-rail='right'] .omg-safe-probe {
+  padding-right: 8px;
+}
+
+.omg-session[data-duo-rail='right'] .omg-keybar--tablet-deck {
+  padding-right: 10px;
+}
+
+.omg-session[data-duo-rail='right'] .omg-toolbar--dock-bottom {
+  padding-right: 8px;
+}
+
+.omg-session[data-duo-rail='right'][data-duo-posture='outer'] .omg-trackpad {
+  background:
+    radial-gradient(circle at 50% 45%, rgba(255, 255, 255, 0.06), transparent 68%),
+    var(--omg-bg, #0d0f12);
+}
+
+.omg-session[data-duo-rail='right'][data-duo-posture='outer'] .omg-trackpad::after,
+.omg-session[data-duo-rail='right'][data-duo-posture='outer'] .omg-trackpad__hint {
+  left: 50%;
+}
+
+.omg-session[data-duo-rail='left'] .omg-stage,
+.omg-session[data-duo-rail='left'] .omg-trackpad,
+.omg-session[data-duo-rail='left'] .omg-dock,
+.omg-session[data-duo-rail='left'] .omg-sheet-layer,
+.omg-session[data-duo-rail='left'] .omg-toast-region {
+  left: env(safe-area-inset-left, 0px);
+}
+
+.omg-session[data-duo-rail='left'] .omg-safe-probe {
+  padding-left: 8px;
+}
+
+.omg-session[data-duo-rail='left'] .omg-keybar--tablet-deck {
+  padding-left: 10px;
+}
+
+.omg-session[data-duo-rail='left'] .omg-toolbar--dock-bottom {
+  padding-left: 8px;
+}
+
+.omg-duo-rail {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  padding: 210px 6px calc(env(safe-area-inset-bottom, 0px) + 14px);
+  background: #000000;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.omg-duo-rail--right {
+  right: 0;
+  width: env(safe-area-inset-right, 0px);
+  border-left: 1px solid color-mix(in srgb, var(--_border) 85%, rgba(255, 255, 255, 0.16));
+}
+
+.omg-duo-rail--left {
+  left: 0;
+  width: env(safe-area-inset-left, 0px);
+  border-right: 1px solid color-mix(in srgb, var(--_border) 85%, rgba(255, 255, 255, 0.16));
+}
+
+.omg-duo-rail__group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.omg-duo-rail__btn {
+  width: min(58px, 100%);
+  min-width: 0;
+  min-height: 52px;
+  padding: 6px 4px;
+  flex-direction: column;
+  gap: 3px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  color: rgba(255, 255, 255, 0.88);
+  box-shadow: none;
+}
+
+.omg-duo-rail__btn svg {
+  width: 19px;
+  height: 19px;
+  flex: none;
+}
+
+.omg-duo-rail__icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.omg-duo-rail__badge {
+  position: absolute;
+  top: -5px;
+  right: -9px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--_accent);
+  color: var(--_accent-text);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+
+.omg-duo-rail__label {
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.05;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.omg-duo-rail__btn--danger {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.24);
+  background: rgba(248, 113, 113, 0.08);
+}
+
+.omg-duo-rail__btn--danger[data-confirm='true'] {
+  background: var(--_danger-fill);
+  border-color: var(--_danger);
+  color: #ffffff;
+}
+
+.omg-session[data-keyboard='open'] .omg-duo-rail {
+  padding-top: 160px;
+  padding-bottom: calc(var(--_kb) + 10px);
+}
+
+.omg-session[data-keyboard='open'] .omg-duo-rail__group {
+  gap: 6px;
+}
+
+.omg-session[data-keyboard='open'] .omg-duo-rail__btn {
+  min-height: 44px;
+  padding: 4px 3px;
 }

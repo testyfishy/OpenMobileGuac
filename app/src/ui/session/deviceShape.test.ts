@@ -4,6 +4,7 @@ import {
   classifyWindow,
   cutoutFrom,
   duoPostureOf,
+  duoSystemRailSide,
   foldFromSignals,
   isMultiWindow,
   NO_FOLD,
@@ -293,5 +294,17 @@ describe('classifyFormFactor & duoPostureOf (iPhone Duo outer vs inner)', () => 
     expect(duoPostureOf('duo-inner', true)).toBe('inner-landscape');
     expect(duoPostureOf('phone', true)).toBe('none');
     expect(duoPostureOf('tablet', true)).toBe('none');
+  });
+
+  it('detects Apple iPhone Duo side system column only on Duo with wide asymmetric safe-area margin', () => {
+    expect(duoSystemRailSide('duo-inner', { left: 0, right: 86 })).toBe('right');
+    expect(duoSystemRailSide('duo-outer', { left: 0, right: 86 })).toBe('right');
+    expect(duoSystemRailSide('duo-inner', { left: 86, right: 0 })).toBe('left');
+    // Top status bar (no wide side inset) -> no rail.
+    expect(duoSystemRailSide('duo-inner', { left: 0, right: 0 })).toBe('none');
+    // Standard iPhone landscape (symmetric 59 px safe areas) & iPads -> never activates Duo rail.
+    expect(duoSystemRailSide('phone', { left: 59, right: 59 })).toBe('none');
+    expect(duoSystemRailSide('phone', { left: 0, right: 86 })).toBe('none');
+    expect(duoSystemRailSide('tablet', { left: 0, right: 86 })).toBe('none');
   });
 });

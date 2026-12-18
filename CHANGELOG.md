@@ -15,6 +15,9 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ### Fixed
 
+- **iPhone Duo AMOLED `#000000` system navigation column & demarcated workspace**:
+  - **Blocked-off AMOLED black system rail**: automatically detects Apple's wide side interaction/status column on iPhone Duo (`>= 40 px` asymmetric safe-area margin on either right or rotated-left edge) and demarcates it with a crisp vertical hairline over true `#000000` AMOLED black, isolating the OMG workspace (remote desktop, trackpad, 2-row key deck, bottom toolbar, and sheets) cleanly to its own side so touches in Apple's navigation margin never move the remote cursor.
+  - **Right-thumb global app controls**: places Back (to connections), View (Speed/Quality), More (navigation menu with transfer badge), and 2-tap confirmed Disconnect in the lower portion of the AMOLED rail cleanly below Apple's Live Activity, clock, and battery/signal ring.
 - **iPhone Duo outer cover screen trackpad + no-scroll 2-row deck & remote cursor black-box fix**:
   - **Eliminated opaque black box around remote VNC cursors**: decoded offscreen Guacamole buffer PNGs (`layer < 0`) via `HTMLImageElement` in `SafeDisplayAdapter` (bypassing iOS WebKit's `createImageBitmap` + `copy`-composite alpha-matte bug) and added `sanitizeOpaqueCursorRgba()` to strip alpha-stripped `#000000` rectangular cursor mattes while restoring a crisp 1 px dark outline around bright foreground arrows.
   - **Full-width vertically centered iPhone Duo internal screen**: switched Duo internal landscape from top-anchored to centered vertical framing (`alignY: 'center'`) with a minimal 8 px corner breather (no mirrored side inset) so the desktop stays at ~99% full usable width while naturally clearing the top curved OLED bezel above the 2-row control deck.
@@ -121,6 +124,9 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ### Fixed
 
+- **iPhone Duo AMOLED `#000000` system navigation column & demarcated workspace**:
+  - **Blocked-off AMOLED black system rail**: automatically detects Apple's wide side interaction/status column on iPhone Duo (`>= 40 px` asymmetric safe-area margin on either right or rotated-left edge) and demarcates it with a crisp vertical hairline over true `#000000` AMOLED black, isolating the OMG workspace (remote desktop, trackpad, 2-row key deck, bottom toolbar, and sheets) cleanly to its own side so touches in Apple's navigation margin never move the remote cursor.
+  - **Right-thumb global app controls**: places Back (to connections), View (Speed/Quality), More (navigation menu with transfer badge), and 2-tap confirmed Disconnect in the lower portion of the AMOLED rail cleanly below Apple's Live Activity, clock, and battery/signal ring.
 - **iPhone Duo outer cover screen trackpad + no-scroll 2-row deck & remote cursor black-box fix**:
   - **Eliminated opaque black box around remote VNC cursors**: decoded offscreen Guacamole buffer PNGs (`layer < 0`) via `HTMLImageElement` in `SafeDisplayAdapter` (bypassing iOS WebKit's `createImageBitmap` + `copy`-composite alpha-matte bug) and added `sanitizeOpaqueCursorRgba()` to strip alpha-stripped `#000000` rectangular cursor mattes while restoring a crisp 1 px dark outline around bright foreground arrows.
   - **Full-width vertically centered iPhone Duo internal screen**: switched Duo internal landscape from top-anchored to centered vertical framing (`alignY: 'center'`) with a minimal 8 px corner breather (no mirrored side inset) so the desktop stays at ~99% full usable width while naturally clearing the top curved OLED bezel above the 2-row control deck.

@@ -36,7 +36,16 @@ import { CredentialSheet } from './CredentialSheet.tsx';
 import type { RememberPolicy } from '../../session/credentials/rememberedParams.ts';
 import { FilesSheet } from './FilesSheet.tsx';
 import { ChromeButton } from './ChromeButton.tsx';
-import { CursorArrow, IconEye, IconMic, IconViewers } from './icons.tsx';
+import {
+  CursorArrow,
+  IconBack,
+  IconEye,
+  IconMenu,
+  IconMic,
+  IconPower,
+  IconView,
+  IconViewers,
+} from './icons.tsx';
 import { InfoSheet } from './InfoSheet.tsx';
 import { InputMenu } from './InputMenu.tsx';
 import { KeyBar } from './KeyBar.tsx';
@@ -101,6 +110,7 @@ import {
   classifyFormFactor,
   cutoutFrom,
   duoPostureOf,
+  duoSystemRailSide,
   isMultiWindow,
   readWindowShape,
   sameFold,
@@ -264,15 +274,16 @@ function readOrientation(): 'landscape' | 'portrait' | undefined {
   return type.startsWith('landscape') ? 'landscape' : 'portrait';
 }
 
+function readSideInsets(probe: HTMLElement | null): { left: number; right: number } | null {
+  if (typeof window === 'undefined' || !probe) return null;
+  const cs = getComputedStyle(probe);
+  const px = (v: string) => (Number.isFinite(parseFloat(v)) ? parseFloat(v) : 0);
+  return { left: px(cs.paddingLeft), right: px(cs.paddingRight) };
+}
+
 function readCutout(probe: HTMLElement | null): CutoutSide {
   if (typeof window === 'undefined') return 'unknown';
-  let insets: { left: number; right: number } | null = null;
-  if (probe) {
-    const cs = getComputedStyle(probe);
-    const px = (v: string) => (Number.isFinite(parseFloat(v)) ? parseFloat(v) : 0);
-    insets = { left: px(cs.paddingLeft), right: px(cs.paddingRight) };
-  }
-  return cutoutFrom((window as { orientation?: unknown }).orientation, insets);
+  return cutoutFrom((window as { orientation?: unknown }).orientation, readSideInsets(probe));
 }
 
 function sameEdges(a: Edges, b: Edges): boolean {
@@ -374,6 +385,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const keyColRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
+  const rawSafeProbeRef = useRef<HTMLDivElement>(null);
   /** A soft keyboard is open by the native events (any field's, not only the hidden one). */
   const nativeKeyboardRef = useRef(false);
 
@@ -560,6 +572,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const shapeRef = useRef<WindowShape>(shape);
   const seenSizes = useRef(new Map<number, { width: number; height: number }>());
   const [cutout, setCutout] = useState<CutoutSide>(() => readCutout(null));
+  const [rawSideInsets, setRawSideInsets] = useState<{ left: number; right: number } | null>(null);
   // Read through refs: the listeners are added once, so a keyboard opening or closing does
   // not re-read the window halfway through its slide; the resize that follows does.
   const fieldKeyboardRef = useRef(keyboardActive);
@@ -604,7 +617,12 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         shapeRef.current = next;
         setShape(next);
       }
-      setCutout(readCutout(probeRef.current));
+      const rawProbe = rawSafeProbeRef.current ?? probeRef.current;
+      const side = readSideInsets(rawProbe);
+      setRawSideInsets((prev) =>
+        prev && side && prev.left === side.left && prev.right === side.right ? prev : side,
+      );
+      setCutout(readCutout(rawProbe));
     };
     readWindowRef.current = read;
     let later: ReturnType<typeof setTimeout> | null = null;
@@ -644,6 +662,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const duoOuter = duoPosture === 'outer';
   const duoInner = formFactor === 'duo-inner';
   const duoInnerPortrait = duoPosture === 'inner-portrait';
+  const duoRail = duoSystemRailSide(formFactor, rawSideInsets);
   const phone = duoOuter ? true : duoInner ? false : shape.compact;
   // Compute multi-window from `stableSize` (never keyboard-shrunk `size`) and keep it active
   // for all non-Duo iPad Split View / Stage Manager panes (including narrow 1/3 Split View).
@@ -719,11 +738,11 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       (!phone || duoOuter) && !split && settings.tabletKeyboardLayout === 'fit',
     );
   }, [controller, tabletRails, duoInner, duoOuter, phone, split, settings.tabletKeyboardLayout]);
-  // Re-read `.omg-safe-probe` whenever Duo posture changes so symmetric curved-corner insets
+  // Re-read `.omg-safe-probe` whenever Duo posture or system rail changes so updated insets
   // apply immediately even without a window resize event.
   useEffect(() => {
     controller.measure();
-  }, [controller, duoPosture]);
+  }, [controller, duoPosture, duoRail]);
   const [reserve, setReserve] = useState<Edges>(NO_EDGES);
   useEffect(() => {
     // Reserve edge space for a docked toolbar, and whenever a persistent bottom key deck or
@@ -908,6 +927,14 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     const t = setTimeout(() => setToast(null), 2600);
     return () => clearTimeout(t);
   }, [toast]);
+
+  // ---- Duo AMOLED system rail 2-tap disconnect guard
+  const [railDisconnectConfirm, setRailDisconnectConfirm] = useState(false);
+  useEffect(() => {
+    if (!railDisconnectConfirm) return;
+    const timer = setTimeout(() => setRailDisconnectConfirm(false), 3000);
+    return () => clearTimeout(timer);
+  }, [railDisconnectConfirm]);
 
   // ---- Keep-awake (DSP-7): only while shown and connected
   const [keepAwakeState, setKeepAwakeState] = useState<KeepAwakeState>('released');
@@ -1291,11 +1318,13 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         data-tablet-deck={tabletRails ? (tabletDeckShown ? 'on' : 'hidden') : 'off'}
         data-form-factor={formFactor}
         data-duo-posture={duoPosture}
+        data-duo-rail={duoRail}
         data-multiwindow={effectiveMultiWindow ? 'true' : 'false'}
         data-cutout={landscape ? cutout : 'unknown'}
         data-active={active ? 'true' : 'false'}
         aria-hidden={active ? undefined : true}
       >
+        <div ref={rawSafeProbeRef} className="omg-raw-safe-probe" aria-hidden="true" />
         <div ref={probeRef} className="omg-safe-probe" aria-hidden="true" />
         <div ref={stageRef} className="omg-stage">
           <div ref={displayRef} className="omg-display" />
@@ -1386,6 +1415,81 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                   </>
                 )}
               </div>
+
+              {duoRail !== 'none' && (
+                <aside
+                  className={`omg-duo-rail omg-duo-rail--${duoRail}`}
+                  aria-label={t.toolbar.moreActions}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onTouchStart={(e) => e.stopPropagation()}
+                >
+                  <div className="omg-duo-rail__group">
+                    {onMinimize !== undefined && (
+                      <ChromeButton
+                        className="omg-duo-rail__btn"
+                        aria-label={t.common.back}
+                        title={t.common.back}
+                        onClick={() => {
+                          setMenu(null);
+                          nativeHideKeyboard();
+                          onMinimize();
+                        }}
+                      >
+                        <IconBack />
+                        <span className="omg-duo-rail__label">{t.common.back}</span>
+                      </ChromeButton>
+                    )}
+                    <ChromeButton
+                      className="omg-duo-rail__btn"
+                      aria-label={t.toolbar.viewLabel}
+                      title={t.toolbar.viewLabel}
+                      onClick={() => setMenu('view')}
+                    >
+                      <IconView />
+                      <span className="omg-duo-rail__label">{t.toolbar.view}</span>
+                    </ChromeButton>
+                    <ChromeButton
+                      className="omg-duo-rail__btn"
+                      aria-label={
+                        runningTransfers > 0
+                          ? t.toolbar.moreActionsRunning(runningTransfers)
+                          : t.toolbar.moreActions
+                      }
+                      title={t.toolbar.moreActions}
+                      onClick={() => setMenu('more')}
+                    >
+                      <span className="omg-duo-rail__icon-wrap">
+                        <IconMenu />
+                        {runningTransfers > 0 && (
+                          <span className="omg-duo-rail__badge">{runningTransfers}</span>
+                        )}
+                      </span>
+                      <span className="omg-duo-rail__label">{t.toolbar.more}</span>
+                    </ChromeButton>
+                    <ChromeButton
+                      className="omg-duo-rail__btn omg-duo-rail__btn--danger"
+                      data-confirm={railDisconnectConfirm ? 'true' : 'false'}
+                      aria-label={
+                        railDisconnectConfirm ? t.toolbar.disconnectConfirm : t.common.close
+                      }
+                      title={railDisconnectConfirm ? t.toolbar.disconnectConfirm : t.common.close}
+                      onClick={() => {
+                        if (railDisconnectConfirm) {
+                          setRailDisconnectConfirm(false);
+                          exit();
+                        } else {
+                          setRailDisconnectConfirm(true);
+                        }
+                      }}
+                    >
+                      <IconPower />
+                      <span className="omg-duo-rail__label">
+                        {railDisconnectConfirm ? t.toolbar.tapAgain : t.common.close}
+                      </span>
+                    </ChromeButton>
+                  </div>
+                </aside>
+              )}
 
               <SheetBackContext.Provider value={menuBack}>
                 {menu === 'more' && (
