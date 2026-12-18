@@ -707,15 +707,23 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const dockBottom = toolbarStyle === 'dock-bottom';
   const tabletDeckShown = tabletRails && keyBarVisible && active;
   const dockDeckShown = (tabletRails || duoOuter) && keyBarVisible && active;
-  // On landscape tablets, iPhone Duo inner landscape, and iPhone Duo outer portrait, anchor
-  // the remote desktop flush to the top margin so a 16:9 desktop spans 100% width with all
-  // spare height reclaimed below. Scale cleanly above docked soft keyboards on tablets + Duo.
+  // Anchor flush to top on wide rectangular tablets (iPad 11"/13") and non-split Duo outer,
+  // while centering vertically on iPhone Duo's curved-corner internal screen so the desktop
+  // clears the top bezel curvature cleanly above the 2-row control deck. Scale cleanly above
+  // docked soft keyboards on tablets + Duo.
   useEffect(() => {
-    controller.setDisplayAlignY((tabletRails || duoOuter) && !split ? 'top' : 'center');
+    controller.setDisplayAlignY(
+      (tabletRails && !duoInner) || (duoOuter && !split) ? 'top' : 'center',
+    );
     controller.setFitAboveKeyboard(
       (!phone || duoOuter) && !split && settings.tabletKeyboardLayout === 'fit',
     );
-  }, [controller, tabletRails, duoOuter, phone, split, settings.tabletKeyboardLayout]);
+  }, [controller, tabletRails, duoInner, duoOuter, phone, split, settings.tabletKeyboardLayout]);
+  // Re-read `.omg-safe-probe` whenever Duo posture changes so symmetric curved-corner insets
+  // apply immediately even without a window resize event.
+  useEffect(() => {
+    controller.measure();
+  }, [controller, duoPosture]);
   const [reserve, setReserve] = useState<Edges>(NO_EDGES);
   useEffect(() => {
     // Reserve edge space for a docked toolbar, and whenever a persistent bottom key deck or
