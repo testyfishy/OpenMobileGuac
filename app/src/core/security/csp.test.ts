@@ -22,7 +22,7 @@ describe('release CSP', () => {
     expect(d.get('base-uri')).toEqual(["'none'"]);
     expect(d.get('form-action')).toEqual(["'none'"]);
     expect(d.get('frame-src')).toEqual(["'none'"]);
-    expect(d.get('worker-src')).toEqual(["'none'"]);
+    expect(d.get('worker-src')).toEqual(["'self'", 'capacitor://localhost']);
   });
 
   it('allows no eval and no inline script or style element', () => {

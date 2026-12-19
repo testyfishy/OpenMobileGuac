@@ -465,8 +465,8 @@ export const sessionStringsEn = {
     percent: (n: number) => `${n} %`,
     commandKey: 'Command key (⌘) on a hardware keyboard',
     commandKeyHint:
-      'iPad and Mac keyboards. Control: ⌘C, ⌘V and ⌘Z copy, paste and undo on Windows and Linux. Windows key: as the Guacamole web app (⌘ is the Windows key).',
-    commandKeyOptions: { super: 'Windows key', ctrl: 'Control' },
+      'Auto maps ⌘C/⌘V/⌘Z to Control on iPad and Mac keyboards for Windows and Linux hosts. Override to force Control or Windows key.',
+    commandKeyOptions: { auto: 'Auto (Ctrl on iPad)', super: 'Windows key', ctrl: 'Control' },
   },
 
   gestures: {
@@ -674,6 +674,8 @@ export const sessionStringsEn = {
     modeQuality: 'Quality',
     modeSpeedHint: 'Default · 1× resolution, fast JPEG/PNG (no slow WebP), instant clicks.',
     modeQualityHint: 'Full Retina resolution with sharpest text & colour.',
+    telemetryHud: 'Live latency & FPS HUD',
+    telemetryHudHint: 'Show a compact live RTT and frame-rate readout during the session',
   },
 
   input: {

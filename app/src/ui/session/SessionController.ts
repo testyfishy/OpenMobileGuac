@@ -9,6 +9,7 @@
  */
 
 import { PipFeed, pipAvailable, pipWanted } from './pipFeed.ts';
+import { withOpaquePrimaryCanvas } from './opaqueCanvas.ts';
 import { getV2Flags } from '../../core/v2Flags.ts';
 import Guacamole from '../../vendor/guacamole-common-js';
 import { resumeNeedsReconnect } from '../sessions/backgroundPolicy.ts';
@@ -488,6 +489,8 @@ export class SessionController {
   private thumbTimer: ReturnType<typeof setTimeout> | null = null;
   private statsIdleTimer: ReturnType<typeof setTimeout> | null = null;
   private lastThumbAt = 0;
+  private hudLastAt = 0;
+  private hudLastFrames = 0;
   private stats = emptyStats();
   private displayStats: InstanceType<typeof Guacamole.Display.Statistics> | null = null;
   /** The current (or last) tunnel, described for the info sheet. */
@@ -1176,7 +1179,9 @@ export class SessionController {
       this.dispatch({ type: 'closed', intentional: false });
       return;
     }
-    const client = new Guacamole.Client(tunnel as unknown as InstanceType<typeof Guacamole.Tunnel>);
+    const client = withOpaquePrimaryCanvas(
+      () => new Guacamole.Client(tunnel as unknown as InstanceType<typeof Guacamole.Tunnel>),
+    );
     this.tunnel = tunnel;
     this.client = client;
     this.infoTunnel = tunnel;
@@ -1841,6 +1846,36 @@ export class SessionController {
       send(...elements);
     };
   }
+
+  /** Lightweight 1 Hz live HUD readout (zero heavy sample-array allocations). */
+  getHudMetrics = (): {
+    readonly rttMs: number | null;
+    readonly fps: number;
+    readonly health: 'unknown' | 'good' | 'fair' | 'poor';
+    readonly transport: string;
+  } => {
+    const now = performance.now();
+    const dtSec = this.hudLastAt > 0 ? Math.max(0.25, (now - this.hudLastAt) / 1000) : 1;
+    const dFrames = Math.max(0, this.stats.frames - this.hudLastFrames);
+    this.hudLastAt = now;
+    this.hudLastFrames = this.stats.frames;
+    const q = this.governor.getQuality();
+    const name =
+      (this.infoTunnel as { constructor?: { name?: string } } | null)?.constructor?.name ?? '';
+    const transport = /DirectVnc/i.test(name)
+      ? 'RFB'
+      : /NativeBridge/i.test(name)
+        ? 'TLS'
+        : /FastWebSocket/i.test(name)
+          ? 'WS2'
+          : 'WS';
+    return {
+      rttMs: q.srttMs !== null ? Math.round(q.srttMs) : null,
+      fps: Math.round(dFrames / dtSec),
+      health: q.health,
+      transport,
+    };
+  };
 
   /** A fresh snapshot of figures for the info sheet. */
   getInfo = (): SessionInfo => {
@@ -3787,9 +3822,12 @@ export class SessionController {
     this.sendKeyEvents(this.hwOut(r.events));
   }
 
-  /** Hardware keyboard output with the Command-key setting applied. */
+  /** Hardware keyboard output with the Command-key setting applied (auto maps ⌘->Ctrl on iPad/Mac). */
   private hwOut(events: readonly KeyEvent[]): KeyEvent[] {
-    return mapCommandKey(events, this.settings.commandKey);
+    const isApple =
+      typeof navigator !== 'undefined' &&
+      /iPad|iPhone|Macintosh|Mac OS X/i.test(navigator.userAgent ?? '');
+    return mapCommandKey(events, this.settings.commandKey, isApple);
   }
 
   /** PTR-5: hardware mouse (absolute, or relative under pointer lock). */

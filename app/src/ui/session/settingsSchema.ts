@@ -243,6 +243,12 @@ export const SETTING_DESCRIPTORS: readonly SettingDescriptor[] = [
     () => S().input.precisionLoupeHint,
   ),
   sw(
+    'telemetryHud',
+    'display',
+    () => S().view.telemetryHud,
+    () => S().view.telemetryHudHint,
+  ),
+  sw(
     'haptics',
     'pointer',
     () => S().options.haptics,
@@ -375,10 +381,10 @@ export const SETTING_DESCRIPTORS: readonly SettingDescriptor[] = [
     key: 'commandKey',
     section: 'keyboard',
     control: 'choice',
-    options: ['super', 'ctrl'],
+    options: ['auto', 'super', 'ctrl'],
     label: () => S().options.commandKey,
     hint: () => S().options.commandKeyHint,
-    optionLabel: (v) => S().options.commandKeyOptions[v as 'super' | 'ctrl'] ?? v,
+    optionLabel: (v) => S().options.commandKeyOptions[v as 'auto' | 'super' | 'ctrl'] ?? v,
   },
   {
     key: 'textInputMode',

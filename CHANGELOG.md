@@ -11,6 +11,22 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-18
+
+### Added
+
+- **Direct Native LAN VNC (`vnc://host:5900` & `ws://` RFB 3.8 — bypassing `guacd`):**
+  - Pure TypeScript RFB 3.8 binary client (`RfbProtocol.ts`, RFC 6143 DES authentication in `vncDes.ts`, zero-swizzle 32-bit BGRA-to-BMP tile encoder, `CopyRect` / `Raw` / `DesktopSize` / `ExtendedDesktopSize` / `ServerCutText`) wrapped as `DirectVncTunnel` (`TunnelLike`) so the full OMG UI, trackpad, keyboard, and layouts work seamlessly without Apache Guacamole.
+  - Native raw TCP sockets with `TCP_NODELAY` enabled in iOS `PinnedTlsPlugin.swift` (`Network.framework` `NWConnection`) and Android `PinnedTlsPlugin.kt` (`java.net.Socket`), plus a **Direct VNC (LAN)** quick-launch dialog & bookmark list right in the Servers screen (`clearDirectVncPasswords()` wiped on lock reset).
+- **Off-Main-Thread Web Worker Tile Decode (`Opt-7`) & Opaque `{ alpha: false }` Primary Framebuffer (`Opt-8`):**
+  - `TileDecodePool` + `tileDecodeWorker.ts` moves visible tile Base64 decoding (`Uint8Array.fromBase64`) and `createImageBitmap()` decompression off the UI thread, transferring zero-copy `ImageBitmap` objects back to `SafeDisplayAdapter` with leak-free cancellation cleanup.
+  - `withOpaquePrimaryCanvas` creates layer 0's 2D framebuffer context with `{ alpha: false }` during `Guacamole.Client` construction (without editing vendored code, preserving `{ alpha: true }` on cursor/offscreen layers) to reduce Metal/Skia GPU alpha-blending bandwidth.
+- **Daily-Driver UX Upgrades (iPad Air 13" & iPhone Duo):**
+  - **Live Mini Telemetry HUD (`View › Live latency & FPS HUD`):** Compact 1 Hz RTT, FPS, link health dot, and transport readout (`RFB`/`WS2`/`TLS`) tucked inside the iPhone Duo AMOLED rail (zero desktop pixels covered) or floating cleanly top-right on iPad/phones.
+  - **iPad Magic Keyboard `Cmd → Ctrl` Auto-Remap (`commandKey: 'auto'` default):** Automatically maps `⌘C / ⌘V / ⌘X / ⌘Z / ⌘A / ⌘F` to `Ctrl+...` on iPadOS/macOS hardware keyboards for Windows & Linux VNC hosts (with explicit `Control` and `Windows key` overrides preserved).
+  - **Per-Device Layout Profiles (`deviceProfile.ts`):** Automatically tailors default settings by hardware class — iPhone Duo defaults to Trackpad + Fast mode, iPad tablets default to Direct + `Cmd→Ctrl` Auto + Tablet bottom deck — while preserving all explicit user overrides.
+- **GitHub Actions Quota Savings:** Added `**.test.ts`, `**.test.tsx`, and `app/src/bench/**` to `paths-ignore` in `ios.yml` and `android.yml` so test/benchmark-only commits skip full macOS Xcode and Android Gradle builds while keeping Ubuntu `ci.yml` running on every push.
+
 ## [2.0.0] - 2026-12-18
 
 ### Added

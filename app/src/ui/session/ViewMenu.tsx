@@ -14,6 +14,8 @@ export interface ViewMenuProps {
   readonly onResetZoom: () => void;
   readonly onZoom: (factor: number) => void;
   readonly onMatchDeviceSize: (on: boolean) => void;
+  readonly telemetryHud?: boolean;
+  readonly onTelemetryHud?: (on: boolean) => void;
   readonly onClose: () => void;
   /** The three-finger double tap resets the zoom here (shows the tip); default true. */
   readonly zoomResetGesture?: boolean;
@@ -30,6 +32,8 @@ export function ViewMenu({
   onResetZoom,
   onZoom,
   onMatchDeviceSize,
+  telemetryHud = false,
+  onTelemetryHud,
   onClose,
   zoomResetGesture = true,
 }: ViewMenuProps) {
@@ -114,6 +118,23 @@ export function ViewMenu({
           aria-hidden="true"
         />
       </ChromeButton>
+      {onTelemetryHud && (
+        <ChromeButton
+          role="switch"
+          aria-checked={telemetryHud}
+          className="omg-switch-row"
+          onClick={() => onTelemetryHud(!telemetryHud)}
+        >
+          <span>
+            <span className="omg-choice__label">{t.telemetryHud}</span>
+            <span className="omg-choice__hint">{t.telemetryHudHint}</span>
+          </span>
+          <span
+            className={telemetryHud ? 'omg-switch omg-switch--on' : 'omg-switch'}
+            aria-hidden="true"
+          />
+        </ChromeButton>
+      )}
     </Sheet>
   );
 }

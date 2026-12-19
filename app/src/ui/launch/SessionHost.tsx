@@ -5,6 +5,8 @@ import { streamDownloadUrl } from '../../session/transfer/savedFiles.ts';
 import { rememberUnlockOn } from '../../session/credentials/rememberedParams.ts';
 import type { ConnectionRef } from '../../core/storage/ProfileStore.ts';
 import type { TunnelLike } from '../../core/transport/TunnelLike.ts';
+import { DirectVncTunnel } from '../../core/vnc/DirectVncTunnel.ts';
+import { isDirectVncServerId, parseDirectVncTarget } from '../../core/vnc/directVncUrl.ts';
 import { Dialog } from '../components/Dialog.tsx';
 import { Spinner } from '../components/Feedback.tsx';
 import { DEMO_AUTH_SESSION, DEMO_PROFILE_ID, DemoTunnel } from '../integration/demo.ts';
@@ -38,8 +40,11 @@ import {
   subscribeSettingsChanges,
 } from '../settings/connectionSettingsBus.ts';
 import { sessionStrings } from '../session/sessionStrings.ts';
+import { classifyDeviceProfile, deviceProfileDefaults } from '../session/deviceProfile.ts';
+import { readNativeDuoScreen } from '../session/platform.ts';
 import { strings } from '../strings.ts';
-import { sessionTransportFor } from '../tls/nativeTunnel.ts';
+import { guacamoleProtocolDeps, sessionTransportFor } from '../tls/nativeTunnel.ts';
+import { getDirectVncSession } from '../servers/directVncStore.ts';
 import { deviceTimezone, makeConnectDataBuilder } from './connectData.ts';
 import { installKeepAwake } from './keepAwake.ts';
 import { currentMediaSupport } from './mediaSupport.ts';
@@ -112,6 +117,7 @@ export default function SessionHost({
   );
   const { serverId, target } = session;
   const isDemo = serverId === DEMO_PROFILE_ID;
+  const isDirectVnc = isDirectVncServerId(serverId);
   const joined = target.join !== undefined;
   const ref: ConnectionRef = useMemo(
     () => ({ dataSource: target.dataSource, identifier: target.identifier, type: target.type }),
@@ -168,9 +174,18 @@ export default function SessionHost({
   const [notice, setNotice] = useState<string | undefined>(undefined);
   const noticePending = !joined && !isShareServerId(serverId) && !app.perConnectionNoticeSeen;
 
+  const deviceBaseSettings: SessionSettings = useMemo(() => {
+    const win =
+      typeof window !== 'undefined'
+        ? { width: window.innerWidth, height: window.innerHeight }
+        : { width: 1024, height: 768 };
+    const profile = classifyDeviceProfile(win, readNativeDuoScreen());
+    return { ...DEFAULT_SESSION_SETTINGS, ...deviceProfileDefaults(profile) };
+  }, []);
+
   const settings: SessionSettings = useMemo(
-    () => mergeSessionSettings(DEFAULT_SESSION_SETTINGS, app.sessionDefaults, stored, serverLayer),
-    [app.sessionDefaults, stored, serverLayer],
+    () => mergeSessionSettings(deviceBaseSettings, app.sessionDefaults, stored, serverLayer),
+    [deviceBaseSettings, app.sessionDefaults, stored, serverLayer],
   );
   const settingsRef = useRef(settings);
   useEffect(() => {
@@ -218,23 +233,37 @@ export default function SessionHost({
 
   const createTunnel = useCallback((): TunnelLike => {
     if (isDemo) return new DemoTunnel();
+    if (isDirectVnc) {
+      const entry = getDirectVncSession(target.identifier);
+      const parsed = entry?.target ?? parseDirectVncTarget(target.identifier);
+      if (!parsed) throw new Error('Invalid Direct VNC address');
+      return new DirectVncTunnel({
+        target: parsed,
+        password: entry?.password ?? '',
+        nativePlugin: services.tls.nativePlugin,
+        makeStatus: guacamoleProtocolDeps.makeStatus,
+      });
+    }
     const auth = services.auth.current(serverId);
     if (!auth) throw new Error('Not signed in');
     // SRV-8: the native tunnel for a pinned certificate, else the WebView WebSocket.
     return sessionTransportFor(services.tls).createTunnel(auth);
-  }, [isDemo, services.auth, services.tls, serverId]);
+  }, [isDemo, isDirectVnc, services.auth, services.tls, serverId, target.identifier]);
 
   // AUDIT #3: no (re)connect sends the stored token while the app lock is up.
   const connectGate = useCallback(
-    () => (!isDemo && services.lock.isLocked() ? services.lock.whenUnlocked() : null),
-    [isDemo, services.lock],
+    () =>
+      !isDemo && !isDirectVnc && services.lock.isLocked() ? services.lock.whenUnlocked() : null,
+    [isDemo, isDirectVnc, services.lock],
   );
 
   const buildConnectData = useMemo(
     () =>
       makeConnectDataBuilder({
         getToken: () =>
-          isDemo ? DEMO_AUTH_SESSION.token : (services.auth.current(serverId)?.token ?? ''),
+          isDemo || isDirectVnc
+            ? DEMO_AUTH_SESSION.token
+            : (services.auth.current(serverId)?.token ?? ''),
         dataSource: target.dataSource,
         // Admin "Join": the active connection (`GUAC_TYPE=a`, as the web client's session
         // list links `ClientIdentifier.Types.ACTIVE_CONNECTION` with the active id).
@@ -250,6 +279,7 @@ export default function SessionHost({
       }),
     [
       isDemo,
+      isDirectVnc,
       services.auth,
       serverId,
       target.dataSource,
@@ -262,7 +292,9 @@ export default function SessionHost({
   // Checked once per mount (each reconnect remounts). Later sign-in changes are the
   // provider's call: during a silent re-login the token is briefly gone, and a re-render in
   // that window must not tear the session down.
-  const [signedIn] = useState(() => isDemo || services.auth.current(serverId) !== undefined);
+  const [signedIn] = useState(
+    () => isDemo || isDirectVnc || services.auth.current(serverId) !== undefined,
+  );
   // Hardware back in the visible session asks: keep open, disconnect, or cancel.
   useBackInterceptor(active && signedIn && stored !== undefined && !confirmExit, () =>
     setConfirmExit(true),

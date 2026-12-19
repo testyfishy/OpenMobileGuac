@@ -46,6 +46,18 @@ export interface V2PerformanceFlags {
    * coalesces same-tick outbound instructions into one WebSocket frame on `NativeBridgeTunnel`.
    */
   readonly nativeBridgeCoalescing: boolean;
+  /**
+   * Opt-7 (v2.1): Off-main-thread Web Worker tile decode — decodes Base64 chunks + JPEG/PNG/WebP
+   * bitmaps inside a dedicated module Worker and transfers zero-copy `ImageBitmap` objects back
+   * to the main thread so 120 Hz touch/scroll/keyboard gestures stay jank-free.
+   */
+  readonly offMainThreadTileDecode: boolean;
+  /**
+   * Opt-8 (v2.1): Opaque `{ alpha: false }` primary framebuffer — creates layer 0's 2D canvas
+   * context with `{ alpha: false }` (while preserving `{ alpha: true }` for cursor/offscreen
+   * layers) to eliminate full-screen GPU alpha-blending on every Metal/Skia repaint.
+   */
+  readonly opaquePrimaryLayer: boolean;
 }
 
 /** v1.2.1 baseline: every v2 optimization disabled. */
@@ -56,9 +68,11 @@ export const V1_BASELINE_FLAGS: V2PerformanceFlags = Object.freeze({
   zeroThrashHotPath: false,
   asciiBlobFastPath: false,
   nativeBridgeCoalescing: false,
+  offMainThreadTileDecode: false,
+  opaquePrimaryLayer: false,
 });
 
-/** v2 candidate: all A/B-proven winners enabled (Opt-5 dropped per A/B data: 0.90x on V8). */
+/** v2.1 candidate: all A/B-proven winners enabled (Opt-5 dropped per A/B data: 0.90x on V8). */
 export const V2_CANDIDATE_FLAGS: V2PerformanceFlags = Object.freeze({
   fastWebSocketTunnel: true,
   fastBase64Decode: true,
@@ -66,6 +80,8 @@ export const V2_CANDIDATE_FLAGS: V2PerformanceFlags = Object.freeze({
   zeroThrashHotPath: true,
   asciiBlobFastPath: false,
   nativeBridgeCoalescing: true,
+  offMainThreadTileDecode: true,
+  opaquePrimaryLayer: true,
 });
 
 let activeFlags: V2PerformanceFlags = V2_CANDIDATE_FLAGS;

@@ -7,9 +7,12 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import okhttp3.Call
 import okhttp3.Callback
@@ -27,6 +30,12 @@ import okhttp3.Response
 class PinnedTlsPlugin : Plugin(), SocketEvents {
     private val io: ExecutorService = Executors.newCachedThreadPool()
     private val sockets = ConcurrentHashMap<String, PinnedSocket>()
+    private val tcpSockets = ConcurrentHashMap<String, DirectTcpConn>()
+
+    private class DirectTcpConn(val socket: Socket) {
+        val ackGate = Semaphore(0)
+        @Volatile var closed = false
+    }
 
     private fun pinsOf(call: PluginCall): Set<String>? {
         val list = try {
@@ -212,12 +221,107 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
         call.resolve()
     }
 
+    @PluginMethod
+    fun openTcp(call: PluginCall) {
+        val id = call.getString("id")
+        val host = call.getString("host")
+        val port = call.getInt("port") ?: -1
+        if (id.isNullOrEmpty() || host.isNullOrEmpty() || port !in 1..65535 || tcpSockets.containsKey(id)) {
+            call.reject("An id, host and valid port are required", Failure.BAD_REQUEST)
+            return
+        }
+        val timeout = timeoutOf(call, 12_000).toInt()
+        io.execute {
+            val sock = Socket()
+            try {
+                sock.tcpNoDelay = true
+                sock.connect(InetSocketAddress(host, port), timeout)
+                val conn = DirectTcpConn(sock)
+                tcpSockets[id] = conn
+                call.resolve()
+                notifyListeners("tcp", JSObject().put("id", id).put("type", "open"))
+                val input = sock.getInputStream()
+                val buf = ByteArray(65_536)
+                while (!conn.closed) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
+                    notifyListeners("tcp", JSObject().put("id", id).put("type", "data").put("data", b64))
+                    conn.ackGate.tryAcquire(5, TimeUnit.SECONDS)
+                }
+                closeTcpInternal(id, null)
+            } catch (e: Exception) {
+                try { sock.close() } catch (_: Exception) {}
+                if (!tcpSockets.containsKey(id)) {
+                    call.reject(Failure.sanitize(e.message, "TCP connect failed"), Failure.UNREACHABLE)
+                } else {
+                    closeTcpInternal(id, Failure.sanitize(e.message, "TCP read failed"))
+                }
+            }
+        }
+    }
+
+    @PluginMethod
+    fun sendTcp(call: PluginCall) {
+        val id = call.getString("id") ?: ""
+        val b64 = call.getString("data")
+        val conn = tcpSockets[id]
+        if (conn == null || conn.closed) {
+            call.reject("TCP socket is closed", Failure.UNREACHABLE)
+            return
+        }
+        if (b64 == null) {
+            call.reject("Base64 data is required", Failure.BAD_REQUEST)
+            return
+        }
+        val bytes = try {
+            Base64.decode(b64, Base64.DEFAULT)
+        } catch (_: IllegalArgumentException) {
+            call.reject("Invalid Base64", Failure.BAD_REQUEST)
+            return
+        }
+        io.execute {
+            try {
+                synchronized(conn.socket) {
+                    conn.socket.getOutputStream().write(bytes)
+                    conn.socket.getOutputStream().flush()
+                }
+                call.resolve()
+            } catch (e: IOException) {
+                call.reject(Failure.sanitize(e.message, "TCP send failed"), Failure.UNREACHABLE)
+            }
+        }
+    }
+
+    @PluginMethod
+    fun ackTcp(call: PluginCall) {
+        tcpSockets[call.getString("id") ?: ""]?.ackGate?.release()
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun closeTcp(call: PluginCall) {
+        closeTcpInternal(call.getString("id") ?: "", null)
+        call.resolve()
+    }
+
+    private fun closeTcpInternal(id: String, error: String?) {
+        val conn = tcpSockets.remove(id) ?: return
+        conn.closed = true
+        conn.ackGate.release()
+        try { conn.socket.close() } catch (_: Exception) {}
+        val ev = JSObject().put("id", id).put("type", "close")
+        if (error != null) ev.put("error", error)
+        notifyListeners("tcp", ev)
+    }
+
     override fun handleOnDestroy() {
         for (s in sockets.values) {
             s.discard()
             s.webSocket?.cancel()
         }
         sockets.clear()
+        for (id in tcpSockets.keys.toList()) closeTcpInternal(id, null)
         io.shutdownNow()
     }
 

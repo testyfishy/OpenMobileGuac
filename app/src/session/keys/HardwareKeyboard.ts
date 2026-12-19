@@ -442,16 +442,30 @@ export class HardwareKeyboard {
 }
 
 /** What the Command (⌘) / Meta key sends (KEY-6, AUDIT: iPad Cmd mapping). */
-export type CommandKeyMode = 'super' | 'ctrl';
+export type CommandKeyMode = 'auto' | 'super' | 'ctrl';
+
+/** Resolves `'auto'` to `'ctrl'` on Apple devices (iPad Magic Keyboard / Mac) and `'super'` elsewhere. */
+export function resolveCommandKeyMode(
+  mode: CommandKeyMode,
+  isAppleDevice: boolean,
+): 'super' | 'ctrl' {
+  if (mode === 'auto') return isAppleDevice ? 'ctrl' : 'super';
+  return mode;
+}
 
 /**
  * Hardware keyboards on iPad/Mac: ⌘ arrives as Meta, which the web client sends as Super
- * (Win on Windows), so ⌘C/⌘V become Win+C/Win+V. With `ctrl` the app sends Control instead,
- * so ⌘C/⌘V/⌘Z copy, paste and undo on Windows and Linux. Applied to every event the hardware
- * keyboard produces (including releases), so presses and releases stay paired.
+ * (Win on Windows), so ⌘C/⌘V become Win+C/Win+V. With `ctrl` (or `auto` on iPad/Mac) the app
+ * sends Control instead, so ⌘C/⌘V/⌘Z copy, paste and undo on Windows and Linux. Applied to
+ * every event the hardware keyboard produces (including releases), so presses and releases stay paired.
  */
-export function mapCommandKey(events: readonly KeyEvent[], mode: CommandKeyMode): KeyEvent[] {
-  if (mode === 'super') return [...events];
+export function mapCommandKey(
+  events: readonly KeyEvent[],
+  mode: CommandKeyMode,
+  isAppleDevice = false,
+): KeyEvent[] {
+  const effective = resolveCommandKeyMode(mode, isAppleDevice);
+  if (effective === 'super') return [...events];
   return events.map((e) =>
     e.keysym === KEYSYM.Super_L || e.keysym === KEYSYM.Meta_L
       ? { ...e, keysym: KEYSYM.Control_L }

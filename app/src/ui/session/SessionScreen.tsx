@@ -940,6 +940,28 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   }, [toast]);
 
   // ---- Duo AMOLED system rail 2-tap disconnect guard
+  const [hudMetrics, setHudMetrics] = useState<{
+    readonly rttMs: number | null;
+    readonly fps: number;
+    readonly health: 'unknown' | 'good' | 'fair' | 'poor';
+    readonly transport: string;
+  } | null>(null);
+
+  const showHud = settings.telemetryHud && connected && active;
+  useEffect(() => {
+    if (!showHud) return;
+    const immediate = setTimeout(() => {
+      setHudMetrics(controller.getHudMetrics());
+    }, 0);
+    const id = setInterval(() => {
+      setHudMetrics(controller.getHudMetrics());
+    }, 1000);
+    return () => {
+      clearTimeout(immediate);
+      clearInterval(id);
+    };
+  }, [showHud, controller]);
+
   const [railDisconnectConfirm, setRailDisconnectConfirm] = useState(false);
   useEffect(() => {
     if (!railDisconnectConfirm) return;
@@ -1435,6 +1457,18 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                 )}
               </div>
 
+              {showHud && hudMetrics && duoRail === 'none' && (
+                <div
+                  className={`omg-hud omg-hud--float omg-hud--${hudMetrics.health}`}
+                  aria-hidden="true"
+                >
+                  <span className="omg-hud__dot" />
+                  <span>{hudMetrics.rttMs !== null ? `${hudMetrics.rttMs} ms` : '— ms'}</span>
+                  <span className="omg-hud__sep">·</span>
+                  <span>{hudMetrics.fps} fps</span>
+                  <span className="omg-hud__tag">{hudMetrics.transport}</span>
+                </div>
+              )}
               {duoRail !== 'none' && (
                 <aside
                   className={`omg-duo-rail omg-duo-rail--${duoRail}`}
@@ -1442,6 +1476,17 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                   onPointerDown={(e) => e.stopPropagation()}
                   onTouchStart={(e) => e.stopPropagation()}
                 >
+                  {showHud && hudMetrics && (
+                    <div
+                      className={`omg-hud omg-hud--rail omg-hud--${hudMetrics.health}`}
+                      aria-hidden="true"
+                    >
+                      <span className="omg-hud__dot" />
+                      <span>{hudMetrics.rttMs !== null ? `${hudMetrics.rttMs}ms` : '--'}</span>
+                      <span>{hudMetrics.fps}fps</span>
+                      <span className="omg-hud__tag">{hudMetrics.transport}</span>
+                    </div>
+                  )}
                   <div className="omg-duo-rail__group">
                     {onMinimize !== undefined && (
                       <ChromeButton
@@ -1683,6 +1728,8 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                       onSettingsChange({ matchDeviceSize: on });
                       showToast(on ? t.toasts.matchOn : t.toasts.matchOff);
                     }}
+                    telemetryHud={settings.telemetryHud}
+                    onTelemetryHud={(on) => onSettingsChange({ telemetryHud: on })}
                     onClose={closeMenu}
                   />
                 )}

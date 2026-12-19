@@ -29,7 +29,10 @@
  *   system WebView or a native layer) sets a `style` attribute and was blocked. A style
  *   attribute cannot run script, so attributes are allowed; `<style>` elements and
  *   stylesheets stay limited to the app's own files.
- * - No `'unsafe-eval'`, no `'wasm-unsafe-eval'` (no WebAssembly), no workers, no frames
+ * - worker-src `'self'`: allows only the app's own bundled off-main-thread tile decode
+ *   worker (`tileDecodeWorker.ts`, v2.1 Opt-7); `blob:`, `data:` and remote worker scripts
+ *   remain forbidden.
+ * - No `'unsafe-eval'`, no `'wasm-unsafe-eval'` (no WebAssembly), no frames
  *   (the SSO browser is native, not an iframe), no plugins, no `<base>`, no form posts
  *   (every form calls `preventDefault`).
  *
@@ -60,7 +63,7 @@ export const RELEASE_CSP: CspDirectives = {
   'media-src': SELF,
   'font-src': SELF,
   'connect-src': [...SELF, 'https:', 'wss:', 'http:', 'ws:'],
-  'worker-src': ["'none'"],
+  'worker-src': SELF,
   'frame-src': ["'none'"],
   'child-src': ["'none'"],
   'object-src': ["'none'"],

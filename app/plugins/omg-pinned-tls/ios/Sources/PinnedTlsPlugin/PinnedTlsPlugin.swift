@@ -1,6 +1,7 @@
 import Foundation
 import Capacitor
 import CryptoKit
+import Network
 import Security
 
 // PinnedTls (SRV-8, docs/tls.md): HTTPS requests and WebSockets that accept exactly one
@@ -28,12 +29,17 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "openSocket", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "send", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "ack", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "closeSocket", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "closeSocket", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "openTcp", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "sendTcp", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "ackTcp", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "closeTcp", returnType: CAPPluginReturnPromise)
     ]
 
     /// All socket state lives on this serial queue (also every URLSession's delegate queue).
     let queue = DispatchQueue(label: "io.github.testyfishy.omg.pinnedtls")
     private var sockets: [String: PinnedSocket] = [:]
+    private var tcpSockets: [String: DirectTcpSocket] = [:]
     /// Long-lived REST sessions (keep-alive), keyed by trust mode, origin and pin set. Only
     /// touched on `queue`. A session validated under one pin set never serves another one,
     /// nor system trust.
@@ -259,6 +265,73 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
 
     func forget(_ id: String) {
         sockets.removeValue(forKey: id)
+    }
+
+    // MARK: - direct LAN TCP sockets (v2.1 Direct VNC)
+
+    @objc func openTcp(_ call: CAPPluginCall) {
+        guard let id = call.getString("id"), !id.isEmpty,
+              let host = call.getString("host"), !host.isEmpty,
+              let portInt = call.getInt("port"), portInt >= 1, portInt <= 65535,
+              let port = NWEndpoint.Port(rawValue: UInt16(portInt)) else {
+            call.reject("An id, host and valid port are required", Failure.badRequest)
+            return
+        }
+        queue.async {
+            if self.tcpSockets[id] != nil {
+                call.reject("Duplicate TCP socket id", Failure.badRequest)
+                return
+            }
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
+            let sock = DirectTcpSocket(id: id, plugin: self, connection: conn)
+            self.tcpSockets[id] = sock
+            sock.start()
+            call.resolve()
+        }
+    }
+
+    @objc func sendTcp(_ call: CAPPluginCall) {
+        let id = call.getString("id") ?? ""
+        guard let b64 = call.getString("data"), let data = Data(base64Encoded: b64) else {
+            call.reject("Base64 data is required", Failure.badRequest)
+            return
+        }
+        queue.async {
+            guard let sock = self.tcpSockets[id] else {
+                call.reject("TCP socket is closed", Failure.unreachable)
+                return
+            }
+            sock.send(data) { ok in
+                if ok { call.resolve() } else { call.reject("TCP send failed", Failure.unreachable) }
+            }
+        }
+    }
+
+    @objc func ackTcp(_ call: CAPPluginCall) {
+        let id = call.getString("id") ?? ""
+        queue.async {
+            self.tcpSockets[id]?.ack()
+            call.resolve()
+        }
+    }
+
+    @objc func closeTcp(_ call: CAPPluginCall) {
+        let id = call.getString("id") ?? ""
+        queue.async {
+            self.tcpSockets[id]?.close()
+            call.resolve()
+        }
+    }
+
+    func emitTcp(_ event: [String: Any]) {
+        notifyListeners("tcp", data: event)
+    }
+
+    func forgetTcp(_ id: String) {
+        tcpSockets.removeValue(forKey: id)
     }
 
     // MARK: - helpers
@@ -719,5 +792,92 @@ final class PinnedSocket {
         plugin?.emit(event)
         plugin?.forget(id)
         session.invalidateAndCancel()
+    }
+}
+
+/// Raw TCP socket with `TCP_NODELAY` for v2.1 Direct LAN VNC (`vnc://host:5900`).
+final class DirectTcpSocket {
+    let id: String
+    private weak var plugin: PinnedTlsPlugin?
+    private let connection: NWConnection
+    private var closed = false
+    private var awaitingAck = false
+
+    init(id: String, plugin: PinnedTlsPlugin, connection: NWConnection) {
+        self.id = id
+        self.plugin = plugin
+        self.connection = connection
+    }
+
+    func start() {
+        guard let queue = plugin?.queue else { return }
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self = self, !self.closed else { return }
+            switch state {
+            case .ready:
+                self.plugin?.emitTcp(["id": self.id, "type": "open"])
+                self.readNext()
+            case .failed(let err):
+                self.finish(error: err.localizedDescription)
+            case .cancelled:
+                self.finish(error: nil)
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+    }
+
+    private func readNext() {
+        if closed || awaitingAck { return }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
+            guard let self = self, !self.closed else { return }
+            if let data = data, !data.isEmpty {
+                self.awaitingAck = true
+                self.plugin?.emitTcp([
+                    "id": self.id,
+                    "type": "data",
+                    "data": data.base64EncodedString()
+                ])
+            }
+            if let error = error {
+                self.finish(error: error.localizedDescription)
+            } else if isComplete {
+                self.finish(error: nil)
+            } else if !self.awaitingAck {
+                self.readNext()
+            }
+        }
+    }
+
+    func ack() {
+        if closed { return }
+        awaitingAck = false
+        readNext()
+    }
+
+    func send(_ data: Data, completion: @escaping (Bool) -> Void) {
+        if closed {
+            completion(false)
+            return
+        }
+        connection.send(content: data, completion: .contentProcessed { error in
+            completion(error == nil)
+        })
+    }
+
+    func close() {
+        finish(error: nil)
+    }
+
+    private func finish(error: String?) {
+        if closed { return }
+        closed = true
+        connection.stateUpdateHandler = nil
+        connection.cancel()
+        var event: [String: Any] = ["id": id, "type": "close"]
+        if let err = error { event["error"] = err }
+        plugin?.emitTcp(event)
+        plugin?.forgetTcp(id)
     }
 }

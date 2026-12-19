@@ -1,5 +1,6 @@
-import { useState, useSyncExternalStore } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { ServerProfile } from '../../core/models/ServerProfile.ts';
+import type { DirectVncBookmark } from '../../core/vnc/directVncUrl.ts';
 import { EmptyState } from '../components/Feedback.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { IconButton, Screen } from '../components/Screen.tsx';
@@ -11,6 +12,8 @@ import { strings } from '../strings.ts';
 import { systemPrefersDark, watchSystemTheme } from '../theme/applyTheme.ts';
 import { resolveTheme } from '../theme/theme.ts';
 import { useSessions } from '../sessions/SessionsContext.ts';
+import { DirectVncDialog } from './DirectVncDialog.tsx';
+import { loadDirectVncBookmarks, removeDirectVncBookmark } from './directVncStore.ts';
 import { QuickConnect } from './QuickConnect.tsx';
 import { hostOf, isInsecureUrl, reorderMode } from './serverForm.ts';
 import { ShareLinkDialog } from './ShareLinkDialog.tsx';
@@ -33,8 +36,22 @@ export function ServersScreen() {
   const showDemo = demoVisible(settings.showDemo, profiles?.length);
   const [reordering, setReordering] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  const [directVncDraft, setDirectVncDraft] = useState<{ address: string; name: string } | null>(
+    null,
+  );
+  const [directVncBookmarks, setDirectVncBookmarks] = useState<DirectVncBookmark[]>([]);
   const selected = selectedServerId(nav.state);
   const s = strings.servers;
+
+  useEffect(() => {
+    let live = true;
+    void loadDirectVncBookmarks(services.kv).then((list) => {
+      if (live) setDirectVncBookmarks(list);
+    });
+    return () => {
+      live = false;
+    };
+  }, [services.kv]);
 
   const move = async (p: ServerProfile, delta: number) => {
     if (!profiles) return;
@@ -64,6 +81,11 @@ export function ServersScreen() {
               onClick={() => setReordering((r) => !r)}
             />
           ) : null}
+          <IconButton
+            icon="monitor"
+            label="Direct VNC (LAN)"
+            onClick={() => setDirectVncDraft({ address: '', name: '' })}
+          />
           <IconButton icon="link" label={s.openShareLink} onClick={() => setShareOpen(true)} />
           <IconButton
             icon={dark ? 'sun' : 'moon'}
@@ -178,6 +200,29 @@ export function ServersScreen() {
             />
           </li>
         ))}
+        {directVncBookmarks.map((b) => (
+          <li key={b.id}>
+            <ServerRow
+              id={b.id}
+              name={b.name}
+              subtitle={b.address}
+              badge="Direct VNC"
+              badgeKind="dev"
+              icon="monitor"
+              selected={false}
+              onOpen={() => setDirectVncDraft({ address: b.address, name: b.name })}
+              trailing={
+                <IconButton
+                  icon="trash"
+                  label={`Remove ${b.name}`}
+                  onClick={() => {
+                    void removeDirectVncBookmark(services.kv, b.id).then(setDirectVncBookmarks);
+                  }}
+                />
+              }
+            />
+          </li>
+        ))}
       </ul>
       {profiles && profiles.length === 0 ? (
         <EmptyState icon="server" title={s.empty}>
@@ -191,6 +236,14 @@ export function ServersScreen() {
         </EmptyState>
       ) : null}
       {shareOpen ? <ShareLinkDialog onClose={() => setShareOpen(false)} /> : null}
+      {directVncDraft ? (
+        <DirectVncDialog
+          initialAddress={directVncDraft.address}
+          initialName={directVncDraft.name}
+          onSaved={setDirectVncBookmarks}
+          onClose={() => setDirectVncDraft(null)}
+        />
+      ) : null}
     </Screen>
   );
 }
@@ -213,7 +266,7 @@ function ServerRow({
   badge?: string;
   badgeLabel?: string;
   badgeKind: 'demo' | 'dev' | 'shared' | 'insecure';
-  icon: 'play' | 'beaker' | 'server' | 'link';
+  icon: 'play' | 'beaker' | 'server' | 'link' | 'monitor';
   selected: boolean;
   onOpen: () => void;
   trailing?: React.ReactNode;

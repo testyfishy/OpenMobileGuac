@@ -4,6 +4,7 @@ import { Icon } from '../components/Icon.tsx';
 import { useAppSettings, useServices } from '../services/context.ts';
 import { useBackInterceptor } from '../nav/NavContext.ts';
 import { onAppActiveChange, setPrivacyScreen, type AuthOutcome } from '../services/native.ts';
+import { clearDirectVncPasswords } from '../servers/directVncStore.ts';
 import { closePipWindow, onPipWindowChange, pipWindowActive } from '../session/pipFeed.ts';
 import { shouldLockInBackground, shouldLockOnResume } from '../sessions/sessionModel.ts';
 import { useSessions } from '../sessions/SessionsContext.ts';
@@ -148,6 +149,7 @@ export function LockGate() {
     // Everything the lock protected goes first: open sessions, live sign-ins in memory,
     // remote screen thumbnails, and every stored password, token and TOTP seed.
     sessions.closeAll();
+    clearDirectVncPasswords();
     await auth.signOutLocally(await profiles.list());
     await profiles.clearThumbnails().catch(() => undefined);
     log.info('lock', 'lock turned off from the lock screen; saved sign-ins removed');

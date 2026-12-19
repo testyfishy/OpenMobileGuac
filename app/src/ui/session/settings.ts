@@ -221,6 +221,8 @@ export interface SessionSettings {
   ibeamTypePill?: boolean;
   /** Show a 3x local optical magnifier loupe during precision touch-and-hold. */
   precisionLoupe?: boolean;
+  /** v2.1: Show a compact live RTT / FPS / link health telemetry HUD overlay. */
+  telemetryHud?: boolean;
 }
 
 export type TapDismissMode = 'off' | 'hide-click' | 'hide-only';
@@ -282,7 +284,7 @@ export const DEFAULT_SESSION_SETTINGS: ResolvedSessionSettings = {
   remoteScale: 100,
   viewOnly: false,
   terminalPinchFont: false,
-  commandKey: 'super',
+  commandKey: 'auto',
   toolbarStyle: 'dock-bottom',
   toolbarLandscape: 'away',
   toolbarItems: null,
@@ -312,6 +314,7 @@ export const DEFAULT_SESSION_SETTINGS: ResolvedSessionSettings = {
   predictiveEcho: true,
   ibeamTypePill: true,
   precisionLoupe: false,
+  telemetryHud: false,
 };
 
 export const MIN_POINTER_SPEED = 0.25;
@@ -426,7 +429,7 @@ export function normalizeSessionSettings(
     remoteScale: clampTo(raw['remoteScale'], 'remoteScale'),
     viewOnly: bool(raw['viewOnly'], d.viewOnly),
     terminalPinchFont: bool(raw['terminalPinchFont'], d.terminalPinchFont),
-    commandKey: oneOf(raw['commandKey'], ['super', 'ctrl'] as const, d.commandKey),
+    commandKey: oneOf(raw['commandKey'], ['auto', 'super', 'ctrl'] as const, d.commandKey),
     toolbarStyle: oneOf(raw['toolbarStyle'], TOOLBAR_STYLES, d.toolbarStyle),
     toolbarLandscape: oneOf(raw['toolbarLandscape'], TOOLBAR_LANDSCAPE, d.toolbarLandscape),
     toolbarItems: normalizeToolbarItems(raw['toolbarItems']),
@@ -464,6 +467,7 @@ export function normalizeSessionSettings(
     predictiveEcho: bool(raw['predictiveEcho'], d.predictiveEcho),
     ibeamTypePill: bool(raw['ibeamTypePill'], d.ibeamTypePill),
     precisionLoupe: bool(raw['precisionLoupe'], d.precisionLoupe),
+    telemetryHud: bool(raw['telemetryHud'], d.telemetryHud),
   };
 }
 
@@ -533,6 +537,7 @@ export const INPUT_SETTING_KEYS = [
   'predictiveEcho',
   'ibeamTypePill',
   'precisionLoupe',
+  'telemetryHud',
 ] as const satisfies readonly (keyof SessionSettings)[];
 
 /**

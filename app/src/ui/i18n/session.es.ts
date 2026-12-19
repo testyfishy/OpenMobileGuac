@@ -463,8 +463,8 @@ export const sessionEs: SessionStrings = {
     percent: (n: number) => `${n} %`,
     commandKey: 'Tecla Comando (⌘) de un teclado físico',
     commandKeyHint:
-      'Teclados de iPad y Mac. Control: ⌘C, ⌘V y ⌘Z copian, pegan y deshacen en Windows y Linux. Tecla Windows: como la app web de Guacamole (⌘ es la tecla Windows).',
-    commandKeyOptions: { super: 'Tecla Windows', ctrl: 'Control' },
+      'Automático asigna ⌘C/⌘V/⌘Z a Control en teclados de iPad y Mac para equipos Windows y Linux. También puedes forzar Control o tecla Windows.',
+    commandKeyOptions: { auto: 'Auto (Ctrl en iPad)', super: 'Tecla Windows', ctrl: 'Control' },
   },
 
   gestures: {
@@ -677,6 +677,9 @@ export const sessionEs: SessionStrings = {
     modeSpeedHint:
       'Por defecto · resolución 1×, JPEG/PNG rápidos (sin WebP lento) y clics al instante.',
     modeQualityHint: 'Resolución Retina completa con máxima nitidez de texto y color.',
+    telemetryHud: 'HUD de latencia y FPS en vivo',
+    telemetryHudHint:
+      'Muestra un indicador compacto de RTT y fotogramas por segundo durante la sesión',
   },
 
   input: {

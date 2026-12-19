@@ -18,6 +18,7 @@
 import { getV2Flags } from '../../core/v2Flags.ts';
 import type { DamageRect } from '../../session/precision/DamageTracker.ts';
 import { base64ToBytes } from '../../session/transfer/savedFiles.ts';
+import { getSharedTileDecodePool, type TileDecodePool } from './TileDecodePool.ts';
 
 export interface CloseableImage {
   readonly width?: number;
@@ -109,6 +110,11 @@ export interface SafeDisplayAdapterOptions {
    * Defaults to `getV2Flags().directLayerFlush`.
    */
   readonly directLayerFlush?: boolean;
+  /**
+   * Opt-7 (v2.1) override: off-main-thread Web Worker Base64 + `createImageBitmap` pool.
+   * Pass `null` to disable or inject a custom `TileDecodePool` for deterministic tests.
+   */
+  readonly tileDecodePool?: TileDecodePool | null;
 }
 
 interface PendingDecode {
@@ -282,6 +288,7 @@ export class SafeDisplayAdapter {
   skippedChannelMasks = 0;
   directLayerFlushes = 0;
   directImageDecodes = 0;
+  workerTileDecodes = 0;
 
   private isDirectFlushEnabled(): boolean {
     return this.opts.directLayerFlush ?? getV2Flags().directLayerFlush;
@@ -607,6 +614,17 @@ export class SafeDisplayAdapter {
     return typeof g.createImageBitmap === 'function' ? g.createImageBitmap.bind(g) : null;
   }
 
+  private getTileDecodePool(): TileDecodePool | null {
+    if (this.opts.tileDecodePool !== undefined) return this.opts.tileDecodePool;
+    // Respect explicit unit-test decoder overrides (`imageDecoderCtor` / `createImageBitmapFn`).
+    if (this.opts.imageDecoderCtor !== undefined || this.opts.createImageBitmapFn !== undefined) {
+      return null;
+    }
+    if (!getV2Flags().offMainThreadTileDecode) return null;
+    const pool = getSharedTileDecodePool();
+    return pool && pool.available ? pool : null;
+  }
+
   private decodeStreamIntoLayer(
     layer: LayerLike,
     x: number,
@@ -614,6 +632,71 @@ export class SafeDisplayAdapter {
     stream: StreamLike,
     mimetype: string,
   ): void {
+    const visible = isVisibleLayer(this.display, layer);
+    const workerPool = visible ? this.getTileDecodePool() : null;
+
+    if (workerPool) {
+      // Opt-7 (v2.1): offload Base64 decoding + Blob + createImageBitmap completely off the
+      // UI thread into a dedicated module Worker, transferring zero-copy ImageBitmaps back.
+      const slot = this.createPendingSlot(false);
+      const targetDamage = this.openDamage;
+      this.pushDrawSlotOp(layer, x, y, slot);
+
+      const b64Chunks: string[] = [];
+      slot.cancel = () => {
+        stream.onblob = null;
+        stream.onend = null;
+        b64Chunks.length = 0;
+      };
+      stream.onblob = (b64) => {
+        if (!slot.cancelled && !this.disposed && b64.length > 0) b64Chunks.push(b64);
+      };
+      stream.onend = () => {
+        stream.onblob = null;
+        stream.onend = null;
+        slot.wireComplete = true;
+        if (slot.cancelled || this.disposed || b64Chunks.length === 0) {
+          b64Chunks.length = 0;
+          slot.settled = true;
+          this.tryFlush();
+          return;
+        }
+        const payload = b64Chunks.slice();
+        b64Chunks.length = 0;
+        const job = workerPool.decode(mimetype, payload);
+        slot.cancel = job.cancel;
+        this.workerTileDecodes++;
+        this.tryEarlyAck();
+
+        void job.promise
+          .then((bitmap) => {
+            if (slot.cancelled || this.disposed) {
+              safeCloseResource(bitmap);
+              this.closedResources++;
+              return;
+            }
+            slot.image = bitmap;
+            this.decodedFrames++;
+            const { w, h } = imageDimensions(bitmap);
+            if (w > 0 && h > 0) {
+              const off = layerOffset(layer);
+              targetDamage.push({ x: x + off.x, y: y + off.y, w, h });
+            }
+          })
+          .catch((err) => {
+            if (!slot.cancelled) {
+              this.decodeErrors++;
+              this.opts.onDecodeError?.(mimetype, err);
+            }
+          })
+          .finally(() => {
+            slot.settled = true;
+            this.tryFlush();
+          });
+      };
+      return;
+    }
+
     const DecoderCtor = this.getImageDecoderCtor();
     const createBitmap = this.getCreateImageBitmap();
 

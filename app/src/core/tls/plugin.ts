@@ -96,6 +96,11 @@ export type NativeSocketEvent =
       readonly der?: string;
     };
 
+export type NativeTcpEvent =
+  | { readonly id: string; readonly type: 'open' }
+  | { readonly id: string; readonly type: 'data'; readonly data: string }
+  | { readonly id: string; readonly type: 'close'; readonly error?: string };
+
 export interface PinnedTlsPlugin {
   /**
    * Connects to the URL's host and port, completes as much of a TLS handshake as needed to
@@ -116,6 +121,11 @@ export interface PinnedTlsPlugin {
   /** The last `messages` event for this socket has been processed. */
   ack(options: { id: string }): Promise<void>;
   closeSocket(options: { id: string; code: number; reason: string }): Promise<void>;
+  /** v2.1 Direct LAN VNC: native raw TCP socket with TCP_NODELAY (bypasses guacd). */
+  openTcp?(options: { id: string; host: string; port: number; timeoutMs: number }): Promise<void>;
+  sendTcp?(options: { id: string; data: string }): Promise<void>;
+  ackTcp?(options: { id: string }): Promise<void>;
+  closeTcp?(options: { id: string }): Promise<void>;
   addListener(
     eventName: 'socket',
     listener: (event: NativeSocketEvent) => void,
