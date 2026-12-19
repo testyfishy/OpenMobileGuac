@@ -79,7 +79,13 @@ export interface NativeSocketOpen {
  */
 export type NativeSocketEvent =
   | { readonly id: string; readonly type: 'open'; readonly protocol?: string }
-  | { readonly id: string; readonly type: 'messages'; readonly messages: readonly string[] }
+  | {
+      readonly id: string;
+      readonly type: 'messages';
+      readonly messages?: readonly string[];
+      /** Opt-6: single concatenated Guacamole instruction payload (self-delimiting by `;`). */
+      readonly payload?: string;
+    }
   | {
       readonly id: string;
       readonly type: 'close';

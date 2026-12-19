@@ -418,19 +418,19 @@ function ConnectionRow({
             .join(', ')}
         >
           {thumbnail ? (
-            <img className="row-thumb" src={thumbnail} alt="" width={64} height={40} />
+            <img className="row-thumb" src={thumbnail} alt="" width={52} height={36} />
           ) : (
             <span className={`row-icon row-icon-${connection.protocol.toLowerCase() || 'other'}`}>
               <Icon name={protocolIcon(connection.protocol)} />
             </span>
           )}
           <span className="row-text">
-            <span className="row-title">
-              {connection.name}
+            <span className="row-title">{connection.name}</span>
+            <span className="row-subtitle">
+              {subtitle ? <span className="row-subtitle-text">{subtitle}</span> : null}
               {open ? <OpenBadge /> : null}
               {inUse > 0 ? <InUseBadge count={inUse} /> : null}
             </span>
-            <span className="row-subtitle">{subtitle}</span>
           </span>
         </button>
         <div className="row-trailing">

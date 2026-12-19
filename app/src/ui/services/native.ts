@@ -133,8 +133,15 @@ export async function saveTextFile(
         directory: Directory.Cache,
         encoding: Encoding.UTF8,
       });
-      await Share.share({ title: fileName, url: written.uri, dialogTitle: fileName });
-      return true;
+      try {
+        await Share.share({ title: fileName, url: written.uri, dialogTitle: fileName });
+        return true;
+      } finally {
+        // S4: remove exported text/backup file from app cache once the share sheet finishes.
+        void Filesystem.deleteFile({ path: fileName, directory: Directory.Cache }).catch(
+          () => undefined,
+        );
+      }
     }
     const url = URL.createObjectURL(new Blob([text], { type: mime }));
     const a = document.createElement('a');
@@ -270,7 +277,8 @@ export async function setPrivacyScreen(on: boolean): Promise<void> {
   try {
     if (on) {
       await PrivacyScreen.enable({
-        android: { dimBackground: true, privacyModeOnActivityHidden: 'none' },
+        // S5: dim Android window when hidden so remote desktop frames never leak in recents.
+        android: { dimBackground: true, privacyModeOnActivityHidden: 'dim' },
         ios: { blurEffect: 'dark' },
       });
     } else {

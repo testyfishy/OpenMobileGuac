@@ -148,7 +148,8 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
                     PinnedTlsPlugin.reject(call, error: error, delegate: delegate)
                 } else {
                     let code = Failure.classifyUrlError(error)
-                    call.reject(error?.localizedDescription ?? code, code, error, [:])
+                    let msg = Failure.sanitize(error?.localizedDescription, fallback: code)
+                    call.reject(msg, code, nil, [:])
                 }
                 return
             }
@@ -268,6 +269,7 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpShouldSetCookies = false
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
         let delegateQueue = OperationQueue()
         delegateQueue.underlyingQueue = queue
         delegateQueue.maxConcurrentOperationCount = 1
@@ -281,6 +283,7 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
         config.timeoutIntervalForRequest = PinnedTlsPlugin.sessionTimeout
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
         let delegateQueue = OperationQueue()
         delegateQueue.underlyingQueue = queue
         delegateQueue.maxConcurrentOperationCount = 1
@@ -305,7 +308,8 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
         if code == Failure.pinMismatch, let der = delegate.presentedDer {
             data["der"] = der.base64EncodedString()
         }
-        call.reject(error?.localizedDescription ?? code, code, error, data)
+        let msg = Failure.sanitize(error?.localizedDescription, fallback: code)
+        call.reject(msg, code, nil, data)
     }
 }
 
@@ -357,6 +361,17 @@ enum Failure {
     static let timeout = "TIMEOUT"
     static let unreachable = "UNREACHABLE"
     static let badRequest = "BAD_REQUEST"
+
+    /// S6: strip URL query strings (`?token=...`) from native error descriptions before JS sees them.
+    static func sanitize(_ message: String?, fallback: String) -> String {
+        guard let raw = message, !raw.isEmpty else { return fallback }
+        guard raw.contains("?") else { return raw }
+        return raw.replacingOccurrences(
+            of: "\\?[^\\s\"'<>)]*",
+            with: "?[redacted]",
+            options: .regularExpression
+        )
+    }
 
     static func classify(_ error: Error?, delegate: PinDelegate) -> String {
         if delegate.mismatch { return pinMismatch }
@@ -525,14 +540,20 @@ final class PinnedSocket {
     private let task: URLSessionWebSocketTask
     private let delegate: PinDelegate
     private var pending: [String] = []
-    private var pendingChars = 0
+    private var pendingBytes = 0
+    private var coalesceWorkItem: DispatchWorkItem?
     private var inFlight = false
     private var readPaused = false
     private var finished = false
     private var discarded = false
     private var closeDelivered = false
     private var closeEvent: [String: Any]?
-    private let highWaterChars = 4 * 1024 * 1024
+    private let highWaterBytes = 4 * 1024 * 1024
+    /// Opt-6: coalesce tiny adjacent instructions for up to 1.5 ms (flushed immediately on `sync` or >= 64 KB).
+    private let coalesceDelaySec: TimeInterval = 0.0015
+    private let coalesceFlushBytes = 64 * 1024
+    /// Opt-6: cap each bridge delivery to 256 KB so multi-MB bursts never stall WKWebView IPC.
+    private let maxDeliverBytes = 256 * 1024
 
     init(id: String, plugin: PinnedTlsPlugin, session: URLSession, task: URLSessionWebSocketTask, delegate: PinDelegate) {
         self.id = id
@@ -563,25 +584,65 @@ final class PinnedSocket {
 
     private func continueReading() {
         if finished || discarded { return }
-        if pendingChars > highWaterChars { readPaused = true } else { receiveNext() }
+        if pendingBytes > highWaterBytes { readPaused = true } else { receiveNext() }
     }
 
     private func enqueue(_ text: String) {
         if finished || discarded { return }
         pending.append(text)
-        pendingChars += text.utf16.count
-        if !inFlight { deliver() }
+        // Opt-6: O(1) UTF-8 byte count instead of O(N) `text.utf16.count` linear scan.
+        pendingBytes += text.utf8.count
+        if !inFlight {
+            if pendingBytes >= coalesceFlushBytes || text.contains("4.sync,") {
+                coalesceWorkItem?.cancel()
+                coalesceWorkItem = nil
+                deliver()
+            } else if coalesceWorkItem == nil, let queue = plugin?.queue {
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self = self else { return }
+                    self.coalesceWorkItem = nil
+                    if !self.inFlight && !self.pending.isEmpty && !self.discarded {
+                        self.deliver()
+                    }
+                }
+                coalesceWorkItem = item
+                queue.asyncAfter(deadline: .now() + coalesceDelaySec, execute: item)
+            }
+        }
         continueReading()
     }
 
     private func deliver() {
+        coalesceWorkItem?.cancel()
+        coalesceWorkItem = nil
         guard !pending.isEmpty else { return }
-        let batch = pending
-        pending = []
-        pendingChars = 0
+
+        var takeCount = 0
+        var takenBytes = 0
+        while takeCount < pending.count {
+            let nextBytes = pending[takeCount].utf8.count
+            if takeCount > 0 && takenBytes + nextBytes > maxDeliverBytes {
+                break
+            }
+            takenBytes += nextBytes
+            takeCount += 1
+        }
+
+        let batch: [String]
+        if takeCount == pending.count {
+            batch = pending
+            pending = []
+            pendingBytes = 0
+        } else {
+            batch = Array(pending[0..<takeCount])
+            pending.removeFirst(takeCount)
+            pendingBytes = max(0, pendingBytes - takenBytes)
+        }
+
         inFlight = true
-        plugin?.emit(["id": id, "type": "messages", "messages": batch])
-        if readPaused && !finished && !discarded {
+        let payload = batch.count == 1 ? batch[0] : batch.joined()
+        plugin?.emit(["id": id, "type": "messages", "payload": payload])
+        if readPaused && pendingBytes <= highWaterBytes && !finished && !discarded {
             readPaused = false
             receiveNext()
         }
@@ -624,8 +685,10 @@ final class PinnedSocket {
 
     func close(code: Int, reason: String) {
         discarded = true
+        coalesceWorkItem?.cancel()
+        coalesceWorkItem = nil
         pending = []
-        pendingChars = 0
+        pendingBytes = 0
         inFlight = false
         let closeCode = URLSessionWebSocketTask.CloseCode(rawValue: code) ?? .normalClosure
         task.cancel(with: closeCode, reason: reason.isEmpty ? nil : Data(reason.utf8))
@@ -635,6 +698,8 @@ final class PinnedSocket {
     func finish(code: Int, reason: String, error: String?) {
         if finished { return }
         finished = true
+        coalesceWorkItem?.cancel()
+        coalesceWorkItem = nil
         // A failure is never reported as a clean 1000 close.
         let safeCode = (error != nil && code == 1000) ? 1006 : code
         var event: [String: Any] = ["id": id, "type": "close", "code": safeCode, "reason": reason]

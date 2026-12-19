@@ -11,6 +11,35 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-18
+
+### Added
+
+- **VNC Streaming Engine v2 (A/B-proven `2.67×` composite speedup / `-62.5%` CPU time on high-motion VNC streams, `1.87×` on dense IDE streams)**:
+  - **`FastWebSocketTunnel` (`Opt-1`, `3.48×` faster isolated):** Replaces vendored `Guacamole.WebSocketTunnel` on unpinned `ws://` / system-trusted `wss://` servers with zero-regex `FastGuacParser`, a single 250 ms interval liveness/ping watchdog (eliminating 100% of per-message `setTimeout`/`clearTimeout` thrash), and microtask outbound instruction coalescing (joining same-tick input bursts into a single WebSocket text frame with synchronous flush on `disconnect()`).
+  - **SIMD Base64 decoding (`Opt-2`, `2.49×`–`4.01×` faster isolated):** Uses native `Uint8Array.fromBase64` on Safari 18.2+ / iOS WKWebView and modern V8, falling back cleanly to C++-backed `atob()` on older WebViews.
+  - **Direct Layer Flush, `channelMask` deduplication & `BufferSource` `ImageDecoder` (`Opt-3`, `1.16×`–`2.40×` faster isolated):** Caches per-layer `channelMask` (skipping >99.9% of redundant `globalCompositeOperation` writes, cleanly invalidated on `push`/`pop`/`reset`/`resize`/`dispose`), executes settled `drawImage`/`copy`/`rect`/`fillColor` ops directly on `Layer` when `Display.statisticWindow === 0` (bypassing `Display.js`'s second `Task`/`Frame` closure queue), and passes `Uint8Array` directly to `ImageDecoder` instead of allocating a WHATWG `ReadableStream` per VNC tile.
+  - **Zero-Thrash Hot Path (`Opt-4`, `6.73×`–`8.92×` faster isolated):** Detaches the hidden software cursor node via `display.showCursor(false)`, adds zero-allocation `SyncGovernor.markInboundActivity`, batches per-instruction traffic timestamps every 16 instructions / `sync` (`-92.9%` clock syscalls), activates `Display.statisticWindow` lazily only while InfoSheet polls, uses zero-copy `captureDisplayCanvas()` for Picture in Picture triggered on `onFrameFlushed`, and encodes background thumbnails asynchronously via `canvas.toBlob()`.
+  - **Native Pinned-TLS Bridge Coalescing (`Opt-6`, `2.39×` faster isolated):** Coalesces inbound native WebSocket frames into a single self-delimiting Guacamole `payload` string (`1.5 ms` / `64 KB` / `4.sync,` micro-batch capped at `256 KB` per bridge crossing — `-96.7%` IPC crossings), replaces O(N) `text.utf16.count` with O(1) `text.utf8.count` in Swift, and uses a single 250 ms watchdog in `NativeBridgeTunnel`.
+  - **Reproducible Isolated & Composite A/B Benchmark Suite (`npm run bench:v2`):** Feature-flagged via `app/src/core/v2Flags.ts` (`Opt-5` dropped empirically after A/B showed `0.90×`–`1.06×` on V8) with 15-round interleaved ABBA timing and structural resource counters.
+
+### Security
+
+- **S1 — Prevented iOS redirect token replay & pin bypass on downloads:** Disabled Capacitor's iOS `Filesystem.downloadFile` (which ignores `disableRedirects: true`) and disabled HTTP stream downloads for certificate-pinned origins so downloads always stay inside the authenticated, pinned Guacamole in-band tunnel.
+- **S2 — Protocol & stream DoS caps:** Added `maxArgs: 64` (`TOO_MANY_ARGS`) and `maxInstructionChars: 16 MiB` (`INSTRUCTION_TOO_LARGE`) guards in `FastGuacParser`, `1 MiB` cap with abort ACK (`0x0300`) in `readTextStream`, `4 MiB` cap on directory listings in `TransferManager.list()`, and a `16 MiB` incoming WebSocket frame cap in Android `PinnedSocket`.
+- **S3 — Closed all `viewOnly` bypasses:** Gated `SessionController.setArgument()` (including terminal pinch font size), `scheduleMatchSize()`, `TransferManager.upload()`, `FilesSheet` upload actions, `clipboardSendOnConnect`, `clipboardAutoSendOnFocus`, `paste.stillAllowed`, and `typeClipboard` on `!viewOnly`.
+- **S4 — Post-gate secret hygiene & cache cleanup:** `AuthService.loadTotpSeed()` now awaits `ready()` before touching secure storage and re-reads after the biometric gate; `ConnectionSecrets.recall()` always re-reads after `mayUseStored()` to prevent TOCTOU leaks; `saveTextFile()` deletes temp cache files after sharing; `LockGate.resetLock()` clears saved thumbnails.
+- **S5 — Clipboard, textarea & Android recents privacy:** Wipes in-memory clipboard history and `lastAutoSent` on session end, resets the hidden input textarea on hide/teardown, bounds unsolicited remote-to-device clipboard writes to `64 KiB`, and sets Android `PrivacyScreen` `privacyModeOnActivityHidden: 'dim'`.
+- **S6 — Redacted URL query strings from native error messages:** Stripped `?token=...` query parameters in Swift and Kotlin `PinnedTls` `Failure.sanitize(...)` before rejecting calls to JS.
+- **S7 — TLS 1.2 minimum & OkHttp pool cleanup:** Enforced `.TLSv12` on iOS `URLSessionConfiguration` and `ConnectionSpec.MODERN_TLS` on Android OkHttp, and evicted connection pools / shut down executors on client cache rollover.
+
+### Fixed
+
+- **Connections list & iPhone Duo UI polish:**
+  - Added global `white-space: nowrap; flex: none;` to `.badge` so `Open` (and `In use`, `Demo`, `Shared`, etc.) never wraps mid-word into `Op / en`.
+  - Moved `<OpenBadge />` and `<InUseBadge />` onto the `.row-subtitle` line alongside the protocol (`VNC  Open`), unified `.row-thumb` to `52×36` with a hairline border matching `.row-icon` height, switched title wrapping to `break-word`, and tightened trailing Star/Info action spacing so connection titles have full horizontal room.
+  - Replaced the off-center floating `"N sessions open [Show]"` pill with a frosted docked bottom bar (`.sessions-indicator-dock`) pinned strictly inside `inset-inline: var(--safe-left) var(--safe-right)` with bottom scroll clearance so list cards are never overlapped.
+
 ## [1.2.1] - 2026-12-10
 
 ### Fixed

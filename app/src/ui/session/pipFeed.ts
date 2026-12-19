@@ -166,6 +166,9 @@ export function closePipWindow(): void {
     .catch(() => undefined);
 }
 
+export type PipCanvasSource =
+  HTMLCanvasElement | { readonly canvas: HTMLCanvasElement; readonly disposable: boolean } | null;
+
 export class PipFeed {
   private readonly id = ++lastId;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -182,7 +185,7 @@ export class PipFeed {
   private openedAt = 0;
 
   /** The current picture of the remote display, or null when there is none. */
-  private readonly source: () => HTMLCanvasElement | null;
+  private readonly source: () => PipCanvasSource;
   private readonly log: (message: string) => void;
   /** The source makes a new canvas per call (`Display.flatten`): release it after use. */
   private readonly disposableSource: boolean;
@@ -192,7 +195,7 @@ export class PipFeed {
   private readonly onOpenFailed: (() => void) | undefined;
 
   constructor(
-    source: () => HTMLCanvasElement | null,
+    source: () => PipCanvasSource,
     log: (message: string) => void,
     options: {
       readonly disposableSource?: boolean;
@@ -332,9 +335,16 @@ export class PipFeed {
 
   private capture(): string | null {
     let src: HTMLCanvasElement | null = null;
+    let shouldDispose = this.disposableSource;
     try {
-      src = this.source();
-      if (!src) return null;
+      const provided = this.source();
+      if (!provided) return null;
+      if ('canvas' in provided && 'disposable' in provided) {
+        src = provided.canvas;
+        shouldDispose = provided.disposable;
+      } else {
+        src = provided;
+      }
       const size = pipFrameSize(src.width, src.height);
       if (size.width === 0) return null;
       const out = (this.scratch ??= document.createElement('canvas'));
@@ -350,8 +360,8 @@ export class PipFeed {
     } catch {
       return null;
     } finally {
-      // WebKit counts canvas memory per page: free the full-size copy now, not at GC.
-      if (src && this.disposableSource) {
+      // WebKit counts canvas memory per page: free any temporary copy now, not at GC.
+      if (src && shouldDispose) {
         src.width = 0;
         src.height = 0;
       }

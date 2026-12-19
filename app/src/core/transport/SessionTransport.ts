@@ -1,5 +1,7 @@
 import { buildTunnelUrls } from '../api/tunnel.ts';
 import type { AuthSession } from '../models/AuthSession.ts';
+import { getV2Flags } from '../v2Flags.ts';
+import { FastWebSocketTunnel } from './FastWebSocketTunnel.ts';
 import {
   ReplayTransport,
   type RecordedInstruction,
@@ -35,11 +37,18 @@ export interface SessionTransport {
  * absolute `ws(s)://<base>/websocket-tunnel` URL (see `buildTunnelUrls` for why it must be
  * absolute).
  */
-export function createWebSocketTransport(Tunnel: TunnelConstructor): SessionTransport {
+export function createWebSocketTransport(
+  Tunnel: TunnelConstructor,
+  deps?: GuacamoleProtocolDeps,
+): SessionTransport {
   return {
     kind: 'websocket',
     createTunnel(session) {
-      return new Tunnel(buildTunnelUrls(session.baseUrl).websocket);
+      const url = buildTunnelUrls(session.baseUrl).websocket;
+      if (deps && getV2Flags().fastWebSocketTunnel) {
+        return new FastWebSocketTunnel({ url, deps });
+      }
+      return new Tunnel(url);
     },
   };
 }
@@ -60,8 +69,9 @@ export interface PinnedTunnelSupport {
 export function createPinAwareTransport(
   Tunnel: TunnelConstructor,
   pinned: PinnedTunnelSupport | undefined,
+  fastDeps?: GuacamoleProtocolDeps,
 ): SessionTransport {
-  const websocket = createWebSocketTransport(Tunnel);
+  const websocket = createWebSocketTransport(Tunnel, fastDeps);
   if (!pinned) return websocket;
   return {
     kind: 'native-bridge',

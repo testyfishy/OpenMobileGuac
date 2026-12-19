@@ -220,6 +220,7 @@ describe('Pillar 5: Failure-mode & chaos hardening', () => {
 
       const adapter = new SafeDisplayAdapter(display, {
         imageDecoderCtor: HangingImageDecoder as unknown as ImageDecoderCtor,
+        directLayerFlush: false,
       });
 
       const stream: StreamLike = { onblob: null, onend: null };

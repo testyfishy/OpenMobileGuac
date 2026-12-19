@@ -97,15 +97,19 @@ export function SessionLayer() {
         ))}
       </div>
       {active ? null : (
-        <button
-          type="button"
-          className="sessions-indicator"
-          onClick={() => sessions.setSwitcherOpen(true)}
-        >
-          <span className="active-dot-mark" aria-hidden="true" />
-          {strings.session.indicator(list.length)}
-          <span className="sessions-indicator-action">{strings.session.show}</span>
-        </button>
+        <div className="sessions-indicator-dock">
+          <button
+            type="button"
+            className="sessions-indicator"
+            onClick={() => sessions.setSwitcherOpen(true)}
+          >
+            <span className="sessions-indicator-label">
+              <span className="active-dot-mark" aria-hidden="true" />
+              {strings.session.indicator(list.length)}
+            </span>
+            <span className="sessions-indicator-action">{strings.session.show}</span>
+          </button>
+        </div>
       )}
       {sessions.switcherOpen ? <SessionSwitcher /> : null}
     </>

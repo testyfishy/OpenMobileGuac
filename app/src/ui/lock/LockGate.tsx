@@ -145,10 +145,11 @@ export function LockGate() {
 
   const resetLock = async () => {
     setConfirmReset(false);
-    // Everything the lock protected goes first: open sessions, live sign-ins in memory, and
-    // every stored password, token and TOTP seed (sign-out on the servers is best effort).
+    // Everything the lock protected goes first: open sessions, live sign-ins in memory,
+    // remote screen thumbnails, and every stored password, token and TOTP seed.
     sessions.closeAll();
     await auth.signOutLocally(await profiles.list());
+    await profiles.clearThumbnails().catch(() => undefined);
     log.info('lock', 'lock turned off from the lock screen; saved sign-ins removed');
     update({ ...settingsRef.current, lock: { ...settingsRef.current.lock, enabled: false } });
     lock.setEnabled(false);

@@ -23,6 +23,7 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.withLock
+import okhttp3.ConnectionSpec
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Response
@@ -151,7 +152,15 @@ object PinnedClients {
     fun forEndpoint(endpoint: Endpoint, pins: Set<String>): OkHttpClient {
         val key = "${endpoint.host}|${endpoint.port}|${pins.sorted().joinToString(",")}"
         cache[key]?.let { return it }
-        if (cache.size > 16) cache.clear()
+        if (cache.size > 16) {
+            // S7: evict idle sockets and shut down dispatcher executors cleanly on cache rollover.
+            val old = cache.values.toList()
+            cache.clear()
+            for (c in old) {
+                c.connectionPool.evictAll()
+                c.dispatcher.executorService.shutdown()
+            }
+        }
         val trust = PinTrustManager(pins)
         val context = SSLContext.getInstance("TLS")
         context.init(null, arrayOf<TrustManager>(trust), null)
@@ -170,6 +179,8 @@ object PinnedClients {
         val client = OkHttpClient.Builder()
             .sslSocketFactory(context.socketFactory, trust)
             .hostnameVerifier(verifier)
+            // S7: require TLS 1.2+ (no TLS 1.0/1.1 downgrade).
+            .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
             .followRedirects(false)
             .followSslRedirects(false)
             .addInterceptor(sameEndpoint)
@@ -187,6 +198,14 @@ object Failure {
     const val TIMEOUT = "TIMEOUT"
     const val UNREACHABLE = "UNREACHABLE"
     const val BAD_REQUEST = "BAD_REQUEST"
+
+    private val QUERY_RE = Regex("\\?[^\\s\"'<>)]*")
+
+    /** S6: strip URL query strings (`?token=...`) from exception messages before returning to JS. */
+    fun sanitize(message: String?, fallback: String): String {
+        if (message.isNullOrEmpty()) return fallback
+        return if ('?' in message) QUERY_RE.replace(message, "?[redacted]") else message
+    }
 
     /** (code, presented certificate for PIN_MISMATCH). */
     fun classify(t: Throwable): Pair<String, ByteArray?> {
@@ -227,6 +246,8 @@ class PinnedSocket(
     val id: String,
     private val events: SocketEvents,
     private val highWaterChars: Long = 4L * 1024 * 1024,
+    private val maxDeliverChars: Long = 256L * 1024,
+    private val maxIncomingMessageChars: Int = 16 * 1024 * 1024,
 ) : WebSocketListener() {
     private val lock = ReentrantLock()
     private val drained = lock.newCondition()
@@ -265,6 +286,12 @@ class PinnedSocket(
     }
 
     private fun enqueue(text: String) {
+        // S2: cap individual incoming WebSocket frame at 16 MiB (matching iOS `maximumMessageSize`).
+        if (text.length > maxIncomingMessageChars) {
+            webSocket?.close(1009, "Message too big")
+            finish(1009, "Message too big", Failure.UNREACHABLE, null)
+            return
+        }
         var batch: List<String>? = null
         lock.withLock {
             if (discarded || finished) return
@@ -326,9 +353,24 @@ class PinnedSocket(
     }
 
     private fun takeLocked(): List<String> {
-        val batch = ArrayList(pending)
-        pending.clear()
-        pendingChars = 0
+        var takeCount = 0
+        var takenChars = 0L
+        while (takeCount < pending.size) {
+            val nextLen = pending[takeCount].length.toLong()
+            if (takeCount > 0 && takenChars + nextLen > maxDeliverChars) break
+            takenChars += nextLen
+            takeCount++
+        }
+        val batch: List<String>
+        if (takeCount == pending.size) {
+            batch = ArrayList(pending)
+            pending.clear()
+            pendingChars = 0
+        } else {
+            batch = ArrayList(pending.subList(0, takeCount))
+            pending.subList(0, takeCount).clear()
+            pendingChars = (pendingChars - takenChars).coerceAtLeast(0L)
+        }
         inFlight = true
         drained.signalAll()
         return batch

@@ -11,8 +11,15 @@
  * Conforms 100% to `protocol-conformance/vectors/parser.json`.
  */
 
+import { getV2Flags } from '../v2Flags.ts';
+
 export type GuacParseErrorCode =
-  'EMPTY_LENGTH' | 'NON_NUMERIC_LENGTH' | 'OVERFLOW_LENGTH' | 'INVALID_TERMINATOR';
+  | 'EMPTY_LENGTH'
+  | 'NON_NUMERIC_LENGTH'
+  | 'OVERFLOW_LENGTH'
+  | 'INVALID_TERMINATOR'
+  | 'TOO_MANY_ARGS'
+  | 'INSTRUCTION_TOO_LARGE';
 
 export class GuacParseError extends Error {
   readonly code: GuacParseErrorCode;
@@ -27,6 +34,16 @@ export class GuacParseError extends Error {
 export interface FastGuacParserOptions {
   readonly maxLengthDigits?: number;
   readonly maxElementCodePoints?: number;
+  /** Maximum number of arguments per instruction (S2 DoS protection). Default 64. */
+  readonly maxArgs?: number;
+  /** Maximum cumulative code units across a single instruction (S2 DoS protection). Default 16 MiB. */
+  readonly maxInstructionChars?: number;
+  /**
+   * Opt-5 override: when true, uses sticky cursor high-surrogate indexing so coalesced batches
+   * containing emoji/non-ASCII elements never force per-element regex re-scans on `blob` tiles.
+   * Defaults to `getV2Flags().asciiBlobFastPath`.
+   */
+  readonly asciiBlobFastPath?: boolean;
   /**
    * When true (default, matching `Guacamole.Parser`), malformed input throws a
    * `GuacParseError` after invoking `onerror`. When false, `onerror` is invoked and the
@@ -37,6 +54,8 @@ export interface FastGuacParserOptions {
 
 export const DEFAULT_MAX_LENGTH_DIGITS = 10;
 export const DEFAULT_MAX_ELEMENT_CODE_POINTS = 16_777_216;
+export const DEFAULT_MAX_ARGS = 64;
+export const DEFAULT_MAX_INSTRUCTION_CHARS = 16_777_216;
 
 type ParseState = 'length' | 'element' | 'terminator' | 'error';
 
@@ -50,6 +69,8 @@ const LOW_SURROGATE_MAX = 0xdfff;
  * without scanning) on 1-byte Latin1 strings (all ASCII/Base64 Guacamole wire traffic).
  */
 const HIGH_SURROGATE_RE = /[\uD800-\uDBFF]/;
+/** Global variant for Opt-5 lazy next-surrogate cursor search across coalesced packets. */
+const HIGH_SURROGATE_G = /[\uD800-\uDBFF]/g;
 
 /**
  * Counts Unicode scalar/code points in `str`.
@@ -93,12 +114,16 @@ export class FastGuacParser {
 
   private readonly maxLengthDigits: number;
   private readonly maxElementCodePoints: number;
+  private readonly maxArgs: number;
+  private readonly maxInstructionChars: number;
+  private readonly asciiBlobFastPathOpt: boolean | undefined;
   private readonly throwOnError: boolean;
 
   private state: ParseState = 'length';
   private lengthDigits = 0;
   private targetCodePoints = 0;
   private remainingCodePoints = 0;
+  private currentInstructionChars = 0;
   private pendingHighSurrogate = '';
   private elementParts: string[] = [];
   private hasOpcode = false;
@@ -113,6 +138,9 @@ export class FastGuacParser {
   constructor(options: FastGuacParserOptions = {}) {
     this.maxLengthDigits = options.maxLengthDigits ?? DEFAULT_MAX_LENGTH_DIGITS;
     this.maxElementCodePoints = options.maxElementCodePoints ?? DEFAULT_MAX_ELEMENT_CODE_POINTS;
+    this.maxArgs = options.maxArgs ?? DEFAULT_MAX_ARGS;
+    this.maxInstructionChars = options.maxInstructionChars ?? DEFAULT_MAX_INSTRUCTION_CHARS;
+    this.asciiBlobFastPathOpt = options.asciiBlobFastPath;
     this.throwOnError = options.throwOnError ?? true;
   }
 
@@ -140,6 +168,7 @@ export class FastGuacParser {
     this.lengthDigits = 0;
     this.targetCodePoints = 0;
     this.remainingCodePoints = 0;
+    this.currentInstructionChars = 0;
     this.pendingHighSurrogate = '';
     this.elementParts = [];
     this.hasOpcode = false;
@@ -166,8 +195,12 @@ export class FastGuacParser {
     if (this.state === 'error' || len === 0) return;
 
     this.receivedChars += len;
-    // O(1) on 1-byte Latin1 strings in V8 Irregexp: skips per-character element scanning!
-    const packetHasHighSurrogate = HIGH_SURROGATE_RE.test(packet);
+    const useCursorFastPath = this.asciiBlobFastPathOpt ?? getV2Flags().asciiBlobFastPath;
+    // Legacy v1 path: upfront boolean test for whole packet; if true, every element re-tests.
+    // v2 Opt-5 path: lazy next-surrogate cursor (`-2` = unsearched, `-1` = none left, `>= 0` = index)
+    // so 1 emoji anywhere in a 256 KB coalesced batch NEVER penalizes surrounding `blob` tiles.
+    const packetHasHighSurrogate = useCursorFastPath ? false : HIGH_SURROGATE_RE.test(packet);
+    let nextSurrogatePos = -2;
     let pos = 0;
 
     while (pos < len) {
@@ -203,8 +236,16 @@ export class FastGuacParser {
             pos++;
             this.lengthDigits = digits;
             this.targetCodePoints = target;
+            this.currentInstructionChars += target + digits + 2;
+            if (this.currentInstructionChars > this.maxInstructionChars) {
+              this.fail(
+                'INSTRUCTION_TOO_LARGE',
+                'Instruction exceeds maximum cumulative character limit.',
+              );
+              return;
+            }
             if (target === 0) {
-              this.pushElement('');
+              if (!this.pushElement('')) return;
               this.state = 'terminator';
             } else {
               this.remainingCodePoints = target;
@@ -240,20 +281,33 @@ export class FastGuacParser {
             this.remainingCodePoints--;
           }
           if (this.remainingCodePoints === 0) {
-            this.finishElement('');
+            if (!this.finishElement('')) return;
           }
           continue;
         }
 
-        // Fast path: packet has NO high surrogates -> 1 code unit == 1 code point (O(1) jump).
-        if (!packetHasHighSurrogate) {
+        // Fast path: determine in O(1) whether `[pos, pos + remainingCodePoints)` is surrogate-free.
+        let sliceIsSurrogateFree: boolean;
+        if (useCursorFastPath) {
+          if (nextSurrogatePos === -2 || (nextSurrogatePos >= 0 && nextSurrogatePos < pos)) {
+            HIGH_SURROGATE_G.lastIndex = pos;
+            const match = HIGH_SURROGATE_G.exec(packet);
+            nextSurrogatePos = match !== null ? match.index : -1;
+          }
+          sliceIsSurrogateFree =
+            nextSurrogatePos === -1 || nextSurrogatePos >= pos + this.remainingCodePoints;
+        } else {
+          sliceIsSurrogateFree = !packetHasHighSurrogate;
+        }
+
+        if (sliceIsSurrogateFree) {
           const avail = len - pos;
           const rem = this.remainingCodePoints;
           if (avail >= rem) {
             const slice = pos === 0 && rem === len ? packet : packet.slice(pos, pos + rem);
             this.remainingCodePoints = 0;
             pos += rem;
-            this.finishElement(slice);
+            if (!this.finishElement(slice)) return;
             if (pos >= len) break;
           } else {
             const slice = pos === 0 ? packet : packet.slice(pos, len);
@@ -264,25 +318,34 @@ export class FastGuacParser {
         } else {
           // Packet contains at least one high surrogate: try O(1)/native skip on this slice first.
           const maxScan = Math.min(len, pos + this.remainingCodePoints);
-          const candidate = pos === 0 && maxScan === len ? packet : packet.slice(pos, maxScan);
-          if (!HIGH_SURROGATE_RE.test(candidate)) {
+          const candidate = useCursorFastPath
+            ? ''
+            : pos === 0 && maxScan === len
+              ? packet
+              : packet.slice(pos, maxScan);
+          if (!useCursorFastPath && !HIGH_SURROGATE_RE.test(candidate)) {
             const consumed = maxScan - pos;
             this.remainingCodePoints -= consumed;
             pos = maxScan;
             if (this.remainingCodePoints === 0) {
-              this.finishElement(candidate);
+              if (!this.finishElement(candidate)) return;
               if (pos >= len) break;
             } else {
               this.elementParts.push(candidate);
               break;
             }
           } else {
-            // Surrogate present within this element slice: scan up to first high surrogate.
-            let scan = pos;
-            while (scan < maxScan) {
-              const c = packet.charCodeAt(scan);
-              if (c >= HIGH_SURROGATE_MIN && c <= HIGH_SURROGATE_MAX) break;
-              scan++;
+            // Surrogate present within this element slice: jump straight to it (Opt-5) or scan.
+            let scan: number;
+            if (useCursorFastPath && nextSurrogatePos >= pos && nextSurrogatePos < maxScan) {
+              scan = nextSurrogatePos;
+            } else {
+              scan = pos;
+              while (scan < maxScan) {
+                const c = packet.charCodeAt(scan);
+                if (c >= HIGH_SURROGATE_MIN && c <= HIGH_SURROGATE_MAX) break;
+                scan++;
+              }
             }
 
             if (scan > pos) {
@@ -291,7 +354,7 @@ export class FastGuacParser {
               this.remainingCodePoints -= consumed;
               pos = scan;
               if (this.remainingCodePoints === 0) {
-                this.finishElement(slice);
+                if (!this.finishElement(slice)) return;
                 continue;
               }
               this.elementParts.push(slice);
@@ -306,7 +369,7 @@ export class FastGuacParser {
                 this.remainingCodePoints--;
                 pos += 2;
                 if (this.remainingCodePoints === 0) {
-                  this.finishElement(pair);
+                  if (!this.finishElement(pair)) return;
                 } else {
                   this.elementParts.push(pair);
                 }
@@ -315,7 +378,7 @@ export class FastGuacParser {
                 this.remainingCodePoints--;
                 pos++;
                 if (this.remainingCodePoints === 0) {
-                  this.finishElement(lone);
+                  if (!this.finishElement(lone)) return;
                 } else {
                   this.elementParts.push(lone);
                 }
@@ -346,6 +409,7 @@ export class FastGuacParser {
           this.hasOpcode = false;
           this.currentOpcode = '';
           this.currentArgs = [];
+          this.currentInstructionChars = 0;
           this.lengthDigits = 0;
           this.targetCodePoints = 0;
           this.state = 'length';
@@ -361,24 +425,32 @@ export class FastGuacParser {
     }
   }
 
-  private pushElement(value: string): void {
+  private pushElement(value: string): boolean {
     if (!this.hasOpcode) {
       this.hasOpcode = true;
       this.currentOpcode = value;
-    } else {
-      this.currentArgs.push(value);
+      return true;
     }
+    if (this.currentArgs.length >= this.maxArgs) {
+      this.fail('TOO_MANY_ARGS', `Instruction exceeded maximum argument count (${this.maxArgs}).`);
+      return false;
+    }
+    this.currentArgs.push(value);
+    return true;
   }
 
-  private finishElement(finalChunk: string): void {
+  private finishElement(finalChunk: string): boolean {
+    let ok: boolean;
     if (this.elementParts.length === 0) {
-      this.pushElement(finalChunk);
+      ok = this.pushElement(finalChunk);
     } else {
       if (finalChunk.length > 0) this.elementParts.push(finalChunk);
-      this.pushElement(this.elementParts.join(''));
+      ok = this.pushElement(this.elementParts.join(''));
       this.elementParts.length = 0;
     }
+    if (!ok) return false;
     this.state = 'terminator';
+    return true;
   }
 
   private fail(code: GuacParseErrorCode, message: string): void {
@@ -388,6 +460,7 @@ export class FastGuacParser {
     this.hasOpcode = false;
     this.currentOpcode = '';
     this.currentArgs = [];
+    this.currentInstructionChars = 0;
     this.elementParts.length = 0;
     this.pendingHighSurrogate = '';
     this.onerror?.(err);

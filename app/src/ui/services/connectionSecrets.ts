@@ -116,7 +116,8 @@ export class ConnectionSecrets {
     if (confirmAs !== undefined && !(await this.confirm(confirmAs))) return null;
     // Only after the lock / biometric gate, as for a saved server password.
     if (!(await this.mayUseStored())) return null;
-    if (confirmAs === undefined) return answerFor(saved, names);
+    // S4: always re-read after the biometric gate so a secret wiped while the prompt was open
+    // (e.g. lock reset / sign-out) is never released from stale pre-gate state.
     const again = (await this.read(profileId)).get(key);
     return again ? answerFor(again, names) : null;
   }

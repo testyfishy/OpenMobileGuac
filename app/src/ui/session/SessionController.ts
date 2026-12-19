@@ -9,6 +9,7 @@
  */
 
 import { PipFeed, pipAvailable, pipWanted } from './pipFeed.ts';
+import { getV2Flags } from '../../core/v2Flags.ts';
 import Guacamole from '../../vendor/guacamole-common-js';
 import { resumeNeedsReconnect } from '../sessions/backgroundPolicy.ts';
 import {
@@ -478,12 +479,14 @@ export class SessionController {
     log: (level, message) => this.log(level, message),
     notify: (text) => this.opts?.notify?.(text),
     incomingPolicy: () => this.settings.remoteFiles,
+    isViewOnly: () => this.settings.viewOnly,
   });
   /** Pending step of a running combo with pauses (KEY-9). */
   private comboTimer: ReturnType<typeof setTimeout> | null = null;
   /** Pointers swallowed by "hide only" tap-to-hide, until they lift. */
   private readonly swallowed = new Set<number>();
   private thumbTimer: ReturnType<typeof setTimeout> | null = null;
+  private statsIdleTimer: ReturnType<typeof setTimeout> | null = null;
   private lastThumbAt = 0;
   private stats = emptyStats();
   private displayStats: InstanceType<typeof Guacamole.Display.Statistics> | null = null;
@@ -837,6 +840,7 @@ export class SessionController {
     if (!active) {
       if (this.machine.phase.kind === 'connected') this.captureThumbnail();
       this.releaseInputs();
+      this.resetField();
       const field = this.els?.field;
       if (field && document.activeElement === field) field.blur();
       this.exitPointerLock();
@@ -884,6 +888,7 @@ export class SessionController {
 
   /** Change a connection parameter the server reported as changeable (`argv`). */
   setArgument(name: string, value: string): boolean {
+    if (this.settings.viewOnly) return false;
     const ok = this.argv.setValue(name, value);
     if (ok) this.log('info', `Connection parameter "${name}" changed`);
     return ok;
@@ -1290,7 +1295,7 @@ export class SessionController {
         });
     };
     client.onsync = () => {
-      this.pip?.displayChanged();
+      if (!getV2Flags().zeroThrashHotPath) this.pip?.displayChanged();
       if (!live()) return;
       this.stats.frames++;
       if (
@@ -1346,6 +1351,7 @@ export class SessionController {
       shouldEarlyAck: () => this.audio.streamCount() === 0,
       onFrameFlushed: (_timestamp, rects) => {
         if (!live()) return;
+        if (getV2Flags().zeroThrashHotPath) this.pip?.displayChanged();
         const now = performance.now();
         let dirty = false;
         if (this.frozenSnapshotUrl !== null) {
@@ -1395,9 +1401,11 @@ export class SessionController {
     });
     this.startGovernorWatchdog(live);
     // Frame statistics computed by the library from `sync` timing (Display.js
-    // `notifyFlushed`), for the info sheet.
+    // `notifyFlushed`), for the info sheet. Under Opt-4 (`zeroThrashHotPath`), keep
+    // `statisticWindow = 0` until `getInfo()` is polled so steady-state frames avoid
+    // per-frame `splice()` + 2x `reduce()` + `new Statistics()` allocations.
     this.displayStats = null;
-    display.statisticWindow = STATISTIC_WINDOW_MS;
+    display.statisticWindow = getV2Flags().zeroThrashHotPath ? 0 : STATISTIC_WINDOW_MS;
     display.onstatistics = (s) => {
       if (live()) this.displayStats = s;
     };
@@ -1405,7 +1413,13 @@ export class SessionController {
     els.displayHost.replaceChildren(el);
     // Our overlay draws the cursor; hide the library's software cursor layer, which
     // `sendMouseState` and the server `mouse` instruction would otherwise show as well.
-    display.getCursorLayer().getElement().style.visibility = 'hidden';
+    // Under Opt-4, call `showCursor(false)` to detach the node from the DOM completely
+    // so `Client.sendMouseState` stops mutating 5 CSS transform properties per VSync.
+    if (getV2Flags().zeroThrashHotPath && typeof display.showCursor === 'function') {
+      display.showCursor(false);
+    } else {
+      display.getCursorLayer().getElement().style.visibility = 'hidden';
+    }
     display.onresize = (w, h) => {
       if (live()) this.onRemoteResize({ width: w, height: h });
     };
@@ -1500,6 +1514,9 @@ export class SessionController {
     }
     if (this.thumbTimer) clearTimeout(this.thumbTimer);
     this.thumbTimer = null;
+    if (this.statsIdleTimer) clearTimeout(this.statsIdleTimer);
+    this.statsIdleTimer = null;
+    this.resetField();
     try {
       client.disconnect();
     } catch {
@@ -1691,8 +1708,78 @@ export class SessionController {
     const cb = this.opts?.onThumbnail;
     if (!cb || !this.client) return;
     this.lastThumbAt = Date.now();
+    if (getV2Flags().zeroThrashHotPath) {
+      this.captureThumbnailAsync(cb);
+      return;
+    }
     const url = this.captureSnapshotUrl(THUMBNAIL_MAX_WIDTH, 0.7);
     if (url) cb(url);
+  }
+
+  /**
+   * Opt-4 non-blocking thumbnail encoder: uses async `canvas.toBlob` (off-main-thread JPEG
+   * encoding in WebKit/Blink) with clean canvas disposal and fallback to synchronous `toDataURL`.
+   */
+  private captureThumbnailAsync(cb: (url: string) => void): void {
+    const client = this.client;
+    if (!client) return;
+    let src: HTMLCanvasElement | null = null;
+    let disposable = false;
+    let out: HTMLCanvasElement | null = null;
+    try {
+      const display = client.getDisplay() as unknown as DisplayLike;
+      const captured = captureDisplayCanvas(display);
+      if (!captured) return;
+      src = captured.canvas;
+      disposable = captured.disposable;
+      const k = Math.min(1, THUMBNAIL_MAX_WIDTH / src.width);
+      out = document.createElement('canvas');
+      out.width = Math.max(1, Math.round(src.width * k));
+      out.height = Math.max(1, Math.round(src.height * k));
+      const ctx = out.getContext('2d');
+      if (!ctx) return;
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, out.width, out.height);
+      ctx.drawImage(src, 0, 0, out.width, out.height);
+      if (src && disposable) {
+        src.width = 0;
+        src.height = 0;
+        src = null;
+      }
+      if (typeof out.toBlob === 'function' && typeof FileReader === 'function') {
+        const canvas = out;
+        out = null;
+        canvas.toBlob(
+          (blob) => {
+            canvas.width = 0;
+            canvas.height = 0;
+            if (!blob || this.disposed) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+              const res = typeof reader.result === 'string' ? reader.result : '';
+              if (!this.disposed && res.startsWith('data:image/jpeg')) cb(res);
+            };
+            reader.readAsDataURL(blob);
+          },
+          'image/jpeg',
+          0.7,
+        );
+        return;
+      }
+      const url = out.toDataURL('image/jpeg', 0.7);
+      if (url.startsWith('data:image/jpeg')) cb(url);
+    } catch {
+      // ignore
+    } finally {
+      if (src && disposable) {
+        src.width = 0;
+        src.height = 0;
+      }
+      if (out) {
+        out.width = 0;
+        out.height = 0;
+      }
+    }
   }
 
   /** Count protocol traffic: wraps the tunnel's instruction handler and sender. */
@@ -1701,23 +1788,55 @@ export class SessionController {
     const stats = this.stats;
     this.lastRxAt = Date.now();
     const inner = tunnel.oninstruction;
+    const zeroThrash = getV2Flags().zeroThrashHotPath;
     if (inner) {
-      tunnel.oninstruction = (opcode, args) => {
-        if (live()) {
-          const nowPerf = performance.now();
-          this.lastRxAt = Date.now();
-          this.governor.onInboundActivity(nowPerf);
-          stats.rxInstr++;
-          stats.rxBytes += instructionLength(opcode, args);
-        }
-        inner(opcode, args);
-      };
+      if (zeroThrash) {
+        let batchTick = 0;
+        let cachedPerf = performance.now();
+        let cachedWall = Date.now();
+        tunnel.oninstruction = (opcode, args) => {
+          if (live()) {
+            // Sample clocks once every 16 instructions or on frame boundary (`sync`) to avoid
+            // 2x syscall/timer reads + `{ liveness }` allocation on every 6 KB `blob` chunk.
+            if ((batchTick & 15) === 0 || opcode === 'sync') {
+              cachedPerf = performance.now();
+              cachedWall = Date.now();
+              this.lastRxAt = cachedWall;
+              this.governor.markInboundActivity(cachedPerf);
+            }
+            batchTick++;
+            stats.rxInstr++;
+            stats.rxBytes += instructionLength(opcode, args);
+          }
+          inner(opcode, args);
+        };
+      } else {
+        tunnel.oninstruction = (opcode, args) => {
+          if (live()) {
+            const nowPerf = performance.now();
+            this.lastRxAt = Date.now();
+            this.governor.onInboundActivity(nowPerf);
+            stats.rxInstr++;
+            stats.rxBytes += instructionLength(opcode, args);
+          }
+          inner(opcode, args);
+        };
+      }
     }
     const send = tunnel.sendMessage.bind(tunnel);
     tunnel.sendMessage = (...elements: unknown[]) => {
       if (live()) {
         stats.txInstr++;
-        stats.txBytes += elements.reduce<number>((n, e) => n + String(e).length + 3, 0);
+        if (zeroThrash) {
+          let bytes = 0;
+          for (let i = 0; i < elements.length; i++) {
+            const el = elements[i];
+            bytes += (typeof el === 'string' ? el.length : String(el).length) + 3;
+          }
+          stats.txBytes += bytes;
+        } else {
+          stats.txBytes += elements.reduce<number>((n, e) => n + String(e).length + 3, 0);
+        }
       }
       send(...elements);
     };
@@ -1725,6 +1844,21 @@ export class SessionController {
 
   /** A fresh snapshot of figures for the info sheet. */
   getInfo = (): SessionInfo => {
+    // Opt-4: turn on `Display.statisticWindow` only while the info sheet is actively polling,
+    // then automatically disable it 3 s after the last poll so steady-state frames pay zero cost.
+    if (getV2Flags().zeroThrashHotPath && this.client) {
+      const display = this.client.getDisplay();
+      if (display.statisticWindow !== STATISTIC_WINDOW_MS) {
+        display.statisticWindow = STATISTIC_WINDOW_MS;
+      }
+      if (this.statsIdleTimer) clearTimeout(this.statsIdleTimer);
+      this.statsIdleTimer = setTimeout(() => {
+        this.statsIdleTimer = null;
+        if (this.client && !this.disposed) {
+          this.client.getDisplay().statisticWindow = 0;
+        }
+      }, 3000);
+    }
     const s = this.displayStats;
     const num = (v: number | null | undefined) =>
       typeof v === 'number' && Number.isFinite(v) ? v : null;
@@ -1805,6 +1939,7 @@ export class SessionController {
       this.dictationBurstTimer,
       this.dictationClearTimer,
       this.thumbTimer,
+      this.statsIdleTimer,
       this.orientationTimer,
     ];
     for (const t of timers) if (t) clearTimeout(t);
@@ -1812,6 +1947,7 @@ export class SessionController {
     this.dictationBurstTimer = this.dictationClearTimer = null;
     this.resumeTimer = null;
     this.thumbTimer = null;
+    this.statsIdleTimer = null;
     this.orientationTimer = null;
     for (const iv of this.aliveTimers) clearInterval(iv);
     this.aliveTimers.clear();
@@ -1906,15 +2042,19 @@ export class SessionController {
       everConnected: this.machine.everConnected,
     });
     if (want && !this.pip) {
+      const zeroThrash = getV2Flags().zeroThrashHotPath;
       this.pip = new PipFeed(
         () => {
           const display = this.client?.getDisplay();
           if (!display || display.getWidth() <= 0 || display.getHeight() <= 0) return null;
+          if (zeroThrash) {
+            return captureDisplayCanvas(display as unknown as DisplayLike);
+          }
           return display.flatten();
         },
         (message) => this.log('info', message),
         {
-          disposableSource: true,
+          disposableSource: !zeroThrash,
           // The More sheet offers "Open picture in picture" only from here on.
           onReady: () => this.publish(),
           onOpenFailed: () => this.opts?.notify?.(sessionStrings.toasts.pipFailed),
@@ -2281,7 +2421,7 @@ export class SessionController {
    *   read-only (`rdp/user.c`), so a viewer would resize the owner's desktop.
    */
   private scheduleMatchSize(): void {
-    if (!this.settings.matchDeviceSize || this.opts?.sharedViewer) return;
+    if (!this.settings.matchDeviceSize || this.opts?.sharedViewer || this.settings.viewOnly) return;
     // A fixed remote resolution never follows the device.
     const r = this.settings.remoteResolution;
     if (r !== 'auto' && r !== 'device') return;

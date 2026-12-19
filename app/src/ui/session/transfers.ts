@@ -124,7 +124,12 @@ export interface TransferManagerOptions {
   readonly notify?: (text: string) => void;
   /** "Files from the remote" for pushed files and print jobs (default: accept). */
   readonly incomingPolicy?: () => RemoteFilesPolicy;
+  /** S3: block outbound file uploads while view-only is enabled. */
+  readonly isViewOnly?: () => boolean;
 }
+
+/** S2: cap directory listing JSON payload at 4 MiB to prevent OOM from hostile servers. */
+export const MAX_DIRECTORY_LISTING_BYTES = 4 * 1024 * 1024;
 
 interface PendingIncoming {
   readonly prompt: IncomingPrompt;
@@ -633,13 +638,25 @@ export class TransferManager {
       }
       const stale = () => f.listGen !== gen || this.fs.get(fsId) !== f;
       const chunks: ArrayBuffer[] = [];
+      let totalBytes = 0;
+      let aborted = false;
       const reader = new Guacamole.ArrayBufferReader(stream);
       reader.ondata = (buf) => {
+        if (aborted || stale()) return;
+        totalBytes += buf.byteLength;
+        if (totalBytes > MAX_DIRECTORY_LISTING_BYTES) {
+          aborted = true;
+          chunks.length = 0;
+          stream.sendAck('Directory listing too large', ABORT);
+          if (f.timer) clearTimeout(f.timer);
+          this.updateFs(fsId, { loading: false, error: sessionStrings.files.notAFolder });
+          return;
+        }
         chunks.push(buf);
         stream.sendAck('Received', SUCCESS);
       };
       reader.onend = () => {
-        if (stale()) return;
+        if (aborted || stale()) return;
         if (f.timer) clearTimeout(f.timer);
         const r = parseDirectoryIndex(decodeUtf8Chunks(chunks), target);
         if (r.ok) this.updateFs(fsId, { loading: false, entries: r.entries, error: null });
@@ -704,7 +721,7 @@ export class TransferManager {
    */
   upload(files: readonly File[], fsId: number | null, dir?: string): void {
     const client = this.client;
-    if (!client) return;
+    if (!client || this.opts.isViewOnly?.()) return;
     const f = fsId !== null ? this.fs.get(fsId) : undefined;
     if (fsId !== null && !f) return;
     for (const file of files) {

@@ -433,9 +433,9 @@ a {
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 0.75rem;
+  gap: 0.625rem;
   min-height: 3.5rem;
-  padding: 0.5rem 0.75rem;
+  padding: 0.5rem 0.5rem 0.5rem 0.625rem;
   border: 0;
   background: transparent;
   text-align: start;
@@ -487,20 +487,32 @@ a {
   min-width: 0;
   display: flex;
   flex-direction: column;
+  gap: 0.125rem;
 }
 
 .row-title {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
+  flex-wrap: wrap;
+  gap: 0.375rem;
   font-weight: 600;
-  overflow-wrap: anywhere;
+  line-height: 1.25;
+  overflow-wrap: break-word;
 }
 
 .row-subtitle {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.375rem;
   font-size: 0.875rem;
+  line-height: 1.3;
   color: var(--omg-text-muted);
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+}
+
+.row-subtitle-text {
+  min-width: 0;
 }
 
 .row-chevron {
@@ -510,13 +522,22 @@ a {
 }
 
 .row-trailing {
+  flex: none;
   display: flex;
   align-items: center;
-  padding-inline-end: 0.25rem;
+  padding-inline-end: 0.125rem;
+}
+
+.row-trailing .icon-btn {
+  min-width: 2.375rem;
+  padding: 0.375rem;
 }
 
 .badge {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  white-space: nowrap;
   padding: 0.0625rem 0.5rem;
   border-radius: 999px;
   font-size: 0.75rem;
@@ -1071,17 +1092,28 @@ a {
   pointer-events: none;
 }
 
-.sessions-indicator {
+.sessions-indicator-dock {
   position: fixed;
   z-index: 40;
-  inset-inline-start: 50%;
-  bottom: calc(var(--safe-bottom) + 0.75rem);
-  transform: translateX(-50%);
-  display: inline-flex;
+  inset-inline: var(--safe-left) var(--safe-right);
+  bottom: 0;
+  display: flex;
+  justify-content: center;
+  padding: 0.5rem var(--omg-gutter) calc(var(--safe-bottom) + 0.5rem);
+  background: color-mix(in srgb, var(--omg-bg) 94%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-top: 1px solid var(--omg-border);
+}
+
+.sessions-indicator {
+  width: min(100%, 34rem);
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 0.5rem;
   min-height: var(--omg-touch);
-  padding: 0.375rem 0.5rem 0.375rem 1rem;
+  padding: 0.375rem 0.4375rem 0.375rem 0.875rem;
   border: 1px solid var(--omg-border);
   border-radius: 999px;
   background: var(--omg-surface);
@@ -1092,12 +1124,16 @@ a {
   white-space: nowrap;
 }
 
-:dir(rtl) .sessions-indicator {
-  transform: translateX(50%);
+.sessions-indicator-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
 }
 
 .sessions-indicator-action {
-  padding: 0.25rem 0.75rem;
+  flex: none;
+  padding: 0.25rem 0.875rem;
   border-radius: 999px;
   background: var(--omg-accent);
   color: var(--omg-accent-text);
@@ -1294,10 +1330,11 @@ a {
 
 .row-thumb {
   flex: none;
-  width: 4rem;
-  height: 2.5rem;
+  width: 3.25rem;
+  height: 2.25rem;
   object-fit: cover;
-  border-radius: 0.375rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--omg-border);
   background: #000;
 }
 
@@ -1305,6 +1342,7 @@ a {
   background: var(--omg-selected);
   color: var(--omg-accent);
   text-transform: none;
+  white-space: nowrap;
 }
 
 /* MUL-5: active sessions the server reports (besides the ones open in the app). */
@@ -1316,8 +1354,12 @@ a {
 }
 
 .row-title .badge {
-  margin-inline-start: 0.375rem;
-  vertical-align: 0.0625rem;
+  margin-inline-start: 0.25rem;
+}
+
+.row-subtitle .badge {
+  font-size: 0.7rem;
+  padding: 0.03125rem 0.4375rem;
 }
 
 .in-use-people {
@@ -1634,7 +1676,7 @@ a {
   color: var(--omg-text-muted);
 }
 
-/* Room for the floating "N sessions open" indicator. */
+/* Room for the docked "N sessions open" bottom bar. */
 body:has(.sessions-indicator) .screen-body {
-  padding-bottom: calc(5rem + var(--safe-bottom));
+  padding-bottom: calc(5.5rem + var(--safe-bottom));
 }

@@ -1,7 +1,6 @@
 package io.github.testyfishy.omg.pinnedtls
 
 import android.util.Base64
-import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
@@ -46,7 +45,7 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
         val (code, der) = Failure.classify(t)
         val data = JSObject()
         if (der != null) data.put("der", Base64.encodeToString(der, Base64.NO_WRAP))
-        call.reject(t.message ?: code, code, null, data)
+        call.reject(Failure.sanitize(t.message, code), code, null, data)
     }
 
     @PluginMethod
@@ -154,7 +153,7 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
             call.resolve()
         } catch (e: IllegalArgumentException) {
             sockets.remove(id)
-            call.reject(e.message ?: "Invalid URL", Failure.BAD_REQUEST)
+            call.reject(Failure.sanitize(e.message, "Invalid URL"), Failure.BAD_REQUEST)
         }
     }
 
@@ -231,9 +230,12 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
     }
 
     override fun onSocketMessages(id: String, messages: List<String>) {
+        // Opt-6: coalesce batch into a single self-delimiting Guacamole payload string to
+        // eliminate JSArray bridge marshaling overhead on Android WebView.
+        val payload = if (messages.size == 1) messages[0] else messages.joinToString("")
         notifyListeners(
             "socket",
-            JSObject().put("id", id).put("type", "messages").put("messages", JSArray(messages)),
+            JSObject().put("id", id).put("type", "messages").put("payload", payload),
         )
     }
 

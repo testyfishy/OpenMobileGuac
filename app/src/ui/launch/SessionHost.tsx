@@ -333,12 +333,15 @@ export default function SessionHost({
       if (isDemo) return null;
       const auth = services.auth.current(serverId);
       if (!auth) return null;
+      // S1: pinned servers must never fall back to Capacitor's unpinned Filesystem.downloadFile;
+      // returning null keeps the download inside the certificate-pinned Guacamole tunnel.
+      if (services.tls.pinsForSync(auth.baseUrl).length > 0) return null;
       return {
         url: streamDownloadUrl(auth.baseUrl, uuid, index, filename),
         headers: { [TOKEN_HEADER]: auth.token },
       };
     },
-    [isDemo, services.auth, serverId],
+    [isDemo, services.auth, services.tls, serverId],
   );
 
   // SRV-11: remembered answers to the remote computer's own sign-in prompt, bound to this

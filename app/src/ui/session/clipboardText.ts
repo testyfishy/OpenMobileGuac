@@ -28,17 +28,34 @@ export function encodeUtf8(text: string): Uint8Array {
   return new TextEncoder().encode(text);
 }
 
-/** Reads a whole text stream and calls `onText` once, at its end. */
+/** S2: cap inbound remote clipboard text stream at 1 MiB to prevent OOM DoS. */
+export const MAX_CLIPBOARD_BYTES = 1024 * 1024;
+const CLIPBOARD_ABORT_STATUS = 0x0300;
+
+/** Reads a whole text stream and calls `onText` once, at its end (dropping payloads over `maxBytes`). */
 export function readTextStream(
   stream: Guacamole.InputStream,
   onText: (text: string) => void,
+  maxBytes = MAX_CLIPBOARD_BYTES,
 ): void {
   const reader = new Guacamole.ArrayBufferReader(stream);
   const chunks: ArrayBuffer[] = [];
+  let totalBytes = 0;
+  let overflowed = false;
   reader.ondata = (buffer) => {
+    if (overflowed) return;
+    totalBytes += buffer.byteLength;
+    if (totalBytes > maxBytes) {
+      overflowed = true;
+      chunks.length = 0;
+      const ackStream = stream as { sendAck?: (msg: string, code: number) => void };
+      ackStream.sendAck?.('Clipboard too large', CLIPBOARD_ABORT_STATUS);
+      return;
+    }
     chunks.push(buffer);
   };
   reader.onend = () => {
+    if (overflowed) return;
     onText(decodeUtf8Chunks(chunks));
   };
 }

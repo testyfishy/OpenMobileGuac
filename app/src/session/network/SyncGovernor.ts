@@ -116,10 +116,18 @@ export class SyncGovernor {
 
   /** Mark any inbound wire traffic from the server (resets idle & probe timers). */
   onInboundActivity(nowMs: number): { readonly liveness: LivenessState } {
+    this.markInboundActivity(nowMs);
+    return { liveness: this.liveness };
+  }
+
+  /**
+   * Zero-allocation variant of `onInboundActivity` for the per-instruction hot path (Opt-4).
+   * Identical state transition without allocating a `{ liveness }` object on every `blob`.
+   */
+  markInboundActivity(nowMs: number): void {
     this.lastInboundMs = nowMs;
     this.probeSentAtMs = null;
     this.liveness = 'alive';
-    return { liveness: this.liveness };
   }
 
   /**

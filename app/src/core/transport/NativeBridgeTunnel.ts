@@ -1,6 +1,7 @@
 import type { PluginListenerHandle } from '@capacitor/core';
 import { logNativeSocketClose } from '../diagnostics/webSocketDiagnostics.ts';
 import type { NativeSocketEvent, PinnedTlsPlugin } from '../tls/plugin.ts';
+import { getV2Flags } from '../v2Flags.ts';
 import { createFastGuacParser, fastToInstruction } from './FastGuacParser.ts';
 import {
   INTERNAL_DATA_OPCODE,
@@ -101,6 +102,17 @@ export interface NativeBridgeTunnelOptions {
   readonly pins: readonly string[];
   /** Native connect timeout (the receive timeout still applies on top). Default 15 s. */
   readonly connectTimeoutMs?: number;
+  /**
+   * Opt-6: coalesce same-tick outbound instructions into a single string element before crossing
+   * the Capacitor bridge (1 WebSocket frame per tick). Default false for backward compatibility
+   * with frame-per-instruction expectations; benchmarked in A/B suite.
+   */
+  readonly coalesceOutbound?: boolean;
+  /**
+   * Opt-6: use a single 250 ms watchdog interval instead of 3x `clearTimeout`/`setTimeout` per
+   * inbound batch. Defaults to `getV2Flags().nativeBridgeCoalescing`.
+   */
+  readonly useWatchdogTimer?: boolean;
 }
 
 /**
@@ -133,11 +145,15 @@ export class NativeBridgeTunnel implements TunnelLike {
   private readonly url: string;
   private readonly pins: readonly string[];
   private readonly connectTimeoutMs: number;
+  private readonly coalesceOutbound: boolean;
+  private readonly useWatchdogTimerOpt: boolean | undefined;
 
   private socketId: string | undefined;
   private receiveTimer: ReturnType<typeof setTimeout> | undefined;
   private unstableTimer: ReturnType<typeof setTimeout> | undefined;
   private pingTimer: ReturnType<typeof setTimeout> | undefined;
+  private watchdogTimer: ReturnType<typeof setInterval> | undefined;
+  private lastActivityMs = 0;
   private lastSentPing = 0;
   private outbox: string[] = [];
   private sending = false;
@@ -149,6 +165,8 @@ export class NativeBridgeTunnel implements TunnelLike {
     this.url = options.url;
     this.pins = options.pins;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 15000;
+    this.coalesceOutbound = options.coalesceOutbound ?? false;
+    this.useWatchdogTimerOpt = options.useWatchdogTimer;
   }
 
   isConnected(): boolean {
@@ -211,16 +229,28 @@ export class NativeBridgeTunnel implements TunnelLike {
             this.resetTimers();
             return;
           case 'messages':
-            this.resetTimers();
-            for (const message of event.messages) {
-              if (!live()) return;
+            this.onInboundActivity();
+            if (typeof event.payload === 'string' && event.payload.length > 0) {
               try {
-                parser.receive(message);
+                parser.receive(event.payload);
               } catch (e) {
                 this.closeTunnel(
                   this.deps.makeStatus(Code.SERVER_ERROR, e instanceof Error ? e.message : ''),
                 );
                 return;
+              }
+            }
+            if (event.messages) {
+              for (const message of event.messages) {
+                if (!live()) return;
+                try {
+                  parser.receive(message);
+                } catch (e) {
+                  this.closeTunnel(
+                    this.deps.makeStatus(Code.SERVER_ERROR, e instanceof Error ? e.message : ''),
+                  );
+                  return;
+                }
               }
             }
             return;
@@ -306,8 +336,10 @@ export class NativeBridgeTunnel implements TunnelLike {
         this.sending = false;
         return;
       }
+      const wireMessages =
+        this.coalesceOutbound && messages.length > 1 ? [messages.join('')] : messages;
       void this.hub.native
-        .send({ id, messages })
+        .send({ id, messages: wireMessages })
         .catch(() => undefined) // a broken socket reports itself with a close event
         .finally(() => {
           if (this.socketId !== id) return;
@@ -321,9 +353,35 @@ export class NativeBridgeTunnel implements TunnelLike {
     clearTimeout(this.receiveTimer);
     clearTimeout(this.unstableTimer);
     clearTimeout(this.pingTimer);
+    this.receiveTimer = undefined;
+    this.unstableTimer = undefined;
+    this.pingTimer = undefined;
+    if (this.watchdogTimer !== undefined) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = undefined;
+    }
+  }
+
+  private onInboundActivity(): void {
+    const useWatchdog = this.useWatchdogTimerOpt ?? getV2Flags().nativeBridgeCoalescing;
+    if (!useWatchdog) {
+      this.resetTimers();
+      return;
+    }
+    this.lastActivityMs = Date.now();
+    if (this.state === TunnelState.UNSTABLE) this.setState(TunnelState.OPEN);
+    if (this.watchdogTimer === undefined) this.startWatchdog();
   }
 
   private resetTimers(): void {
+    const useWatchdog = this.useWatchdogTimerOpt ?? getV2Flags().nativeBridgeCoalescing;
+    if (useWatchdog) {
+      this.clearTimers();
+      this.lastActivityMs = Date.now();
+      if (this.state === TunnelState.UNSTABLE) this.setState(TunnelState.OPEN);
+      this.startWatchdog();
+      return;
+    }
     this.clearTimers();
     if (this.state === TunnelState.UNSTABLE) this.setState(TunnelState.OPEN);
     this.receiveTimer = setTimeout(() => {
@@ -336,6 +394,28 @@ export class NativeBridgeTunnel implements TunnelLike {
     const pingDelay = Math.max(this.lastSentPing + PING_FREQUENCY - now, 0);
     if (pingDelay > 0) this.pingTimer = setTimeout(() => this.sendPing(), pingDelay);
     else this.sendPing();
+  }
+
+  private startWatchdog(): void {
+    if (this.watchdogTimer !== undefined) return;
+    this.watchdogTimer = setInterval(() => {
+      if (this.state === TunnelState.CLOSED) {
+        this.clearTimers();
+        return;
+      }
+      const now = Date.now();
+      const idleMs = now - this.lastActivityMs;
+      if (idleMs >= this.receiveTimeout) {
+        this.closeTunnel(this.deps.makeStatus(Code.UPSTREAM_TIMEOUT, 'Server timeout.'));
+        return;
+      }
+      if (this.state === TunnelState.OPEN && idleMs >= this.unstableThreshold) {
+        this.setState(TunnelState.UNSTABLE);
+      }
+      if (this.isConnected() && now - this.lastSentPing >= PING_FREQUENCY) {
+        this.sendPing();
+      }
+    }, 250);
   }
 
   private sendPing(): void {

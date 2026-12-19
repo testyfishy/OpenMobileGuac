@@ -15,6 +15,7 @@
  *    directly when no child layers exist, skipping full-resolution `display.flatten()`.
  */
 
+import { getV2Flags } from '../../core/v2Flags.ts';
 import type { DamageRect } from '../../session/precision/DamageTracker.ts';
 import { base64ToBytes } from '../../session/transfer/savedFiles.ts';
 
@@ -42,6 +43,18 @@ export interface LayerLike {
   children?: Record<string, unknown>;
   getCanvas?: () => HTMLCanvasElement;
   drawImage?: (x: number, y: number, image: unknown) => void;
+  setChannelMask?: (mask: number) => void;
+  copy?: (
+    srcLayer: LayerLike,
+    srcx: number,
+    srcy: number,
+    srcw: number,
+    srch: number,
+    x: number,
+    y: number,
+  ) => void;
+  rect?: (x: number, y: number, w: number, h: number) => void;
+  fillColor?: (r: number, g: number, b: number, a: number) => void;
 }
 
 export interface DisplayLike {
@@ -90,6 +103,12 @@ export interface SafeDisplayAdapterOptions {
   readonly earlySyncPipeline?: boolean;
   /** Optional runtime guard to pause early-`sync` pipelining (e.g. while remote audio plays). */
   readonly shouldEarlyAck?: () => boolean;
+  /**
+   * Opt-3 override: direct settled layer flush, per-layer `channelMask` deduplication, and
+   * BufferSource `ImageDecoder` bypass (skipping per-tile `ReadableStream` allocation).
+   * Defaults to `getV2Flags().directLayerFlush`.
+   */
+  readonly directLayerFlush?: boolean;
 }
 
 interface PendingDecode {
@@ -103,6 +122,7 @@ interface PendingDecode {
 
 interface QueuedFrame {
   ops: (() => void)[];
+  directOps: DirectOp[] | null;
   decodes: PendingDecode[];
   damage: DamageRect[];
   callback: (() => void) | undefined;
@@ -111,6 +131,52 @@ interface QueuedFrame {
   cancelled: boolean;
   acked: boolean;
 }
+
+type DirectOp =
+  | {
+      readonly kind: 'drawSlot';
+      readonly layer: LayerLike;
+      readonly x: number;
+      readonly y: number;
+      readonly slot: PendingDecode;
+    }
+  | {
+      readonly kind: 'drawImg';
+      readonly layer: LayerLike;
+      readonly x: number;
+      readonly y: number;
+      readonly image: unknown;
+    }
+  | { readonly kind: 'mask'; readonly layer: LayerLike; readonly mask: number }
+  | {
+      readonly kind: 'copy';
+      readonly src: LayerLike;
+      readonly sx: number;
+      readonly sy: number;
+      readonly sw: number;
+      readonly sh: number;
+      readonly dst: LayerLike;
+      readonly dx: number;
+      readonly dy: number;
+    }
+  | {
+      readonly kind: 'rect';
+      readonly layer: LayerLike;
+      readonly x: number;
+      readonly y: number;
+      readonly w: number;
+      readonly h: number;
+    }
+  | {
+      readonly kind: 'fillColor';
+      readonly layer: LayerLike;
+      readonly r: number;
+      readonly g: number;
+      readonly b: number;
+      readonly a: number;
+    };
+
+const MASK_INVALIDATING_OPS = new Set(['push', 'pop', 'reset', 'resize', 'dispose']);
 
 const QUEUED_DISPLAY_OPS = [
   'arc',
@@ -202,15 +268,97 @@ export class SafeDisplayAdapter {
   private readonly origOps = new Map<string, (...args: unknown[]) => unknown>();
 
   private openOps: (() => void)[] = [];
+  private openDirectOps: DirectOp[] | null = [];
   private openDecodes: PendingDecode[] = [];
   private openDamage: DamageRect[] = [];
   private frames: QueuedFrame[] = [];
+  private channelMaskCache = new WeakMap<LayerLike, number>();
   private disposed = false;
 
   /** Metrics exposed for diagnostics & chaos testing. */
   decodeErrors = 0;
   decodedFrames = 0;
   closedResources = 0;
+  skippedChannelMasks = 0;
+  directLayerFlushes = 0;
+  directImageDecodes = 0;
+
+  private isDirectFlushEnabled(): boolean {
+    return this.opts.directLayerFlush ?? getV2Flags().directLayerFlush;
+  }
+
+  private taintDirectOps(): void {
+    if (this.openDirectOps === null) return;
+    // Replay any already-recorded direct ops into `openOps` so ordering stays exact.
+    const existing = this.openDirectOps;
+    this.openDirectOps = null;
+    for (const op of existing) {
+      this.openOps.push(() => this.runDirectOpViaDisplay(op));
+    }
+  }
+
+  private runDirectOpViaDisplay(op: DirectOp): void {
+    switch (op.kind) {
+      case 'drawSlot':
+        if (op.slot.image) this.origDrawImage(op.layer, op.x, op.y, op.slot.image);
+        return;
+      case 'drawImg':
+        this.origDrawImage(op.layer, op.x, op.y, op.image);
+        return;
+      case 'mask':
+        this.origOps.get('setChannelMask')?.(op.layer, op.mask);
+        return;
+      case 'copy':
+        this.origOps.get('copy')?.(op.src, op.sx, op.sy, op.sw, op.sh, op.dst, op.dx, op.dy);
+        return;
+      case 'rect':
+        this.origOps.get('rect')?.(op.layer, op.x, op.y, op.w, op.h);
+        return;
+      case 'fillColor':
+        this.origOps.get('fillColor')?.(op.layer, op.r, op.g, op.b, op.a);
+        return;
+    }
+  }
+
+  private runDirectOpOnLayer(op: DirectOp): void {
+    switch (op.kind) {
+      case 'drawSlot':
+        if (op.slot.image) op.layer.drawImage?.(op.x, op.y, op.slot.image);
+        return;
+      case 'drawImg':
+        op.layer.drawImage?.(op.x, op.y, op.image);
+        return;
+      case 'mask':
+        op.layer.setChannelMask?.(op.mask);
+        return;
+      case 'copy':
+        op.dst.copy?.(op.src, op.sx, op.sy, op.sw, op.sh, op.dx, op.dy);
+        return;
+      case 'rect':
+        op.layer.rect?.(op.x, op.y, op.w, op.h);
+        return;
+      case 'fillColor':
+        op.layer.fillColor?.(op.r, op.g, op.b, op.a);
+        return;
+    }
+  }
+
+  private pushDrawSlotOp(layer: LayerLike, x: number, y: number, slot: PendingDecode): void {
+    if (
+      this.isDirectFlushEnabled() &&
+      this.openDirectOps !== null &&
+      typeof layer.drawImage === 'function'
+    ) {
+      this.openDirectOps.push({ kind: 'drawSlot', layer, x, y, slot });
+      return;
+    }
+    this.taintDirectOps();
+    this.openOps.push(() => {
+      if (slot.image) {
+        this.origDrawImage(layer, x, y, slot.image);
+      }
+    });
+  }
 
   constructor(display: DisplayLike, options: SafeDisplayAdapterOptions = {}) {
     this.display = display;
@@ -243,7 +391,75 @@ export class SafeDisplayAdapter {
       this.origOps.set(name, bound);
       d[name] = (...args: unknown[]) => {
         if (this.disposed) return;
+        const direct = this.isDirectFlushEnabled();
+        if (direct && name === 'setChannelMask') {
+          const layer = args[0] as LayerLike | undefined;
+          const mask = Number(args[1]);
+          if (layer) {
+            if (this.channelMaskCache.get(layer) === mask) {
+              this.skippedChannelMasks++;
+              return;
+            }
+            this.channelMaskCache.set(layer, mask);
+            if (this.openDirectOps !== null && typeof layer.setChannelMask === 'function') {
+              this.openDirectOps.push({ kind: 'mask', layer, mask });
+              return;
+            }
+          }
+        } else if (MASK_INVALIDATING_OPS.has(name)) {
+          const layer = args[0] as LayerLike | undefined;
+          if (layer) this.channelMaskCache.delete(layer);
+        }
+
         this.recordOpDamage(name, args);
+
+        if (direct && this.openDirectOps !== null) {
+          if (name === 'copy') {
+            const dst = args[5] as LayerLike | undefined;
+            if (dst && typeof dst.copy === 'function') {
+              this.openDirectOps.push({
+                kind: 'copy',
+                src: args[0] as LayerLike,
+                sx: Number(args[1]),
+                sy: Number(args[2]),
+                sw: Number(args[3]),
+                sh: Number(args[4]),
+                dst,
+                dx: Number(args[6]),
+                dy: Number(args[7]),
+              });
+              return;
+            }
+          } else if (name === 'rect') {
+            const layer = args[0] as LayerLike | undefined;
+            if (layer && typeof layer.rect === 'function') {
+              this.openDirectOps.push({
+                kind: 'rect',
+                layer,
+                x: Number(args[1]),
+                y: Number(args[2]),
+                w: Number(args[3]),
+                h: Number(args[4]),
+              });
+              return;
+            }
+          } else if (name === 'fillColor') {
+            const layer = args[0] as LayerLike | undefined;
+            if (layer && typeof layer.fillColor === 'function') {
+              this.openDirectOps.push({
+                kind: 'fillColor',
+                layer,
+                r: Number(args[1]),
+                g: Number(args[2]),
+                b: Number(args[3]),
+                a: Number(args[4]),
+              });
+              return;
+            }
+          }
+        }
+
+        this.taintDirectOps();
         this.openOps.push(() => {
           bound(...args);
         });
@@ -259,6 +475,15 @@ export class SafeDisplayAdapter {
           this.openDamage.push({ x: x + off.x, y: y + off.y, w, h });
         }
       }
+      if (
+        this.isDirectFlushEnabled() &&
+        this.openDirectOps !== null &&
+        typeof layer.drawImage === 'function'
+      ) {
+        this.openDirectOps.push({ kind: 'drawImg', layer, x, y, image });
+        return;
+      }
+      this.taintDirectOps();
       this.openOps.push(() => {
         this.origDrawImage(layer, x, y, image);
       });
@@ -325,6 +550,7 @@ export class SafeDisplayAdapter {
       if (this.disposed) return;
       const frame: QueuedFrame = {
         ops: this.openOps,
+        directOps: this.openDirectOps,
         decodes: this.openDecodes,
         damage: this.openDamage,
         callback,
@@ -334,6 +560,7 @@ export class SafeDisplayAdapter {
         acked: false,
       };
       this.openOps = [];
+      this.openDirectOps = [];
       this.openDecodes = [];
       this.openDamage = [];
       this.frames.push(frame);
@@ -390,14 +617,121 @@ export class SafeDisplayAdapter {
     const DecoderCtor = this.getImageDecoderCtor();
     const createBitmap = this.getCreateImageBitmap();
 
+    if (DecoderCtor && this.isDirectFlushEnabled()) {
+      // Opt-3: avoid constructing a WHATWG `ReadableStream` + controller for every VNC tile.
+      // Buffer chunks on `onblob` and hand a single `Uint8Array` BufferSource to `ImageDecoder`
+      // on `onend` (zero-copy when the tile fits in 1 chunk, which is >75% of VNC tiles).
+      const slot = this.createPendingSlot(false);
+      const targetDamage = this.openDamage;
+      this.pushDrawSlotOp(layer, x, y, slot);
+
+      const chunks: Uint8Array<ArrayBuffer>[] = [];
+      let totalBytes = 0;
+      let badChunk = false;
+      let activeDecoder: ImageDecoderLike | null = null;
+      let decoderClosed = false;
+      const closeDecoderOnce = () => {
+        if (decoderClosed || !activeDecoder) return;
+        decoderClosed = true;
+        safeCloseResource(activeDecoder);
+        this.closedResources++;
+      };
+
+      slot.cancel = () => {
+        stream.onblob = null;
+        stream.onend = null;
+        chunks.length = 0;
+        closeDecoderOnce();
+      };
+
+      stream.onblob = (b64) => {
+        if (badChunk || slot.cancelled || this.disposed) return;
+        try {
+          const bytes = base64ToBytes(b64);
+          if (bytes.byteLength > 0) {
+            chunks.push(bytes);
+            totalBytes += bytes.byteLength;
+          }
+        } catch (err) {
+          badChunk = true;
+          this.decodeErrors++;
+          this.opts.onDecodeError?.(mimetype, err);
+        }
+      };
+
+      stream.onend = () => {
+        stream.onblob = null;
+        stream.onend = null;
+        slot.wireComplete = true;
+        if (badChunk || slot.cancelled || this.disposed || totalBytes === 0) {
+          chunks.length = 0;
+          slot.settled = true;
+          this.tryFlush();
+          return;
+        }
+        let data: Uint8Array<ArrayBuffer>;
+        if (chunks.length === 1) {
+          data = chunks[0] ?? new Uint8Array(0);
+        } else {
+          data = new Uint8Array(totalBytes);
+          let off = 0;
+          for (const c of chunks) {
+            data.set(c, off);
+            off += c.byteLength;
+          }
+        }
+        chunks.length = 0;
+
+        try {
+          activeDecoder = new DecoderCtor({ type: mimetype, data });
+          this.directImageDecodes++;
+        } catch (err) {
+          this.decodeErrors++;
+          this.opts.onDecodeError?.(mimetype, err);
+          slot.settled = true;
+          this.tryFlush();
+          return;
+        }
+
+        this.tryEarlyAck();
+        void activeDecoder
+          .decode({ completeFramesOnly: true })
+          .then((result) => {
+            const img = result.image;
+            if (slot.cancelled || this.disposed) {
+              safeCloseResource(img);
+              this.closedResources++;
+              return;
+            }
+            slot.image = img;
+            this.decodedFrames++;
+            if (isVisibleLayer(this.display, layer)) {
+              const { w, h } = imageDimensions(img);
+              if (w > 0 && h > 0) {
+                const off = layerOffset(layer);
+                targetDamage.push({ x: x + off.x, y: y + off.y, w, h });
+              }
+            }
+          })
+          .catch((err) => {
+            if (!slot.cancelled) {
+              this.decodeErrors++;
+              this.opts.onDecodeError?.(mimetype, err);
+            }
+          })
+          .finally(() => {
+            closeDecoderOnce();
+            slot.settled = true;
+            this.tryFlush();
+          });
+      };
+      return;
+    }
+
     if (DecoderCtor && typeof ReadableStream === 'function') {
       const slot = this.createPendingSlot(false);
       const targetDamage = this.openDamage;
-      this.openOps.push(() => {
-        if (slot.image) {
-          this.origDrawImage(layer, x, y, slot.image);
-        }
-      });
+      this.pushDrawSlotOp(layer, x, y, slot);
 
       let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
       let streamClosed = false;
@@ -506,11 +840,7 @@ export class SafeDisplayAdapter {
     // collect chunks cleanly and decode via createImageBitmap (or data-URI Image).
     const slot = this.createPendingSlot(false);
     const targetDamage = this.openDamage;
-    this.openOps.push(() => {
-      if (slot.image) {
-        this.origDrawImage(layer, x, y, slot.image);
-      }
-    });
+    this.pushDrawSlotOp(layer, x, y, slot);
 
     // Offscreen buffer PNGs (Guacamole cursor/icon sprites on negative layer indices) decode
     // via HTMLImageElement to avoid iOS WebKit's `createImageBitmap` + `copy`-composite alpha
@@ -619,11 +949,7 @@ export class SafeDisplayAdapter {
     const createBitmap = this.getCreateImageBitmap();
     const slot = this.createPendingSlot();
     const targetDamage = this.openDamage;
-    this.openOps.push(() => {
-      if (slot.image) {
-        this.origDrawImage(layer, x, y, slot.image);
-      }
-    });
+    this.pushDrawSlotOp(layer, x, y, slot);
 
     if (createBitmap) {
       this.runBitmapDecode(slot, layer, x, y, blob, mimetype, targetDamage, createBitmap);
@@ -830,9 +1156,26 @@ export class SafeDisplayAdapter {
         }
       };
 
+      const statsWindow = this.display['statisticWindow'];
+      const statsActive = typeof statsWindow === 'number' && statsWindow > 0;
+      const canRunDirect =
+        this.isDirectFlushEnabled() &&
+        head.directOps !== null &&
+        head.ops.length === 0 &&
+        !statsActive;
+
       try {
-        for (const op of head.ops) op();
-        this.origFlush(deliverFlush, ts, lf);
+        if (canRunDirect && head.directOps !== null) {
+          for (const op of head.directOps) this.runDirectOpOnLayer(op);
+          this.directLayerFlushes++;
+          deliverFlush();
+        } else {
+          if (head.directOps !== null) {
+            for (const op of head.directOps) this.runDirectOpViaDisplay(op);
+          }
+          for (const op of head.ops) op();
+          this.origFlush(deliverFlush, ts, lf);
+        }
       } catch (err) {
         this.decodeErrors++;
         this.opts.onDecodeError?.('draw', err);
@@ -851,8 +1194,10 @@ export class SafeDisplayAdapter {
       dec.closeImage();
     }
     this.openOps = [];
+    this.openDirectOps = [];
     this.openDecodes = [];
     this.openDamage = [];
+    this.channelMaskCache = new WeakMap<LayerLike, number>();
 
     for (const frame of this.frames) {
       frame.cancelled = true;

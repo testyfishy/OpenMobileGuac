@@ -640,12 +640,17 @@ export class AuthService {
     else await this.secure.set(secretKeys.totpSeed(profileId), serialized);
   }
 
-  /** The stored seed, after the credential gate. `undefined` if none or refused. */
+  /** The stored seed, after startup readiness and the credential gate. `undefined` if none or refused. */
   async loadTotpSeed(profileId: string): Promise<TotpParams | undefined> {
-    const raw = await this.secure.get(secretKeys.totpSeed(profileId)).catch(() => null);
-    if (raw === null) return undefined;
+    // S4: wait for startup readiness (auto-signout) before reading secure storage, and re-read
+    // after the biometric gate so a seed wiped during the prompt can never be returned.
     await this.ready();
+    const key = secretKeys.totpSeed(profileId);
+    const exists = (await this.secure.get(key).catch(() => null)) !== null;
+    if (!exists) return undefined;
     if (this.gate && !(await this.gate())) return undefined;
+    const raw = await this.secure.get(key).catch(() => null);
+    if (raw === null) return undefined;
     try {
       return parseTotpInput(raw);
     } catch {

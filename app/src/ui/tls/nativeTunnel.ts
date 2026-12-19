@@ -26,15 +26,20 @@ const hubs = new WeakMap<object, NativeSocketHub>();
  */
 export function sessionTransportFor(tls: TlsTrustService): SessionTransport {
   const plugin = tls.nativePlugin;
-  if (!plugin) return createPinAwareTransport(Guacamole.WebSocketTunnel, undefined);
+  if (!plugin)
+    return createPinAwareTransport(Guacamole.WebSocketTunnel, undefined, guacamoleProtocolDeps);
   let hub = hubs.get(plugin);
   if (!hub) {
     hub = new NativeSocketHub(plugin);
     hubs.set(plugin, hub);
   }
-  return createPinAwareTransport(Guacamole.WebSocketTunnel, {
-    hub,
-    deps: guacamoleProtocolDeps,
-    pinsFor: (url) => tls.pinsForSync(url),
-  });
+  return createPinAwareTransport(
+    Guacamole.WebSocketTunnel,
+    {
+      hub,
+      deps: guacamoleProtocolDeps,
+      pinsFor: (url) => tls.pinsForSync(url),
+    },
+    guacamoleProtocolDeps,
+  );
 }

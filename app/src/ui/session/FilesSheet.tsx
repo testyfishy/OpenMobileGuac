@@ -20,13 +20,21 @@ import { shareSavedFile } from './fileSave.ts';
 export interface FilesSheetProps {
   readonly transfers: TransferManager;
   readonly connected: boolean;
+  /** S3: disable file uploads while view-only mode is active. */
+  readonly viewOnly?: boolean;
   /** Start on the transfers list (e.g. from a toast). */
   readonly initialTab?: 'files' | 'transfers';
   readonly onClose: () => void;
 }
 
 /** FIL-1: browse a filesystem the session exposes, upload and download, and see transfers. */
-export function FilesSheet({ transfers, connected, initialTab, onClose }: FilesSheetProps) {
+export function FilesSheet({
+  transfers,
+  connected,
+  viewOnly = false,
+  initialTab,
+  onClose,
+}: FilesSheetProps) {
   const snap = useSyncExternalStore(transfers.subscribe, transfers.getSnapshot);
   const [tab, setTab] = useState<'files' | 'transfers'>(initialTab ?? 'files');
   const [fsId, setFsId] = useState<number | null>(null);
@@ -89,7 +97,7 @@ export function FilesSheet({ transfers, connected, initialTab, onClose }: FilesS
             <>
               <p className="omg-muted">{t.noBrowser}</p>
               <div className="omg-sheet__actions">
-                <ChromeButton className="omg-btn--primary" onClick={pick}>
+                <ChromeButton className="omg-btn--primary" onClick={pick} disabled={viewOnly}>
                   <IconUpload />
                   {t.sendFile}
                 </ChromeButton>
@@ -134,7 +142,7 @@ export function FilesSheet({ transfers, connected, initialTab, onClose }: FilesS
                 ))}
               </nav>
               <div className="omg-sheet__actions">
-                <ChromeButton className="omg-btn--primary" onClick={pick}>
+                <ChromeButton className="omg-btn--primary" onClick={pick} disabled={viewOnly}>
                   <IconUpload />
                   {t.uploadHere}
                 </ChromeButton>

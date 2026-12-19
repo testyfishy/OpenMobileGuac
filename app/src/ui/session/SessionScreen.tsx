@@ -404,6 +404,8 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         // A hidden session (behind the app or another session) does not write the device
         // clipboard (AUDIT MUL-1); the text stays in its clipboard history.
         if (latest.current.active === false) return;
+        // S5: bound unsolicited remote-to-device OS clipboard writes to 64 KiB.
+        if (text.length > 65_536) return;
         void writeDeviceClipboard(text).then((ok) => {
           if (ok) setToast({ id: Date.now(), text: sessionStrings.toasts.remoteClipboardCopied });
         });
@@ -535,21 +537,30 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const lastAutoSent = useRef<string | null>(null);
   // ---- Clipboard send on connect (CLP-1, opt-in, default off: iOS may show a paste prompt)
   const connectedNow = snap.phase.kind === 'connected';
+  const sessionEnded = snap.phase.kind === 'disconnected' || snap.phase.kind === 'error';
+  // S5: wipe in-memory clipboard history and auto-sent tracker once a session ends.
+  useEffect(() => {
+    if (!sessionEnded) return;
+    lastAutoSent.current = null;
+    clipDispatch({ type: 'clear' });
+  }, [sessionEnded]);
+
   const sentOnConnect = useRef(false);
   useEffect(() => {
     // Once per open session (not on every reconnect, which would prompt again on iOS).
     if (!connectedNow) return;
-    if (!settings.clipboardSendOnConnect || !active || sentOnConnect.current) return;
+    if (!settings.clipboardSendOnConnect || settings.viewOnly || !active || sentOnConnect.current)
+      return;
     sentOnConnect.current = true;
     void readDeviceClipboard().then((r) => {
-      if (!r.ok || r.text === '') return;
+      if (!r.ok || r.text === '' || latestSettings.current.viewOnly) return;
       if (controller.sendClipboard(r.text)) {
         lastAutoSent.current = r.text;
         clipDispatch({ type: 'add', text: r.text, direction: 'to-remote', at: Date.now() });
         setToast({ id: Date.now(), text: sessionStrings.toasts.deviceClipboardSent });
       }
     });
-  }, [connectedNow, settings.clipboardSendOnConnect, active, controller]);
+  }, [connectedNow, settings.clipboardSendOnConnect, settings.viewOnly, active, controller]);
 
   // ---- Window shape & iPhone Duo display posture
   const keyboardActive = snap.keyboardActive;
@@ -949,7 +960,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
 
   // ---- Clipboard auto-send on foreground (CLP-1, opt-in; CLP-4: never read otherwise)
   useEffect(() => {
-    if (!settings.clipboardAutoSendOnFocus || !active) return;
+    if (!settings.clipboardAutoSendOnFocus || settings.viewOnly || !active) return;
     let mounted = true;
     const sub = onForeground(() => {
       // Back from the background the tunnel may be dead (guacd dropped the paused user)
@@ -957,9 +968,16 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       // the quiet reconnect if one was needed. A text sent into a dead tunnel is lost and,
       // being `lastAutoSent`, would never be sent again.
       void controller.whenTunnelAlive().then(async (alive) => {
-        if (!alive || !mounted) return;
+        if (!alive || !mounted || latestSettings.current.viewOnly) return;
         const r = await readDeviceClipboard();
-        if (!mounted || !r.ok || r.text === '' || r.text === lastAutoSent.current) return;
+        if (
+          !mounted ||
+          latestSettings.current.viewOnly ||
+          !r.ok ||
+          r.text === '' ||
+          r.text === lastAutoSent.current
+        )
+          return;
         if (controller.sendClipboard(r.text)) {
           lastAutoSent.current = r.text;
           clipDispatch({ type: 'add', text: r.text, direction: 'to-remote', at: Date.now() });
@@ -971,7 +989,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       mounted = false;
       sub.dispose();
     };
-  }, [controller, settings.clipboardAutoSendOnFocus, active]);
+  }, [controller, settings.clipboardAutoSendOnFocus, settings.viewOnly, active]);
 
   // ---- Commands
   const exit = useCallback(() => {
@@ -1065,7 +1083,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
           const c = parseCombo(combo);
           if (c.ok) controller.runCombo(c.combo);
         },
-        stillAllowed: () => controller.isConnected(),
+        stillAllowed: () => controller.isConnected() && !latestSettings.current.viewOnly,
         schedule: (fn, ms) => {
           setTimeout(fn, ms);
         },
@@ -1089,8 +1107,9 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   };
 
   const typeClipboard = () => {
+    if (latestSettings.current.viewOnly) return;
     void readDeviceClipboard().then((r) => {
-      if (!r.ok) return showToast(r.reason);
+      if (!r.ok || latestSettings.current.viewOnly) return r.ok ? undefined : showToast(r.reason);
       if (r.text === '') return showToast(sessionStrings.toasts.clipboardEmpty);
       typeText(r.text);
     });
@@ -1572,6 +1591,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                   <FilesSheet
                     transfers={controller.transfers}
                     connected={connected}
+                    viewOnly={settings.viewOnly}
                     onClose={closeMenu}
                   />
                 )}

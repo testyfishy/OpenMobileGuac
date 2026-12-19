@@ -462,6 +462,10 @@ export function createFileReceiver(opts: FileReceiverOptions): FileReceiver {
   return {
     http(req, onProgress) {
       if (!native()) return null;
+      // S1: Capacitor's iOS Filesystem.downloadFile ignores `disableRedirects: true` and
+      // replays `Guacamole-Token` to arbitrary 3xx redirect targets. Use OMG's authenticated
+      // in-band Guacamole tunnel stream on iOS instead.
+      if (Capacitor.getPlatform() === 'ios') return null;
       const stream = opts.streamRequest?.(req.streamIndex, req.filename) ?? null;
       if (!stream) return null;
       return nativeHttp(req, stream, opts.mode(), onProgress, opts.log);
