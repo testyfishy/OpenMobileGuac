@@ -1035,7 +1035,9 @@ private actor DictationController {
         parakeetIdleUnloadTask = nil
         guard loadedParakeetModels != nil else { return }
         parakeetIdleUnloadTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(120))
+            // Keep CoreML models warm for 5 minutes between foreground dictations for instant
+            // restarts (still evicted immediately on memory warnings and app backgrounding).
+            try? await Task.sleep(for: .seconds(300))
             guard !Task.isCancelled else { return }
             await self?.releaseIdleParakeetModels()
         }
@@ -1761,35 +1763,9 @@ private actor DictationController {
     private static let parakeetKeepOverlapSamples = 32_000 // 2.0 s tail overlap when advancing mid-utterance
 
     private func startParakeetSession(sessionId: UInt64) async throws {
-        let dir = AsrModels.defaultCacheDirectory(for: .v3)
-        let models: AsrModels
-        if let cached = loadedParakeetModels {
-            models = cached
-        } else {
-            let loaded = try await AsrModels.downloadAndLoad(to: dir, version: .v3)
-            Self.excludeParakeetCacheFromBackup(dir)
-            loadedParakeetModels = loaded
-            models = loaded
-        }
-
-        guard self.sessionId == sessionId && state == .starting else {
-            throw DictationPluginError(code: "CANCELLED", message: "Dictation was cancelled while loading Parakeet models.")
-        }
-
-        let manager = AsrManager(config: .default)
-        do {
-            try await manager.loadModels(models)
-            guard self.sessionId == sessionId && state == .starting else {
-                await manager.cleanup()
-                throw DictationPluginError(code: "CANCELLED", message: "Dictation was cancelled while initializing Parakeet.")
-            }
-        } catch {
-            await manager.cleanup()
-            throw error
-        }
-
-        parakeetAsrManager = manager
-        parakeetDecoderLayers = await manager.decoderLayerCount
+        // Start AVAudioEngine & ParakeetAudioAccumulator IMMEDIATELY before loading CoreML
+        // models so the user's opening syllables are captured with 0 ms startup lag even on a
+        // cold CoreML load (never clipping the beginning of a sentence!).
         parakeetCommittedText = ""
         parakeetPrevWindowText = ""
         parakeetSegmentId = 1
@@ -1825,10 +1801,44 @@ private actor DictationController {
         try engine.start()
         audioEngine = engine
 
+        // Now load CoreML weights (already instant on warm starts; on cold starts, opening
+        // audio is already buffered safely in `accumulator`).
+        let dir = AsrModels.defaultCacheDirectory(for: .v3)
+        let models: AsrModels
+        if let cached = loadedParakeetModels {
+            models = cached
+        } else {
+            let loaded = try await AsrModels.downloadAndLoad(to: dir, version: .v3)
+            Self.excludeParakeetCacheFromBackup(dir)
+            loadedParakeetModels = loaded
+            models = loaded
+        }
+
+        guard self.sessionId == sessionId && state == .starting else {
+            throw DictationPluginError(code: "CANCELLED", message: "Dictation was cancelled while loading Parakeet models.")
+        }
+
+        let manager = AsrManager(config: .default)
+        do {
+            try await manager.loadModels(models)
+            guard self.sessionId == sessionId && state == .starting else {
+                await manager.cleanup()
+                throw DictationPluginError(code: "CANCELLED", message: "Dictation was cancelled while initializing Parakeet.")
+            }
+        } catch {
+            await manager.cleanup()
+            throw error
+        }
+
+        parakeetAsrManager = manager
+        parakeetDecoderLayers = await manager.decoderLayerCount
+
         // True ~450 ms live streaming loop on Apple Neural Engine using LocalAgreement-2
-        // across consecutive rolling passes (replaces FluidAudio's 13-second sliding stall).
+        // across consecutive rolling passes. Runs one immediate pass first so any audio
+        // buffered during cold CoreML warm-up appears right away.
         parakeetDecodeTask?.cancel()
         parakeetDecodeTask = Task { [weak self] in
+            await self?.runParakeetRollingStep(sessionId: sessionId)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(450))
                 guard !Task.isCancelled else { break }
@@ -1884,10 +1894,13 @@ private actor DictationController {
             parakeetPrevWindowText = rawText
 
             // Advance the rolling audio window cleanly before reaching Parakeet's 15 s ANE ceiling.
+            // Keep `parakeetSegmentId` constant (1) because `parakeetCommittedText` is strictly
+            // cumulative across the whole session — and deduplicate 1-4 word seam overlaps so
+            // boundary words like "bug. bug." or "completely. completely." never repeat!
             if samples.count >= Self.parakeetSlideThresholdSamples {
                 let commitChunk = windowConfirmed.isEmpty ? rawText : windowConfirmed
                 if !commitChunk.isEmpty {
-                    parakeetCommittedText = Self.joinTranscript(parakeetCommittedText, commitChunk)
+                    parakeetCommittedText = Self.joinTranscriptDeduplicatingSeam(parakeetCommittedText, commitChunk)
                 }
                 let trimSamples: Int
                 if let timings = result.tokenTimings, !timings.isEmpty,
@@ -1897,14 +1910,13 @@ private actor DictationController {
                     fullText: rawText,
                     timings: timings
                    ) {
-                    let computed = Int(max(0.0, cutTime - 0.15) * Double(Self.parakeetSampleRate))
+                    let computed = Int(max(0.0, cutTime - 0.04) * Double(Self.parakeetSampleRate))
                     trimSamples = min(max(computed, Self.parakeetSampleRate * 2), max(0, samples.count - Self.parakeetSampleRate))
                 } else {
                     trimSamples = max(0, samples.count - Self.parakeetKeepOverlapSamples)
                 }
                 accumulator.dropPrefix(trimSamples)
                 parakeetPrevWindowText = ""
-                parakeetSegmentId += 1
 
                 let fullText = parakeetCommittedText
                 if !fullText.isEmpty {
@@ -1921,8 +1933,10 @@ private actor DictationController {
                 return
             }
 
-            let confirmedTotal = Self.joinTranscript(parakeetCommittedText, windowConfirmed)
-            let fullText = Self.joinTranscript(parakeetCommittedText, rawText)
+            let dedupRaw = Self.stripLeadingSeamOverlap(committed: parakeetCommittedText, incoming: rawText)
+            let dedupConfirmed = Self.stripLeadingSeamOverlap(committed: parakeetCommittedText, incoming: windowConfirmed)
+            let confirmedTotal = Self.joinTranscript(parakeetCommittedText, dedupConfirmed)
+            let fullText = Self.joinTranscript(parakeetCommittedText, dedupRaw)
             if !fullText.isEmpty {
                 latestParakeetFullText = fullText
             }
@@ -1966,7 +1980,7 @@ private actor DictationController {
                 let result = try await manager.transcribe(padded, decoderState: &decoderState)
                 let tail = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !tail.isEmpty {
-                    finalText = Self.joinTranscript(parakeetCommittedText, tail)
+                    finalText = Self.joinTranscriptDeduplicatingSeam(parakeetCommittedText, tail)
                 }
             } catch {
                 if finalText.isEmpty {
@@ -1978,7 +1992,7 @@ private actor DictationController {
                 }
             }
         } else if !parakeetCommittedText.isEmpty {
-            finalText = Self.joinTranscript(parakeetCommittedText, parakeetPrevWindowText)
+            finalText = Self.joinTranscriptDeduplicatingSeam(parakeetCommittedText, parakeetPrevWindowText)
         }
 
         await manager.cleanup()
@@ -2021,6 +2035,34 @@ private actor DictationController {
         let confirmed = curTokens.prefix(agreedCount).joined(separator: " ")
         let volatile = curTokens.dropFirst(agreedCount).joined(separator: " ")
         return (confirmed, volatile)
+    }
+
+    /// Removes 1–4 word seam overlap where the start of a new rolling Parakeet window repeats
+    /// the tail of `committed` (eliminates boundary echoes like "bug. bug." or "keep this keep this").
+    private static func stripLeadingSeamOverlap(committed: String, incoming: String) -> String {
+        let nextTrimmed = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !committed.isEmpty, !nextTrimmed.isEmpty else { return nextTrimmed }
+        let prevWords = normalizeWords(committed)
+        guard !prevWords.isEmpty else { return nextTrimmed }
+
+        let nextTokens = nextTrimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let nextNorms = nextTokens.map { normalizeWords($0).joined() }
+        let maxK = min(4, min(prevWords.count, nextNorms.count))
+        guard maxK > 0 else { return nextTrimmed }
+
+        for k in stride(from: maxK, through: 1, by: -1) {
+            let prevSuffix = Array(prevWords.suffix(k))
+            let nextPrefix = Array(nextNorms.prefix(k))
+            if prevSuffix == nextPrefix {
+                return nextTokens.dropFirst(k).joined(separator: " ")
+            }
+        }
+        return nextTrimmed
+    }
+
+    private static func joinTranscriptDeduplicatingSeam(_ committed: String, _ incoming: String) -> String {
+        let deduped = stripLeadingSeamOverlap(committed: committed, incoming: incoming)
+        return joinTranscript(committed, deduped)
     }
 
     private static func estimatedCutTimeSeconds(

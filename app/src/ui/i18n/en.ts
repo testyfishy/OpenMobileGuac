@@ -546,7 +546,7 @@ export const en = {
         toolbar: 'Toolbar & layout',
         pointer: 'Pointer & touch',
         gestures: 'Gestures',
-        keyboard: 'Keyboard & keys',
+        keyboard: 'Keys, keyboard & dictation',
         sessions: 'Sessions',
         security: 'Security & privacy',
         backup: 'Backup & restore',

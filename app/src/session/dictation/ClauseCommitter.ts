@@ -313,17 +313,6 @@ function alignCommittedPrefix(text: string, committedWords: readonly string[]): 
   return { endIndex: lastMatchedWordEnd, resetDetected: false, matchedWords };
 }
 
-function startsWithCommittedWords(text: string, committedWords: readonly string[]): boolean {
-  if (committedWords.length === 0) return true;
-  if (text.length === 0) return false;
-  const words = tokenizeWords(text);
-  if (words.length < committedWords.length) return false;
-  for (let i = 0; i < committedWords.length; i++) {
-    if (words[i]?.norm !== committedWords[i]) return false;
-  }
-  return true;
-}
-
 /** Trim long committed history to a sliding display window cleanly on a word boundary. */
 function trimDisplayWindow(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -534,21 +523,30 @@ export class ClauseCommitter {
           ? `${input.confirmed} ${input.volatile}`
           : input.confirmed || input.volatile;
 
-    // 1. Explicit native segment rollover via `segmentId` (never guesses when available).
+    // 1. Explicit native segment rollover via `segmentId`.
+    // Use fuzzy alignment so cumulative streams that refine an earlier word across a window
+    // slide (e.g. "diction" -> "dictation") NEVER wipe `committedWords` or re-paste the whole
+    // paragraph, while genuine non-cumulative segment replacements roll over cleanly.
     let explicitSegmentRollover = false;
     if (input.segmentId !== undefined) {
       if (
         this.lastSegmentId !== undefined &&
         input.segmentId !== this.lastSegmentId &&
-        this.committedWords.length > 0 &&
-        !startsWithCommittedWords(input.confirmed, this.committedWords)
+        this.committedWords.length > 0
       ) {
-        explicitSegmentRollover = true;
-        this.setCommittedWords([]);
-        this.previousSegmentWords = [];
-        this.tentativeResetOpeningWord = null;
-        this.lastVolatileCandidate = '';
-        this.volatileCandidateSince = 0;
+        const segWords = tokenizeWords(this.lastFullText);
+        const segAlign = alignCommittedPrefix(this.lastFullText, this.committedWords);
+        const sameLengthNewStart =
+          segWords.length <= this.committedWords.length &&
+          segWords[0]?.norm !== this.committedWords[0];
+        if (segAlign.resetDetected || sameLengthNewStart) {
+          explicitSegmentRollover = true;
+          this.setCommittedWords([]);
+          this.previousSegmentWords = [];
+          this.tentativeResetOpeningWord = null;
+          this.lastVolatileCandidate = '';
+          this.volatileCandidateSince = 0;
+        }
       }
       this.lastSegmentId = input.segmentId;
     }

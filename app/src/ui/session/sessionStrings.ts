@@ -1261,7 +1261,8 @@ export const sessionStringsEn = {
     autoEnterShort: '↵ Auto',
     autoEnterLabel: 'Auto-press Enter when stopping dictation',
     permissionDenied: 'Microphone or speech permission was denied. Enable it in system Settings.',
-    parakeetNotDownloaded: 'Download Parakeet (Hex) in Settings › Keyboard, or switch to Apple.',
+    parakeetNotDownloaded:
+      'Download Parakeet (Hex) in Settings › Keys, keyboard & dictation, or switch to Apple.',
   },
 };
 

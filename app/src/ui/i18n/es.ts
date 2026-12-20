@@ -552,7 +552,7 @@ export const es: Strings = {
         toolbar: 'Barra de herramientas y diseño',
         pointer: 'Puntero y táctil',
         gestures: 'Gestos',
-        keyboard: 'Teclado y teclas',
+        keyboard: 'Teclas, teclado y dictado',
         sessions: 'Sesiones',
         security: 'Seguridad y privacidad',
         backup: 'Copia de seguridad',

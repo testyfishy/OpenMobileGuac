@@ -1271,6 +1271,7 @@ export const sessionEs: SessionStrings = {
     autoEnterShort: '↵ Auto',
     autoEnterLabel: 'Pulsar Intro automáticamente al detener el dictado',
     permissionDenied: 'Se denegó el permiso de micrófono o voz. Actívalo en Ajustes del sistema.',
-    parakeetNotDownloaded: 'Descarga Parakeet (Hex) en Ajustes › Teclado o cambia a Apple.',
+    parakeetNotDownloaded:
+      'Descarga Parakeet (Hex) en Ajustes › Teclas, teclado y dictado o cambia a Apple.',
   },
 };

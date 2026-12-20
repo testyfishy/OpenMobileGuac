@@ -484,4 +484,37 @@ describe('ClauseCommitter', () => {
     expect(snap.committedText.startsWith(' ')).toBe(false);
     expect(/^(?:Clause\d+|[A-Za-z]+)/.test(snap.committedText)).toBe(true);
   });
+
+  it('never re-pastes cumulative Parakeet paragraphs when an earlier word is refined across a segmentId slide (v3.2.1)', () => {
+    const c = new ClauseCommitter({ mode: 'clause' });
+
+    const firstPass =
+      'Do you need to clean up the settings pane on this application? Also when I just started the diction button right now it had a pause.';
+    const d1 = c.update(
+      {
+        segmentId: 1,
+        confirmed: firstPass,
+        volatile: '',
+        fullText: firstPass,
+      },
+      100,
+    );
+    expect(d1).toBe(firstPass);
+
+    // At the 12-second rolling slide, Parakeet refines "diction" -> "dictation", bumps segmentId,
+    // and appends the next sentence cumulatively. Must emit ONLY the new sentence (ZERO re-paste!).
+    const secondPass =
+      'Do you need to clean up the settings pane on this application? Also when I just started the dictation button right now it had a pause. I just do not know if there is a bug.';
+    const d2 = c.update(
+      {
+        segmentId: 2,
+        confirmed: secondPass,
+        volatile: '',
+        fullText: secondPass,
+        isFinal: true,
+      },
+      12000,
+    );
+    expect(d2).toBe(' I just do not know if there is a bug.');
+  });
 });
