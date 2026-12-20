@@ -191,7 +191,7 @@ describe('v2.1 Direct Native RFB/VNC Protocol & Tunnel', () => {
     expect(sent[1]?.[1]).toBe(1);
   });
 
-  it('DirectVncTunnel bridges RFB over WebSocket cleanly into Guacamole TunnelLike instructions', () => {
+  it('DirectVncTunnel bridges RFB over WebSocket cleanly into Guacamole TunnelLike instructions', async () => {
     const wsSent: Uint8Array[] = [];
     let onMsg: ((ev: { data: ArrayBuffer }) => void) | null = null;
     const fakeWs = {
@@ -236,12 +236,17 @@ describe('v2.1 Direct Native RFB/VNC Protocol & Tunnel', () => {
     expect(instrs.some(([op, a]) => op === 'size' && a[1] === '800' && a[2] === '600')).toBe(true);
     expect(instrs.some(([op, a]) => op === 'name' && a[0] === 'DirectBox')).toBe(true);
 
-    // Outbound Guacamole `mouse` and `sync` convert to RFB PointerEvent (5) and FramebufferUpdateRequest (3)
+    // Deliver an empty first frame so subsequent `sync` requests incremental updates
+    feed(new Uint8Array([0, 0, 0, 0]));
+
+    // Outbound Guacamole `mouse` and `sync` coalesce in one microtask: PointerEvent (5) + FramebufferUpdateRequest (3)
     wsSent.length = 0;
     tunnel.sendMessage('mouse', 50, 60, 1);
     tunnel.sendMessage('sync', 12345);
-    expect(wsSent[0]?.[0]).toBe(5);
-    expect(wsSent[1]?.[0]).toBe(3);
+    await Promise.resolve();
+    expect(wsSent).toHaveLength(1);
+    expect(wsSent[0]?.[0]).toBe(5); // PointerEvent (6 bytes)
+    expect(wsSent[0]?.[6]).toBe(3); // FramebufferUpdateRequest (10 bytes)
     tunnel.disconnect();
     expect(tunnel.state).toBe(TunnelState.CLOSED);
   });

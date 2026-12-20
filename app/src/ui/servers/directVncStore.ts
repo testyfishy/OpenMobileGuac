@@ -13,6 +13,7 @@ const PASSWORD_KEY_PREFIX = 'dvnc/pw/';
 
 interface ActiveDirectVncEntry {
   readonly target: DirectVncTarget;
+  readonly username: string;
   readonly password: string;
 }
 
@@ -22,8 +23,12 @@ export function directVncPasswordKey(url: string): string {
   return `${PASSWORD_KEY_PREFIX}${encodeURIComponent(url)}`;
 }
 
-export function registerDirectVncSession(target: DirectVncTarget, password: string): void {
-  activeEntries.set(target.url, { target, password });
+export function registerDirectVncSession(
+  target: DirectVncTarget,
+  password: string,
+  username = '',
+): void {
+  activeEntries.set(target.url, { target, username, password });
 }
 
 export function getDirectVncSession(url: string): ActiveDirectVncEntry | undefined {

@@ -15,8 +15,9 @@
  *   - ExtendedDesktopSize (-308), DesktopSize (-223), LastRect (-224)
  */
 
+import { computeArdResponse } from './ardAuth.ts';
 import { vncDesEncryptChallenge } from './vncDes.ts';
-import { ZlibInflater } from './zlibInflate.ts';
+import { deflateStoredZlib, ZlibInflater } from './zlibInflate.ts';
 
 export const RFB_ENCODING = {
   RAW: 0,
@@ -30,15 +31,43 @@ export const RFB_ENCODING = {
   DESKTOP_SIZE: -223,
   LAST_RECT: -224,
   RICH_CURSOR: -239,
+  QEMU_EXTENDED_KEY: -258,
+  DESKTOP_NAME: -307,
   EXTENDED_DESKTOP_SIZE: -308,
+  FENCE: -312,
   CONTINUOUS_UPDATES: -313,
+  EXTENDED_CLIPBOARD: -320,
 } as const;
 
 export const RFB_SECURITY = {
   INVALID: 0,
   NONE: 1,
   VNC_AUTH: 2,
+  VENCRYPT: 19,
+  ARD: 30,
 } as const;
+
+export const VENCRYPT_SUBTYPE = {
+  PLAIN: 256,
+  TLS_NONE: 257,
+  TLS_VNC: 258,
+  TLS_PLAIN: 259,
+  X509_NONE: 260,
+  X509_VNC: 261,
+  X509_PLAIN: 262,
+} as const;
+
+/** ExtendedClipboard (-320) bitflags (TigerVNC / RFB specification). */
+const EXT_CLIP = {
+  FORMAT_TEXT: 1 << 0,
+  ACTION_CAPS: 1 << 24,
+  ACTION_REQUEST: 1 << 25,
+  ACTION_PEEK: 1 << 26,
+  ACTION_NOTIFY: 1 << 27,
+  ACTION_PROVIDE: 1 << 28,
+} as const;
+
+const FENCE_FLAG_REQUEST = 0x80000000;
 
 export interface RfbRawRect {
   readonly kind: 'raw';
@@ -111,10 +140,19 @@ export interface RfbCallbacks {
   readonly onFrame: (rects: readonly RfbRect[]) => void;
   readonly onClipboard: (text: string) => void;
   readonly onError: (message: string, authFailed?: boolean) => void;
+  /** Called during VeNCrypt handshake when transport must upgrade TCP to TLS; call `resumeAfterTlsUpgrade()`. */
+  readonly onTlsUpgrade?: (allowSelfSigned: boolean) => void;
+  /** Called when a server Fence reply (matching our client Fence ping) arrives. */
+  readonly onFence?: (flags: number, payload: Uint8Array) => void;
+  /** Called when the server sends a dynamic DesktopName (-307) update. */
+  readonly onDesktopName?: (name: string) => void;
 }
 
 export interface RfbClientOptions {
+  readonly username?: string;
   readonly password?: string;
+  /** True when the underlying transport can perform STARTTLS for VeNCrypt (19). */
+  readonly tlsUpgradeSupported?: boolean;
   /** Tight JPEG quality level 0..9 (default 6: crisp desktop UI + ~15x compression). */
   readonly jpegQuality?: number;
   /** Tight zlib compression level 0..9 (default 2: ultra-low server encode latency). */
@@ -129,6 +167,13 @@ type RfbState =
   | 'securityReasonLen'
   | 'securityReason'
   | 'vncChallenge'
+  | 'ardParams'
+  | 'ardKeys'
+  | 'vencryptVersion'
+  | 'vencryptVersionStatus'
+  | 'vencryptSubtypes'
+  | 'vencryptSubtypeStatus'
+  | 'vencryptTlsWait'
   | 'securityResult'
   | 'serverInit'
   | 'serverInitName'
@@ -374,9 +419,11 @@ export function decodeZrleTiles(
 }
 
 export class RfbClient {
+  private readonly username: string;
   private readonly password: string;
-  private readonly jpegQuality: number;
-  private readonly compressionLevel: number;
+  private readonly tlsUpgradeSupported: boolean;
+  private jpegQuality: number;
+  private compressionLevel: number;
   private readonly cb: RfbCallbacks;
 
   private buf = new Uint8Array(0);
@@ -385,10 +432,15 @@ export class RfbClient {
   private minorVersion = 8;
   private reasonLen = 0;
   private pendingNameLen = 0;
+  private ardGenerator = 0;
+  private ardKeyLen = 0;
+  private vencryptSubtype = 0;
   private width = 0;
   private height = 0;
   private extendedDesktopSize = false;
   private continuousUpdatesSupported = false;
+  private fenceSupported = false;
+  private extendedClipboardSupported = false;
   private lastScreenId = 0;
 
   // Persistent zlib streams (1 for ZRLE, 4 for Tight)
@@ -413,9 +465,12 @@ export class RfbClient {
   tightJpegRects = 0;
   tightBasicRects = 0;
   cursorRects = 0;
+  fenceReplies = 0;
 
   constructor(options: RfbClientOptions) {
+    this.username = options.username ?? '';
     this.password = options.password ?? '';
+    this.tlsUpgradeSupported = options.tlsUpgradeSupported ?? false;
     this.jpegQuality = Math.max(0, Math.min(9, Math.round(options.jpegQuality ?? 6)));
     this.compressionLevel = Math.max(0, Math.min(9, Math.round(options.compressionLevel ?? 2)));
     this.cb = options.callbacks;
@@ -435,6 +490,26 @@ export class RfbClient {
 
   get continuousUpdatesActive(): boolean {
     return this.continuousUpdatesSupported;
+  }
+
+  get supportsFence(): boolean {
+    return this.fenceSupported;
+  }
+
+  get supportsExtendedClipboard(): boolean {
+    return this.extendedClipboardSupported;
+  }
+
+  get currentJpegQuality(): number {
+    return this.jpegQuality;
+  }
+
+  /** Resume VeNCrypt authentication immediately after the transport completes STARTTLS. */
+  resumeAfterTlsUpgrade(): void {
+    if (this.state !== 'vencryptTlsWait') return;
+    this.enterVencryptPostTlsAuth();
+    this.drain();
+    this.compact();
   }
 
   feed(chunk: Uint8Array): void {
@@ -493,7 +568,25 @@ export class RfbClient {
 
   sendClipboard(text: string): void {
     if (this.state !== 'running') return;
-    // RFC 6143 §7.5.6 ClientCutText uses ISO-8859-1 bytes.
+    if (this.extendedClipboardSupported) {
+      // ExtendedClipboard (-320) PROVIDE | TEXT with UTF-8 + NUL wrapped in RFC 1950 zlib
+      const utf8 = new TextEncoder().encode(text);
+      const inner = new Uint8Array(4 + utf8.byteLength + 1);
+      new DataView(inner.buffer).setUint32(0, utf8.byteLength + 1, false);
+      inner.set(utf8, 4);
+      inner[4 + utf8.byteLength] = 0;
+      const zipped = deflateStoredZlib(inner);
+      const payloadLen = 4 + zipped.byteLength;
+      const msg = new Uint8Array(8 + payloadLen);
+      const dv = new DataView(msg.buffer);
+      msg[0] = 6; // ClientCutText
+      dv.setInt32(4, -payloadLen, false); // negative length signals ExtendedClipboard
+      dv.setUint32(8, (EXT_CLIP.ACTION_PROVIDE | EXT_CLIP.FORMAT_TEXT) >>> 0, false);
+      msg.set(zipped, 12);
+      this.cb.sendBytes(msg);
+      return;
+    }
+    // RFC 6143 §7.5.6 classic ClientCutText (ISO-8859-1 fallback).
     const bytes = new Uint8Array(text.length);
     for (let i = 0; i < text.length; i++) {
       const c = text.charCodeAt(i);
@@ -505,6 +598,31 @@ export class RfbClient {
     dv.setUint32(4, bytes.length, false);
     msg.set(bytes, 8);
     this.cb.sendBytes(msg);
+  }
+
+  /** Send a Client Fence (msg 248) to measure exact 1 ms wire RTT or synchronize streams. */
+  sendFence(flags: number, payload: Uint8Array = new Uint8Array(0)): void {
+    if (this.state !== 'running') return;
+    const len = Math.min(64, payload.byteLength);
+    const msg = new Uint8Array(9 + len);
+    const dv = new DataView(msg.buffer);
+    msg[0] = 248; // Fence
+    dv.setUint32(4, flags >>> 0, false);
+    msg[8] = len;
+    if (len > 0) msg.set(payload.subarray(0, len), 9);
+    this.cb.sendBytes(msg);
+  }
+
+  /** Dynamically re-send SetEncodings mid-session (e.g., adaptive TightJPEG quality 0..9). */
+  setEncodings(jpegQuality?: number, compressionLevel?: number): void {
+    if (jpegQuality !== undefined) {
+      this.jpegQuality = Math.max(0, Math.min(9, Math.round(jpegQuality)));
+    }
+    if (compressionLevel !== undefined) {
+      this.compressionLevel = Math.max(0, Math.min(9, Math.round(compressionLevel)));
+    }
+    if (this.state !== 'running') return;
+    this.sendEncodingsOnly();
   }
 
   sendSetDesktopSize(width: number, height: number): void {
@@ -617,6 +735,8 @@ export class RfbClient {
           this.offset += 1 + count;
           const hasNone = types.includes(RFB_SECURITY.NONE);
           const hasVnc = types.includes(RFB_SECURITY.VNC_AUTH);
+          const hasVeNCrypt = types.includes(RFB_SECURITY.VENCRYPT);
+          const hasArd = types.includes(RFB_SECURITY.ARD);
           if (hasNone && (!this.password || !hasVnc)) {
             this.cb.sendBytes(new Uint8Array([RFB_SECURITY.NONE]));
             if (this.minorVersion >= 8) {
@@ -628,11 +748,135 @@ export class RfbClient {
           } else if (hasVnc) {
             this.cb.sendBytes(new Uint8Array([RFB_SECURITY.VNC_AUTH]));
             this.state = 'vncChallenge';
+          } else if (hasVeNCrypt) {
+            this.cb.sendBytes(new Uint8Array([RFB_SECURITY.VENCRYPT]));
+            this.state = 'vencryptVersion';
+          } else if (hasArd) {
+            this.cb.sendBytes(new Uint8Array([RFB_SECURITY.ARD]));
+            this.state = 'ardParams';
           } else {
             this.fail(`Server requires unsupported VNC security type(s): ${[...types].join(', ')}`);
             return;
           }
           continue;
+        }
+
+        case 'ardParams': {
+          if (this.avail() < 4) return;
+          const dv = this.view();
+          this.ardGenerator = dv.getUint16(0, false);
+          this.ardKeyLen = dv.getUint16(2, false);
+          this.offset += 4;
+          if (this.ardKeyLen < 16 || this.ardKeyLen > 512) {
+            this.fail(`Invalid ARD Diffie-Hellman key length (${this.ardKeyLen})`, true);
+            return;
+          }
+          this.state = 'ardKeys';
+          continue;
+        }
+
+        case 'ardKeys': {
+          const need = this.ardKeyLen * 2;
+          if (this.avail() < need) return;
+          const prime = this.buf.slice(this.offset, this.offset + this.ardKeyLen);
+          const serverPub = this.buf.slice(this.offset + this.ardKeyLen, this.offset + need);
+          this.offset += need;
+          try {
+            const reply = computeArdResponse({
+              generator: this.ardGenerator,
+              prime,
+              serverPub,
+              username: this.username,
+              password: this.password,
+            });
+            this.cb.sendBytes(reply);
+            this.state = 'securityResult';
+          } catch (err) {
+            this.fail(
+              err instanceof Error ? `ARD auth failed: ${err.message}` : 'ARD auth failed',
+              true,
+            );
+            return;
+          }
+          continue;
+        }
+
+        case 'vencryptVersion': {
+          if (this.avail() < 2) return;
+          const major = this.buf[this.offset] ?? 0;
+          const minor = this.buf[this.offset + 1] ?? 0;
+          this.offset += 2;
+          if (major !== 0 || minor < 2) {
+            this.fail(`Unsupported VeNCrypt version ${major}.${minor}`, true);
+            return;
+          }
+          this.cb.sendBytes(new Uint8Array([0, 2]));
+          this.state = 'vencryptVersionStatus';
+          continue;
+        }
+
+        case 'vencryptVersionStatus': {
+          if (this.avail() < 1) return;
+          const status = this.buf[this.offset++] ?? 1;
+          if (status !== 0) {
+            this.fail('VeNCrypt version negotiation rejected by server', true);
+            return;
+          }
+          this.state = 'vencryptSubtypes';
+          continue;
+        }
+
+        case 'vencryptSubtypes': {
+          if (this.avail() < 1) return;
+          const count = this.buf[this.offset] ?? 0;
+          if (this.avail() < 1 + count * 4) return;
+          const dv = this.view();
+          const subs: number[] = [];
+          for (let i = 0; i < count; i++) subs.push(dv.getUint32(1 + i * 4, false));
+          this.offset += 1 + count * 4;
+
+          const tlsOrder: number[] = this.tlsUpgradeSupported
+            ? [
+                VENCRYPT_SUBTYPE.X509_VNC,
+                VENCRYPT_SUBTYPE.TLS_VNC,
+                VENCRYPT_SUBTYPE.X509_PLAIN,
+                VENCRYPT_SUBTYPE.TLS_PLAIN,
+                VENCRYPT_SUBTYPE.X509_NONE,
+                VENCRYPT_SUBTYPE.TLS_NONE,
+                VENCRYPT_SUBTYPE.PLAIN,
+              ]
+            : [VENCRYPT_SUBTYPE.PLAIN];
+          const chosen = tlsOrder.find((s) => subs.includes(s));
+          if (chosen === undefined) {
+            this.fail(`No supported VeNCrypt subtype offered (${subs.join(', ')})`, true);
+            return;
+          }
+          this.vencryptSubtype = chosen;
+          const out = new Uint8Array(4);
+          new DataView(out.buffer).setUint32(0, chosen, false);
+          this.cb.sendBytes(out);
+          if (chosen === VENCRYPT_SUBTYPE.PLAIN) {
+            this.enterVencryptPostTlsAuth();
+          } else {
+            this.state = 'vencryptSubtypeStatus';
+          }
+          continue;
+        }
+
+        case 'vencryptSubtypeStatus': {
+          if (this.avail() < 1) return;
+          const ok = this.buf[this.offset++] ?? 0;
+          if (ok !== 1) {
+            this.fail('VeNCrypt TLS subtype rejected by server', true);
+            return;
+          }
+          this.state = 'vencryptTlsWait';
+          this.cb.onTlsUpgrade?.(true);
+          return;
+        }
+
+        case 'vencryptTlsWait': {
+          return;
         }
 
         case 'securityReasonLen': {
@@ -699,8 +943,8 @@ export class RfbClient {
           this.offset += this.pendingNameLen;
           this.state = 'running';
           this.sendPixelFormatAndEncodings();
-          this.cb.onReady({ width: this.width, height: this.height, name });
           this.requestUpdate(false);
+          this.cb.onReady({ width: this.width, height: this.height, name });
           continue;
         }
 
@@ -709,6 +953,37 @@ export class RfbClient {
           continue;
         }
       }
+    }
+  }
+
+  private enterVencryptPostTlsAuth(): void {
+    switch (this.vencryptSubtype) {
+      case VENCRYPT_SUBTYPE.TLS_NONE:
+      case VENCRYPT_SUBTYPE.X509_NONE:
+        this.state = 'securityResult';
+        return;
+      case VENCRYPT_SUBTYPE.TLS_VNC:
+      case VENCRYPT_SUBTYPE.X509_VNC:
+        this.state = 'vncChallenge';
+        return;
+      case VENCRYPT_SUBTYPE.PLAIN:
+      case VENCRYPT_SUBTYPE.TLS_PLAIN:
+      case VENCRYPT_SUBTYPE.X509_PLAIN: {
+        const enc = new TextEncoder();
+        const u = enc.encode(this.username);
+        const p = enc.encode(this.password);
+        const msg = new Uint8Array(8 + u.byteLength + p.byteLength);
+        const dv = new DataView(msg.buffer);
+        dv.setUint32(0, u.byteLength, false);
+        dv.setUint32(4, p.byteLength, false);
+        msg.set(u, 8);
+        msg.set(p, 8 + u.byteLength);
+        this.cb.sendBytes(msg);
+        this.state = 'securityResult';
+        return;
+      }
+      default:
+        this.fail(`Unsupported VeNCrypt subtype ${this.vencryptSubtype}`, true);
     }
   }
 
@@ -734,7 +1009,10 @@ export class RfbClient {
     pf[15] = 8; // green-shift
     pf[16] = 16; // blue-shift
     this.cb.sendBytes(pf);
+    this.sendEncodingsOnly();
+  }
 
+  private sendEncodingsOnly(): void {
     const encodings = [
       RFB_ENCODING.TIGHT,
       RFB_ENCODING.ZRLE,
@@ -743,9 +1021,12 @@ export class RfbClient {
       RFB_ENCODING.JPEG_QUALITY_BASE + this.jpegQuality,
       RFB_ENCODING.COMPRESS_LEVEL_BASE + this.compressionLevel,
       RFB_ENCODING.RICH_CURSOR,
+      RFB_ENCODING.DESKTOP_NAME,
       RFB_ENCODING.EXTENDED_DESKTOP_SIZE,
       RFB_ENCODING.DESKTOP_SIZE,
+      RFB_ENCODING.FENCE,
       RFB_ENCODING.CONTINUOUS_UPDATES,
+      RFB_ENCODING.EXTENDED_CLIPBOARD,
       RFB_ENCODING.LAST_RECT,
     ];
     const enc = new Uint8Array(4 + encodings.length * 4);
@@ -756,6 +1037,65 @@ export class RfbClient {
       edv.setInt32(4 + i * 4, encodings[i] ?? 0, false);
     }
     this.cb.sendBytes(enc);
+  }
+
+  private handleExtendedClipboard(flags: number, payload: Uint8Array): void {
+    if ((flags & EXT_CLIP.ACTION_CAPS) !== 0) {
+      this.extendedClipboardSupported = true;
+      // Reply with client ExtendedClipboard capabilities (UTF-8 text up to 1 MiB)
+      const msg = new Uint8Array(16);
+      const dv = new DataView(msg.buffer);
+      msg[0] = 6; // ClientCutText
+      dv.setInt32(4, -8, false);
+      dv.setUint32(
+        8,
+        (EXT_CLIP.FORMAT_TEXT |
+          EXT_CLIP.ACTION_CAPS |
+          EXT_CLIP.ACTION_REQUEST |
+          EXT_CLIP.ACTION_PEEK |
+          EXT_CLIP.ACTION_NOTIFY |
+          EXT_CLIP.ACTION_PROVIDE) >>>
+          0,
+        false,
+      );
+      dv.setUint32(12, 1024 * 1024, false); // max uncompressed text bytes
+      this.cb.sendBytes(msg);
+      return;
+    }
+
+    if ((flags & EXT_CLIP.ACTION_NOTIFY) !== 0 && (flags & EXT_CLIP.FORMAT_TEXT) !== 0) {
+      const req = new Uint8Array(12);
+      const dv = new DataView(req.buffer);
+      req[0] = 6;
+      dv.setInt32(4, -4, false);
+      dv.setUint32(8, (EXT_CLIP.ACTION_REQUEST | EXT_CLIP.FORMAT_TEXT) >>> 0, false);
+      this.cb.sendBytes(req);
+      return;
+    }
+
+    if (
+      (flags & EXT_CLIP.ACTION_PROVIDE) !== 0 &&
+      (flags & EXT_CLIP.FORMAT_TEXT) !== 0 &&
+      payload.byteLength >= 2
+    ) {
+      try {
+        const inflated = new ZlibInflater(2 * 1024 * 1024).inflate(payload);
+        if (inflated.byteLength < 4) return;
+        const textLen = new DataView(
+          inflated.buffer,
+          inflated.byteOffset,
+          inflated.byteLength,
+        ).getUint32(0, false);
+        const end = Math.min(inflated.byteLength, 4 + textLen);
+        let slice = inflated.subarray(4, end);
+        if (slice.byteLength > 0 && slice[slice.byteLength - 1] === 0) {
+          slice = slice.subarray(0, slice.byteLength - 1);
+        }
+        this.cb.onClipboard(new TextDecoder('utf-8').decode(slice));
+      } catch {
+        // Malformed clipboard compression must never drop the live VNC session.
+      }
+    }
   }
 
   private drainRunningMessage(): boolean {
@@ -790,9 +1130,23 @@ export class RfbClient {
         return true;
       }
       case 3: {
-        // ServerCutText: [3, pad3, len(u32), latin1 bytes]
+        // ServerCutText: positive len = classic ISO-8859-1; negative len = ExtendedClipboard (-320) UTF-8!
         if (this.avail() < 8) return false;
-        const len = this.view().getUint32(4, false);
+        const signedLen = this.view().getInt32(4, false);
+        if (signedLen < 0) {
+          const extLen = -signedLen;
+          if (extLen < 4 || extLen > 2 * 1024 * 1024) {
+            this.fail(`Invalid RFB ExtendedClipboard length (${extLen})`);
+            return false;
+          }
+          if (this.avail() < 8 + extLen) return false;
+          const flags = this.view().getUint32(8, false);
+          const payload = this.buf.subarray(this.offset + 12, this.offset + 8 + extLen);
+          this.offset += 8 + extLen;
+          this.handleExtendedClipboard(flags, payload);
+          return true;
+        }
+        const len = signedLen;
         if (len > 1024 * 1024) {
           this.fail('RFB ServerCutText exceeds 1 MiB limit');
           return false;
@@ -811,6 +1165,30 @@ export class RfbClient {
         if (!this.continuousUpdatesSupported) {
           this.continuousUpdatesSupported = true;
           this.enableContinuousUpdates(true, 0, 0, this.width, this.height);
+        }
+        return true;
+      }
+      case 248: {
+        // Fence (TigerVNC -312): [248, pad3, flags(u32), len(u8 <= 64), payload(len)]
+        if (this.avail() < 9) return false;
+        const dv = this.view();
+        const flags = dv.getUint32(4, false);
+        const len = this.buf[this.offset + 8] ?? 0;
+        if (len > 64) {
+          this.fail(`RFB Fence payload too large (${len} bytes)`);
+          return false;
+        }
+        if (this.avail() < 9 + len) return false;
+        const payload = this.buf.slice(this.offset + 9, this.offset + 9 + len);
+        this.offset += 9 + len;
+        this.fenceSupported = true;
+        if ((flags & FENCE_FLAG_REQUEST) !== 0) {
+          // Server Fence request: echo payload back with Request bit cleared.
+          this.sendFence(flags & 0x00000007, payload);
+        } else {
+          // Response to our own client Fence ping -> report to caller for RTT calculation!
+          this.fenceReplies++;
+          this.cb.onFence?.(flags, payload);
         }
         return true;
       }
@@ -835,6 +1213,19 @@ export class RfbClient {
         this.offset += 12;
         this.remainingRects = 0;
         break;
+      }
+
+      if (encoding === RFB_ENCODING.DESKTOP_NAME) {
+        if (this.avail() < 16) return false;
+        const nameLen = Math.min(4096, dv.getUint32(12, false));
+        if (this.avail() < 16 + nameLen) return false;
+        const name = new TextDecoder('utf-8').decode(
+          this.buf.subarray(this.offset + 16, this.offset + 16 + nameLen),
+        );
+        this.offset += 16 + nameLen;
+        this.cb.onDesktopName?.(name);
+        this.remainingRects--;
+        continue;
       }
 
       if (encoding === RFB_ENCODING.DESKTOP_SIZE) {

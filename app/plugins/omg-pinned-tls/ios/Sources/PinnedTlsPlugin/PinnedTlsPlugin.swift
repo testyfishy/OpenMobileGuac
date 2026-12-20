@@ -33,13 +33,14 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "openTcp", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "sendTcp", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "ackTcp", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "upgradeTcpTls", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "closeTcp", returnType: CAPPluginReturnPromise)
     ]
 
     /// All socket state lives on this serial queue (also every URLSession's delegate queue).
     let queue = DispatchQueue(label: "io.github.testyfishy.omg.pinnedtls")
     private var sockets: [String: PinnedSocket] = [:]
-    private var tcpSockets: [String: DirectTcpSocket] = [:]
+    private var tcpSockets: [String: DirectTcpTransport] = [:]
     /// Long-lived REST sessions (keep-alive), keyed by trust mode, origin and pin set. Only
     /// touched on `queue`. A session validated under one pin set never serves another one,
     /// nor system trust.
@@ -277,18 +278,32 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("An id, host and valid port are required", Failure.badRequest)
             return
         }
+        let timeoutSec = PinnedTlsPlugin.timeout(call, 12_000)
+        let tlsCapable = call.getBool("tlsUpgradeCapable") ?? false
         queue.async {
             if self.tcpSockets[id] != nil {
                 call.reject("Duplicate TCP socket id", Failure.badRequest)
                 return
             }
-            let tcpOptions = NWProtocolTCP.Options()
-            tcpOptions.noDelay = true
-            let params = NWParameters(tls: nil, tcp: tcpOptions)
-            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
-            let sock = DirectTcpSocket(id: id, plugin: self, connection: conn)
-            self.tcpSockets[id] = sock
-            sock.start()
+            if tlsCapable {
+                let sock = DirectStreamTcpSocket(
+                    id: id,
+                    plugin: self,
+                    host: host,
+                    port: portInt,
+                    timeout: timeoutSec
+                )
+                self.tcpSockets[id] = sock
+                sock.start()
+            } else {
+                let tcpOptions = NWProtocolTCP.Options()
+                tcpOptions.noDelay = true
+                let params = NWParameters(tls: nil, tcp: tcpOptions)
+                let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
+                let sock = DirectTcpSocket(id: id, plugin: self, connection: conn, timeout: timeoutSec)
+                self.tcpSockets[id] = sock
+                sock.start()
+            }
             call.resolve()
         }
     }
@@ -315,6 +330,22 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
         queue.async {
             self.tcpSockets[id]?.ack()
             call.resolve()
+        }
+    }
+
+    @objc func upgradeTcpTls(_ call: CAPPluginCall) {
+        let id = call.getString("id") ?? ""
+        let allowSelfSigned = call.getBool("allowSelfSigned") ?? true
+        queue.async {
+            guard let sock = self.tcpSockets[id] else {
+                call.reject("TCP socket is closed", Failure.unreachable)
+                return
+            }
+            if sock.upgradeToTls(allowSelfSigned: allowSelfSigned) {
+                call.resolve()
+            } else {
+                call.reject("Socket requires TLS-upgradeable stream", "RECONNECT_TLS_CAPABLE")
+            }
         }
     }
 
@@ -795,26 +826,51 @@ final class PinnedSocket {
     }
 }
 
-/// Raw TCP socket with `TCP_NODELAY` for v2.1 Direct LAN VNC (`vnc://host:5900`).
-final class DirectTcpSocket {
+/// Common contract for iOS Direct VNC TCP sockets (NWConnection fast path + URLSessionStreamTask VeNCrypt path).
+protocol DirectTcpTransport: AnyObject {
+    func start()
+    func ack()
+    func send(_ data: Data, completion: @escaping (Bool) -> Void)
+    func upgradeToTls(allowSelfSigned: Bool) -> Bool
+    func close()
+}
+
+/// Raw TCP socket with `TCP_NODELAY`, explicit connect timeout, and 4-chunk pipelined reads (v2.2.1).
+final class DirectTcpSocket: DirectTcpTransport {
     let id: String
     private weak var plugin: PinnedTlsPlugin?
     private let connection: NWConnection
+    private let timeout: TimeInterval
+    private var connectTimer: DispatchWorkItem?
     private var closed = false
-    private var awaitingAck = false
+    private var isReady = false
+    private var inFlightReads = 0
+    private var readPending = false
+    private static let maxInFlightReads = 4
 
-    init(id: String, plugin: PinnedTlsPlugin, connection: NWConnection) {
+    init(id: String, plugin: PinnedTlsPlugin, connection: NWConnection, timeout: TimeInterval) {
         self.id = id
         self.plugin = plugin
         self.connection = connection
+        self.timeout = timeout
     }
 
     func start() {
         guard let queue = plugin?.queue else { return }
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.closed, !self.isReady else { return }
+            self.finish(error: "TCP connect timed out")
+        }
+        connectTimer = timer
+        queue.asyncAfter(deadline: .now() + timeout, execute: timer)
+
         connection.stateUpdateHandler = { [weak self] state in
             guard let self = self, !self.closed else { return }
             switch state {
             case .ready:
+                self.isReady = true
+                self.connectTimer?.cancel()
+                self.connectTimer = nil
                 self.plugin?.emitTcp(["id": self.id, "type": "open"])
                 self.readNext()
             case .failed(let err):
@@ -829,11 +885,13 @@ final class DirectTcpSocket {
     }
 
     private func readNext() {
-        if closed || awaitingAck { return }
+        if closed || readPending || inFlightReads >= DirectTcpSocket.maxInFlightReads { return }
+        readPending = true
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
             guard let self = self, !self.closed else { return }
+            self.readPending = false
             if let data = data, !data.isEmpty {
-                self.awaitingAck = true
+                self.inFlightReads += 1
                 self.plugin?.emitTcp([
                     "id": self.id,
                     "type": "data",
@@ -844,7 +902,7 @@ final class DirectTcpSocket {
                 self.finish(error: error.localizedDescription)
             } else if isComplete {
                 self.finish(error: nil)
-            } else if !self.awaitingAck {
+            } else {
                 self.readNext()
             }
         }
@@ -852,7 +910,7 @@ final class DirectTcpSocket {
 
     func ack() {
         if closed { return }
-        awaitingAck = false
+        if inFlightReads > 0 { inFlightReads -= 1 }
         readNext()
     }
 
@@ -866,6 +924,11 @@ final class DirectTcpSocket {
         })
     }
 
+    func upgradeToTls(allowSelfSigned: Bool) -> Bool {
+        // NWConnection cannot insert TLS mid-stream; caller reconnects with `tlsUpgradeCapable: true`.
+        return false
+    }
+
     func close() {
         finish(error: nil)
     }
@@ -873,8 +936,134 @@ final class DirectTcpSocket {
     private func finish(error: String?) {
         if closed { return }
         closed = true
+        connectTimer?.cancel()
+        connectTimer = nil
         connection.stateUpdateHandler = nil
         connection.cancel()
+        var event: [String: Any] = ["id": id, "type": "close"]
+        if let err = error { event["error"] = err }
+        plugin?.emitTcp(event)
+        plugin?.forgetTcp(id)
+    }
+}
+
+/// STARTTLS-capable TCP socket (`URLSessionStreamTask`) used transparently when a VNC server requires VeNCrypt (19).
+final class DirectStreamTcpSocket: NSObject, DirectTcpTransport, URLSessionDelegate, URLSessionStreamDelegate {
+    let id: String
+    private weak var plugin: PinnedTlsPlugin?
+    private let host: String
+    private let port: Int
+    private let timeout: TimeInterval
+    private var session: URLSession?
+    private var task: URLSessionStreamTask?
+    private var allowSelfSigned = true
+    private var closed = false
+    private var inFlightReads = 0
+    private var readPending = false
+    private static let maxInFlightReads = 4
+
+    init(id: String, plugin: PinnedTlsPlugin, host: String, port: Int, timeout: TimeInterval) {
+        self.id = id
+        self.plugin = plugin
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        super.init()
+    }
+
+    func start() {
+        guard let queue = plugin?.queue else { return }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeout
+        config.urlCache = nil
+        let opQueue = OperationQueue()
+        opQueue.underlyingQueue = queue
+        opQueue.maxConcurrentOperationCount = 1
+        let sess = URLSession(configuration: config, delegate: self, delegateQueue: opQueue)
+        let streamTask = sess.streamTask(withHostName: host, port: port)
+        self.session = sess
+        self.task = streamTask
+        streamTask.resume()
+        plugin?.emitTcp(["id": id, "type": "open"])
+        readNext()
+    }
+
+    private func readNext() {
+        guard !closed, !readPending, inFlightReads < DirectStreamTcpSocket.maxInFlightReads, let task = task else { return }
+        readPending = true
+        task.readData(ofMinLength: 1, maxLength: 65_536, timeout: 0) { [weak self] data, eof, error in
+            guard let self = self, let queue = self.plugin?.queue else { return }
+            queue.async {
+                guard !self.closed else { return }
+                self.readPending = false
+                if let data = data, !data.isEmpty {
+                    self.inFlightReads += 1
+                    self.plugin?.emitTcp([
+                        "id": self.id,
+                        "type": "data",
+                        "data": data.base64EncodedString()
+                    ])
+                }
+                if let error = error {
+                    self.finish(error: error.localizedDescription)
+                } else if eof {
+                    self.finish(error: nil)
+                } else {
+                    self.readNext()
+                }
+            }
+        }
+    }
+
+    func ack() {
+        if closed { return }
+        if inFlightReads > 0 { inFlightReads -= 1 }
+        readNext()
+    }
+
+    func send(_ data: Data, completion: @escaping (Bool) -> Void) {
+        guard !closed, let task = task else {
+            completion(false)
+            return
+        }
+        task.write(data, timeout: timeout) { error in
+            completion(error == nil)
+        }
+    }
+
+    func upgradeToTls(allowSelfSigned: Bool) -> Bool {
+        guard !closed, let task = task else { return false }
+        self.allowSelfSigned = allowSelfSigned
+        task.startSecureConnection()
+        return true
+    }
+
+    func close() {
+        finish(error: nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if allowSelfSigned,
+           challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+
+    private func finish(error: String?) {
+        if closed { return }
+        closed = true
+        task?.closeWrite()
+        task?.closeRead()
+        task = nil
+        session?.invalidateAndCancel()
+        session = nil
         var event: [String: Any] = ["id": id, "type": "close"]
         if let err = error { event["error"] = err }
         plugin?.emitTcp(event)

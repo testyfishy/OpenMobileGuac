@@ -9,11 +9,20 @@ import com.getcapacitor.annotation.CapacitorPlugin
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -32,8 +41,21 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
     private val sockets = ConcurrentHashMap<String, PinnedSocket>()
     private val tcpSockets = ConcurrentHashMap<String, DirectTcpConn>()
 
-    private class DirectTcpConn(val socket: Socket) {
-        val ackGate = Semaphore(0)
+    private class TlsUpgradeRequest(
+        val host: String,
+        val allowSelfSigned: Boolean,
+        val latch: CountDownLatch = CountDownLatch(1),
+        @Volatile var error: String? = null,
+    )
+
+    private class DirectTcpConn(
+        @Volatile var socket: Socket,
+        val port: Int,
+    ) {
+        val writeLock = Any()
+        // 4-chunk pipelined read window (256 KB) eliminates serial stop-and-wait bridge stalls.
+        val readWindow = Semaphore(4)
+        @Volatile var pendingTls: TlsUpgradeRequest? = null
         @Volatile var closed = false
     }
 
@@ -236,18 +258,65 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
             try {
                 sock.tcpNoDelay = true
                 sock.connect(InetSocketAddress(host, port), timeout)
-                val conn = DirectTcpConn(sock)
+                // Short read timeout allows single-thread in-place VeNCrypt TLS upgrade without races.
+                sock.soTimeout = 200
+                val conn = DirectTcpConn(sock, port)
                 tcpSockets[id] = conn
                 call.resolve()
                 notifyListeners("tcp", JSObject().put("id", id).put("type", "open"))
-                val input = sock.getInputStream()
+                var input = sock.getInputStream()
                 val buf = ByteArray(65_536)
                 while (!conn.closed) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
+                    val req = conn.pendingTls
+                    if (req != null) {
+                        conn.pendingTls = null
+                        try {
+                            val factory = if (req.allowSelfSigned) {
+                                val trustAll = arrayOf<TrustManager>(
+                                    object : X509TrustManager {
+                                        override fun checkClientTrusted(c: Array<X509Certificate>, a: String) {}
+                                        override fun checkServerTrusted(c: Array<X509Certificate>, a: String) {}
+                                        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                                    },
+                                )
+                                val ctx = SSLContext.getInstance("TLS")
+                                ctx.init(null, trustAll, SecureRandom())
+                                ctx.socketFactory
+                            } else {
+                                SSLSocketFactory.getDefault() as SSLSocketFactory
+                            }
+                            val ssl = factory.createSocket(conn.socket, req.host, conn.port, true) as SSLSocket
+                            ssl.tcpNoDelay = true
+                            ssl.soTimeout = 12_000
+                            ssl.startHandshake()
+                            ssl.soTimeout = 0
+                            synchronized(conn.writeLock) {
+                                conn.socket = ssl
+                            }
+                            input = ssl.inputStream
+                        } catch (e: Exception) {
+                            req.error = Failure.sanitize(e.message, "TLS upgrade failed")
+                            req.latch.countDown()
+                            throw e
+                        }
+                        req.latch.countDown()
+                        continue
+                    }
+                    if (!conn.readWindow.tryAcquire(200, TimeUnit.MILLISECONDS)) {
+                        continue
+                    }
+                    val n = try {
+                        input.read(buf)
+                    } catch (_: SocketTimeoutException) {
+                        conn.readWindow.release()
+                        continue
+                    }
+                    if (n <= 0) {
+                        conn.readWindow.release()
+                        break
+                    }
                     val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
                     notifyListeners("tcp", JSObject().put("id", id).put("type", "data").put("data", b64))
-                    conn.ackGate.tryAcquire(5, TimeUnit.SECONDS)
                 }
                 closeTcpInternal(id, null)
             } catch (e: Exception) {
@@ -282,9 +351,10 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
         }
         io.execute {
             try {
-                synchronized(conn.socket) {
-                    conn.socket.getOutputStream().write(bytes)
-                    conn.socket.getOutputStream().flush()
+                synchronized(conn.writeLock) {
+                    val out = conn.socket.getOutputStream()
+                    out.write(bytes)
+                    out.flush()
                 }
                 call.resolve()
             } catch (e: IOException) {
@@ -295,8 +365,35 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
 
     @PluginMethod
     fun ackTcp(call: PluginCall) {
-        tcpSockets[call.getString("id") ?: ""]?.ackGate?.release()
+        val conn = tcpSockets[call.getString("id") ?: ""]
+        if (conn != null && conn.readWindow.availablePermits() < 4) {
+            conn.readWindow.release()
+        }
         call.resolve()
+    }
+
+    @PluginMethod
+    fun upgradeTcpTls(call: PluginCall) {
+        val id = call.getString("id") ?: ""
+        val host = call.getString("host") ?: ""
+        val allowSelfSigned = call.getBoolean("allowSelfSigned") ?: true
+        val conn = tcpSockets[id]
+        if (conn == null || conn.closed || host.isEmpty()) {
+            call.reject("TCP socket is closed", Failure.UNREACHABLE)
+            return
+        }
+        val req = TlsUpgradeRequest(host, allowSelfSigned)
+        conn.pendingTls = req
+        io.execute {
+            val done = req.latch.await(15, TimeUnit.SECONDS)
+            if (!done) {
+                call.reject("TLS upgrade timed out", Failure.TIMEOUT)
+            } else if (req.error != null) {
+                call.reject(req.error, Failure.TLS)
+            } else {
+                call.resolve()
+            }
+        }
     }
 
     @PluginMethod
@@ -308,7 +405,11 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
     private fun closeTcpInternal(id: String, error: String?) {
         val conn = tcpSockets.remove(id) ?: return
         conn.closed = true
-        conn.ackGate.release()
+        conn.readWindow.release(4)
+        conn.pendingTls?.let {
+            it.error = error ?: "Socket closed"
+            it.latch.countDown()
+        }
         try { conn.socket.close() } catch (_: Exception) {}
         val ev = JSObject().put("id", id).put("type", "close")
         if (error != null) ev.put("error", error)

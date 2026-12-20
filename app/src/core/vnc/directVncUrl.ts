@@ -21,6 +21,8 @@ export interface DirectVncBookmark {
   readonly id: string;
   readonly name: string;
   readonly address: string;
+  /** Optional username for macOS Screen Sharing (ARD) or VeNCrypt Plain auth. */
+  readonly username?: string;
   /** True when the user opted to store this bookmark's VNC password in Keychain/Keystore. */
   readonly hasSavedPassword?: boolean;
 }

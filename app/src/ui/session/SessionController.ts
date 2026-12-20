@@ -1434,6 +1434,9 @@ export class SessionController {
           }
           this.setCursorImage(c, hx, hy);
         },
+        onRttSample: (rttMs) => {
+          if (live()) this.governor.onRttSample(rttMs);
+        },
       });
     }
     this.startGovernorWatchdog(live);

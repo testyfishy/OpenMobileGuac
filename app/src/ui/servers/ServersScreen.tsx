@@ -48,6 +48,7 @@ export function ServersScreen() {
   const [directVncDraft, setDirectVncDraft] = useState<{
     address: string;
     name: string;
+    username?: string;
     hasSavedPassword?: boolean;
   } | null>(null);
   const [directVncBookmarks, setDirectVncBookmarks] = useState<DirectVncBookmark[]>([]);
@@ -229,7 +230,7 @@ export function ServersScreen() {
                 if (b.hasSavedPassword && target && canTcp && !services.lock.isLocked()) {
                   void loadDirectVncPassword(services.secure, target.url).then((pw) => {
                     if (pw !== null) {
-                      registerDirectVncSession(target, pw);
+                      registerDirectVncSession(target, pw, b.username ?? '');
                       sessions.open(
                         DIRECT_VNC_SERVER_ID,
                         'Direct VNC',
@@ -246,6 +247,7 @@ export function ServersScreen() {
                       setDirectVncDraft({
                         address: b.address,
                         name: b.name,
+                        username: b.username,
                         hasSavedPassword: b.hasSavedPassword,
                       });
                     }
@@ -254,6 +256,7 @@ export function ServersScreen() {
                   setDirectVncDraft({
                     address: b.address,
                     name: b.name,
+                    username: b.username,
                     hasSavedPassword: b.hasSavedPassword,
                   });
                 }
@@ -267,6 +270,7 @@ export function ServersScreen() {
                       setDirectVncDraft({
                         address: b.address,
                         name: b.name,
+                        username: b.username,
                         hasSavedPassword: b.hasSavedPassword,
                       })
                     }
@@ -302,6 +306,7 @@ export function ServersScreen() {
         <DirectVncDialog
           initialAddress={directVncDraft.address}
           initialName={directVncDraft.name}
+          initialUsername={directVncDraft.username}
           initialHasSavedPassword={directVncDraft.hasSavedPassword}
           onSaved={setDirectVncBookmarks}
           onClose={() => setDirectVncDraft(null)}

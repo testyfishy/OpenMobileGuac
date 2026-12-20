@@ -19,20 +19,22 @@ import {
 export interface DirectVncDialogProps {
   readonly initialAddress?: string;
   readonly initialName?: string;
+  readonly initialUsername?: string;
   readonly initialHasSavedPassword?: boolean;
   readonly onSaved?: (bookmarks: DirectVncBookmark[]) => void;
   readonly onClose: () => void;
 }
 
 /**
- * v2.2 Direct LAN/Tailscale VNC dialog: connects straight to a VNC server over native TCP
- * (`vnc://host:5900`, TightJPEG + ZRLE + RichCursor + zero-copy blit) or WebSocket RFB
- * (`ws://host:6080`) without needing Apache Guacamole (`guacd`), with optional Keychain /
- * Keystore encrypted password storage.
+ * v2.2.1 Direct LAN/Tailscale VNC dialog: connects straight to a VNC server over native TCP
+ * (`vnc://host:5900`, TightJPEG + ZRLE + RichCursor + VeNCrypt TLS + macOS ARD + zero-copy blit)
+ * or WebSocket RFB (`ws://host:6080`) without needing Apache Guacamole (`guacd`), with optional
+ * Keychain / Keystore encrypted password storage.
  */
 export function DirectVncDialog({
   initialAddress = '',
   initialName = '',
+  initialUsername = '',
   initialHasSavedPassword = false,
   onSaved,
   onClose,
@@ -42,6 +44,7 @@ export function DirectVncDialog({
   const canPersistSecret = services.secretStorage !== 'memory';
   const [address, setAddress] = useState(initialAddress);
   const [name, setName] = useState(initialName);
+  const [username, setUsername] = useState(initialUsername);
   const [password, setPassword] = useState('');
   const [rememberPassword, setRememberPassword] = useState(
     canPersistSecret && (initialHasSavedPassword || services.secretStorage === 'secure'),
@@ -73,7 +76,8 @@ export function DirectVncDialog({
       return;
     }
     const label = name.trim() || `${target.host}:${target.port}`;
-    registerDirectVncSession(target, password);
+    const trimmedUser = username.trim();
+    registerDirectVncSession(target, password, trimmedUser);
 
     const persistPw = canPersistSecret && rememberPassword && password.length > 0;
     if (persistPw) {
@@ -86,6 +90,7 @@ export function DirectVncDialog({
       id: `dvnc-${Date.now()}`,
       name: label,
       address: target.url,
+      ...(trimmedUser ? { username: trimmedUser } : {}),
       hasSavedPassword: persistPw,
     }).catch(() => undefined);
     if (updated) onSaved?.(updated);
@@ -150,6 +155,19 @@ export function DirectVncDialog({
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="Workstation"
+          />
+        </label>
+        <label className="field">
+          <span className="field-label">Username (optional — macOS ARD / VeNCrypt)</span>
+          <input
+            type="text"
+            className="input"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            placeholder="Leave blank for standard VNC"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
           />
         </label>
         <label className="field">

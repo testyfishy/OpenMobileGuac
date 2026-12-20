@@ -376,3 +376,45 @@ export class ZlibInflater {
     return outLen === out.byteLength ? out : out.slice(0, outLen);
   }
 }
+
+/**
+ * Wraps bytes in a spec-compliant RFC 1950 zlib stream using uncompressed DEFLATE stored
+ * blocks + Adler-32 checksum (used for RFB `ExtendedClipboard` UTF-8 clipboard writes).
+ */
+export function deflateStoredZlib(input: Uint8Array): Uint8Array<ArrayBuffer> {
+  const maxBlock = 65535;
+  const numBlocks = Math.max(1, Math.ceil(input.byteLength / maxBlock));
+  const out = new Uint8Array(2 + input.byteLength + numBlocks * 5 + 4);
+  out[0] = 0x78; // CMF: deflate, 32K window
+  out[1] = 0x01; // FLG: fastest, valid FCHECK (0x7801 % 31 === 0)
+
+  let pos = 2;
+  let off = 0;
+  for (let b = 0; b < numBlocks; b++) {
+    const chunkLen = Math.min(maxBlock, input.byteLength - off);
+    const isFinal = b === numBlocks - 1 ? 1 : 0;
+    out[pos++] = isFinal; // BFINAL=isFinal, BTYPE=00 (stored)
+    out[pos++] = chunkLen & 0xff;
+    out[pos++] = (chunkLen >>> 8) & 0xff;
+    const nlen = chunkLen ^ 0xffff;
+    out[pos++] = nlen & 0xff;
+    out[pos++] = (nlen >>> 8) & 0xff;
+    if (chunkLen > 0) {
+      out.set(input.subarray(off, off + chunkLen), pos);
+      pos += chunkLen;
+      off += chunkLen;
+    }
+  }
+
+  // Adler-32 checksum (big-endian)
+  let s1 = 1;
+  let s2 = 0;
+  for (let i = 0; i < input.byteLength; i++) {
+    s1 = (s1 + (input[i] ?? 0)) % 65521;
+    s2 = (s2 + s1) % 65521;
+  }
+  const adler = ((s2 << 16) | s1) >>> 0;
+  const dv = new DataView(out.buffer);
+  dv.setUint32(pos, adler, false);
+  return out;
+}

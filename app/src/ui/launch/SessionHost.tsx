@@ -245,6 +245,7 @@ export default function SessionHost({
       const jpegQuality = q === 'best' ? 8 : q === 'auto' ? 7 : q === 'low' ? 4 : 6;
       return new DirectVncTunnel({
         target: parsed,
+        username: entry?.username ?? '',
         password: entry?.password ?? '',
         jpegQuality,
         nativePlugin: services.tls.nativePlugin,

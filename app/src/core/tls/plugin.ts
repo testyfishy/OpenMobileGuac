@@ -121,10 +121,17 @@ export interface PinnedTlsPlugin {
   /** The last `messages` event for this socket has been processed. */
   ack(options: { id: string }): Promise<void>;
   closeSocket(options: { id: string; code: number; reason: string }): Promise<void>;
-  /** v2.1 Direct LAN VNC: native raw TCP socket with TCP_NODELAY (bypasses guacd). */
-  openTcp?(options: { id: string; host: string; port: number; timeoutMs: number }): Promise<void>;
+  /** v2.1/v2.2 Direct LAN VNC: native raw TCP socket with TCP_NODELAY (bypasses guacd). */
+  openTcp?(options: {
+    id: string;
+    host: string;
+    port: number;
+    timeoutMs: number;
+    tlsUpgradeCapable?: boolean;
+  }): Promise<void>;
   sendTcp?(options: { id: string; data: string }): Promise<void>;
   ackTcp?(options: { id: string }): Promise<void>;
+  upgradeTcpTls?(options: { id: string; host: string; allowSelfSigned?: boolean }): Promise<void>;
   closeTcp?(options: { id: string }): Promise<void>;
   addListener(
     eventName: 'socket',

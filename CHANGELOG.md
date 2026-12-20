@@ -11,6 +11,16 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-19
+
+### Fixed & Added (Direct VNC Hardening & Universal Compatibility)
+
+- **iOS Direct TCP Connect Timeout & 4-Chunk Pipelined Reads:** `PinnedTlsPlugin.swift` (`NWConnection`) now enforces `timeoutMs` (12s) instead of hanging 75s on unreachable IPs, and both iOS & Android (`PinnedTlsPlugin.kt`) pipeline up to 4 × 64 KB chunks in flight instead of 1-chunk stop-and-wait bridge stalls.
+- **Microtask Outbound Coalescing:** `DirectVncTunnel` coalesces rapid 120 Hz pointer/key bursts into a single native `sendTcp`/WebSocket write per microtask (5–10× fewer bridge calls).
+- **Dead-Link Watchdog + Live HUD RTT over Direct VNC:** Handles TigerVNC `Fence (-312 / msg 248)` & `DesktopName (-307)`, runs a 500 ms watchdog with universal Fence / 1×1 liveness RTT probes feeding live millisecond RTT into `SyncGovernor` and the Live Telemetry HUD, and transitions cleanly to `UNSTABLE` / auto-reconnect on silent drops.
+- **`VeNCrypt (19)` STARTTLS & macOS Screen Sharing `ARD (30)`:** Pure TypeScript Diffie-Hellman + MD5 + AES-128-ECB (`ardAuth.ts`) for macOS Screen Sharing, plus VeNCrypt 0.2 TLS upgrade (in-place `SSLSocket` on Android, transparent `URLSessionStreamTask` upgrade on iOS) with optional username field in Direct VNC dialog.
+- **UTF-8 Clipboard (`ExtendedClipboard -320`):** Full Unicode/emoji/CJK clipboard sync over Direct VNC with zlib `PROVIDE`/`NOTIFY`/`CAPS` support.
+
 ## [2.2.0] - 2026-12-19
 
 ### Added
