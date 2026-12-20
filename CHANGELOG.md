@@ -11,6 +11,12 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-19
+
+### Fixed
+
+- **Fixed WebGL Crisp Canvas Covering Connections List After Pressing Back:** Replaced `visibility: visible` on `.omg-crisp-canvas[data-active='true']` with `visibility: inherit` (plus explicit `deactivateCrisp()` on `setActive(false)` and `.omg-session[data-active='false']` hiding), so minimizing a session via `.session-slot-hidden { visibility: hidden }` cleanly hides the WebGL framebuffer instead of letting `visibility: visible` punch through over the Connections list.
+
 ## [2.5.0] - 2026-12-19
 
 ### Added (Crisp Text at Full Speed — Guacamole & Direct VNC)
@@ -428,6 +434,7 @@ First public version.
   planned, but release signing has not run yet, so none is attached to the release.)
 - iOS builds uploaded to TestFlight from `main` by the public workflow.
 
+[2.5.1]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v2.5.1
 [2.5.0]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v2.5.0
 [2.4.0]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v2.4.0
 [2.3.0]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v2.3.0

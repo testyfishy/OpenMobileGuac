@@ -483,11 +483,15 @@ describe('Opt-12 crispText setting, schema, ViewMenu & SessionScreen wiring', ()
       'utf8',
     );
 
-    // P1 #5: compositor GraphicsLayer stays alive on iOS WKWebView (never display: none).
+    // P1 #5 + v2.5.1: compositor GraphicsLayer stays alive on iOS WKWebView (never display: none)
+    // and uses visibility: inherit (NEVER visibility: visible) so .session-slot-hidden hides the
+    // WebGL canvas when pressing Back to minimize a session.
     expect(sessionScreenCss).toMatch(/\.omg-crisp-canvas\s*\{[^}]*visibility:\s*hidden;/);
     expect(sessionScreenCss).toMatch(
-      /\.omg-crisp-canvas\[data-active='true'\]\s*\{[^}]*visibility:\s*visible;/,
+      /\.omg-crisp-canvas\[data-active='true'\]\s*\{[^}]*visibility:\s*inherit;/,
     );
+    const cssNoComments = sessionScreenCss.replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(cssNoComments).not.toMatch(/visibility:\s*visible/);
     expect(sessionScreenCss).not.toMatch(/\.omg-crisp-canvas\s*\{[^}]*display:\s*none;/);
 
     // P1 #5: dataset['active'] = 'true' precedes renderer.render(...)

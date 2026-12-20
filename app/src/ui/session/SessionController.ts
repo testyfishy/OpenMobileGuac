@@ -901,6 +901,7 @@ export class SessionController {
       this.renderFrame = null;
       if (this.crispFrame !== null) cancelAnimationFrame(this.crispFrame);
       this.crispFrame = null;
+      this.deactivateCrisp();
       this.renderViewportDirty = false;
       this.renderCursorDirty = false;
       this.renderLoupeDirty = false;

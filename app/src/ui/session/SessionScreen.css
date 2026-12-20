@@ -86,10 +86,19 @@
   pointer-events: none;
   z-index: 1;
   visibility: hidden;
+  opacity: 0;
 }
 
+/* Use visibility: inherit (NEVER visibility: visible) so minimizing the session via
+   .session-slot-hidden { visibility: hidden } hides the WebGL canvas cleanly. */
 .omg-crisp-canvas[data-active='true'] {
-  visibility: visible;
+  visibility: inherit;
+  opacity: 1;
+}
+
+.omg-session[data-active='false'] .omg-crisp-canvas {
+  visibility: hidden;
+  opacity: 0;
 }
 
 /* Instant zero-ghosting visual contact ring for iPads / devices without a haptic motor. */
