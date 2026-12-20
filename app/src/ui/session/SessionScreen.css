@@ -3630,19 +3630,27 @@
 
 .omg-dictdeck__transcript {
   flex: 1 1 auto;
+  width: 100%;
   min-width: 0;
-  max-height: 40px;
+  height: 58px;
+  max-height: 58px;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 4px 10px;
+  padding: 5px 10px;
   border-radius: 10px;
   background: var(--_surface-2);
   border: 1px solid var(--_border);
-  font-size: 13px;
-  line-height: 1.3;
+  font-size: 12px;
+  line-height: 1.38;
   scrollbar-width: none;
-  display: flex;
-  align-items: center;
+  display: block;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 140ms ease;
+}
+
+.omg-dictdeck__transcript--live {
+  border-color: color-mix(in srgb, #f59e0b 70%, var(--_border));
 }
 
 .omg-dictdeck__transcript::-webkit-scrollbar {
@@ -3655,31 +3663,26 @@
   word-break: break-word;
 }
 
+/* Green: delivered to the remote host, scrolling up out of view */
 .omg-dictdeck__committed {
-  color: var(--_muted);
+  color: #34d399;
 }
 
-.omg-dictdeck__check {
-  color: var(--_accent);
-  font-weight: 700;
-}
-
+/* Orange: accumulated clauses refining with wider context before push */
 .omg-dictdeck__stable {
-  color: var(--_text);
+  color: #f59e0b;
   font-weight: 500;
 }
 
+/* Gray: raw live words just spoken */
 .omg-dictdeck__volatile {
-  color: var(--_accent);
-  font-style: italic;
+  color: var(--_muted);
 }
 
 .omg-dictdeck__hint {
   color: var(--_muted);
-  font-size: 12.5px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  font-size: 12px;
+  line-height: 1.38;
 }
 
 .omg-dictdeck__error {
@@ -3751,7 +3754,7 @@
   overflow-y: hidden;
   scrollbar-width: none;
   overscroll-behavior: contain;
-  min-height: 30px;
+  min-height: 24px;
 }
 
 .omg-dictdeck__row2::-webkit-scrollbar {
@@ -3772,14 +3775,14 @@
   justify-content: center;
   gap: 5px;
   min-width: 0;
-  min-height: 28px;
-  height: 28px;
-  padding: 0 10px;
+  min-height: 24px;
+  height: 24px;
+  padding: 0 9px;
   border-radius: 999px;
   border: 1px solid var(--_border);
   background: var(--_surface-2);
   color: var(--_muted);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
   box-shadow: none;
@@ -3885,15 +3888,18 @@
 }
 
 .omg-live-dictation-pill__stable {
-  color: var(--_text);
+  color: #f59e0b;
+  font-weight: 500;
 }
 
 .omg-live-dictation-pill__volatile {
-  color: var(--_accent);
-  font-style: italic;
+  color: var(--_muted);
 }
 
-.omg-live-dictation-pill__committed,
+.omg-live-dictation-pill__committed {
+  color: #34d399;
+}
+
 .omg-live-dictation-pill__hint {
   color: var(--_muted);
 }

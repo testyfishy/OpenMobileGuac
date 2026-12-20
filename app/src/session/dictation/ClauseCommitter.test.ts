@@ -15,13 +15,16 @@ describe('ClauseCommitter', () => {
     push('', 'We need to ship', 100);
     expect(delivered).toEqual([]);
 
-    // Confirmed clause ending in comma commits immediately.
+    // Short comma clause (< 10 words) stays held in Orange (`pendingStable`) so local ASR can
+    // refine full sentence context before pushing to the host.
     push('We need to ship the update,', 'and then verify', 200);
-    expect(delivered).toEqual(['We need to ship the update,']);
+    expect(delivered).toEqual([]);
+    expect(c.getSnapshot().pendingStable).toBe('We need to ship the update,');
+    expect(c.getSnapshot().pendingVolatile).toBe('and then verify');
 
-    // Next confirmed sentence commits with leading single space.
+    // Full sentence boundary (`.`) commits the complete refined sentence in Green.
     push('We need to ship the update, and then verify the metrics.', 'After that', 500);
-    expect(delivered).toEqual(['We need to ship the update,', ' and then verify the metrics.']);
+    expect(delivered).toEqual(['We need to ship the update, and then verify the metrics.']);
 
     // Paragraph break (newline) followed by second paragraph.
     push(
@@ -29,7 +32,7 @@ describe('ClauseCommitter', () => {
       'Second paragraph starts here',
       900,
     );
-    expect(delivered).toEqual(['We need to ship the update,', ' and then verify the metrics.']);
+    expect(delivered).toEqual(['We need to ship the update, and then verify the metrics.']);
 
     // Confirmed second paragraph sentence preserves the paragraph newline without adding a stray space.
     const d2 = c.update(
@@ -53,48 +56,86 @@ describe('ClauseCommitter', () => {
     expect(delivered.join('')).toBe(
       'We need to ship the update, and then verify the metrics.\nSecond paragraph starts here. Final words',
     );
-    expect(c.getSnapshot().clauseCount).toBe(4);
+    expect(c.getSnapshot().clauseCount).toBe(3);
     // Repeated flushAll returns null (zero duplicates).
     expect(c.flushAll()).toBeNull();
   });
 
-  it('commits volatile clause boundaries only after stableHoldMs with a trailing word', () => {
-    const c = new ClauseCommitter({ mode: 'clause', stableHoldMs: 450, silenceCommitMs: 950 });
+  it('accumulates short commas in Orange and splits long >=10-word comma clauses cleanly (v3.1.0)', () => {
+    const c = new ClauseCommitter({ mode: 'clause' });
 
-    // Punctuation at end of volatile with NO trailing word does not start volatile candidate.
+    // Short 4-word comma clause in Apple-style volatile text stays held as Orange (`pendingStable`)
+    // + Gray (`pendingVolatile`) so the recognizer can clean up the full sentence.
     expect(
       c.update(
         {
           confirmed: '',
-          volatile: "Let's deploy the update,",
-          fullText: "Let's deploy the update,",
+          volatile: 'In the end, that looks great',
+          fullText: 'In the end, that looks great',
+        },
+        100,
+      ),
+    ).toBeNull();
+    const mid = c.getSnapshot();
+    expect(mid.committedText).toBe('');
+    expect(mid.pendingStable).toBe('In the end,');
+    expect(mid.pendingVolatile).toBe('that looks great');
+
+    // Once >= 10 words accumulate before a confirmed comma, it commits cleanly so long run-ons stream.
+    const longClause =
+      'In the end we want local transcription to accumulate enough context before pushing,';
+    const delta = c.update(
+      {
+        confirmed: longClause,
+        volatile: 'so it stays clean',
+        fullText: `${longClause} so it stays clean`,
+      },
+      500,
+    );
+    expect(delta).toBe(longClause);
+    expect(c.getSnapshot().committedText).toBe(longClause);
+    expect(c.getSnapshot().pendingVolatile).toBe('so it stays clean');
+  });
+
+  it('commits volatile sentence boundaries only after stableHoldMs with a trailing word', () => {
+    const c = new ClauseCommitter({ mode: 'clause', stableHoldMs: 750, silenceCommitMs: 1550 });
+
+    // Sentence punctuation at end of volatile with NO trailing word does not start volatile candidate.
+    expect(
+      c.update(
+        {
+          confirmed: '',
+          volatile: "Let's deploy the update.",
+          fullText: "Let's deploy the update.",
         },
         1000,
       ),
     ).toBeNull();
-    expect(c.tick(1460)).toBeNull();
+    expect(c.tick(1800)).toBeNull();
 
-    // Trailing word arrives -> arms stability window at t=1500.
+    // Trailing word arrives -> arms stability window at t=1900.
     expect(
       c.update(
         {
           confirmed: '',
-          volatile: "Let's deploy the update, and",
-          fullText: "Let's deploy the update, and",
+          volatile: "Let's deploy the update. Now",
+          fullText: "Let's deploy the update. Now",
         },
-        1500,
+        1900,
       ),
     ).toBeNull();
 
-    // Before 450ms -> still held.
-    expect(c.tick(1900)).toBeNull();
+    // Before 750ms -> still held in Orange (pendingStable) + Gray (pendingVolatile).
+    expect(c.tick(2600)).toBeNull();
+    expect(c.getSnapshot().pendingStable).toBe("Let's deploy the update.");
+    expect(c.getSnapshot().pendingVolatile).toBe('Now');
 
-    // At >= 450ms -> commits the stable clause while keeping "and" pending!
-    expect(c.tick(1950)).toBe("Let's deploy the update,");
+    // At >= 750ms -> commits the refined sentence in Green while keeping "Now" pending!
+    expect(c.tick(2650)).toBe("Let's deploy the update.");
 
     const snap = c.getSnapshot();
-    expect(snap.committedText).toBe("Let's deploy the update,");
-    expect(snap.pendingVolatile).toBe('and');
+    expect(snap.committedText).toBe("Let's deploy the update.");
+    expect(snap.pendingVolatile).toBe('Now');
     expect(snap.clauseCount).toBe(1);
   });
 
@@ -142,15 +183,15 @@ describe('ClauseCommitter', () => {
     // Recognizer retroactively capitalizes, adds comma/period, and contracts "do not" -> "don't".
     const delta = c.update(
       {
-        confirmed: "Hello, world. I don't mind. Next clause,",
+        confirmed: "Hello, world. I don't mind. Next sentence.",
         volatile: 'keep going',
-        fullText: "Hello, world. I don't mind. Next clause, keep going",
+        fullText: "Hello, world. I don't mind. Next sentence. keep going",
       },
       1500,
     );
 
-    expect(delta).toBe(' Next clause,');
-    expect(c.getSnapshot().committedText).toBe('hello world i do not mind Next clause,');
+    expect(delta).toBe(' Next sentence.');
+    expect(c.getSnapshot().committedText).toBe('hello world i do not mind Next sentence.');
     expect(c.getSnapshot().pendingVolatile).toBe('keep going');
   });
 
@@ -229,7 +270,7 @@ describe('ClauseCommitter', () => {
     // Reset and verify attaching leading punctuation never gets an extra space.
     c.reset();
     c.update({ confirmed: 'Hello', volatile: '', fullText: 'Hello' }, 100);
-    expect(c.tick(1100)).toBe('Hello');
+    expect(c.tick(1700)).toBe('Hello');
     expect(c.flushAll('Hello , world!')).toBe(', world!');
     expect(c.getSnapshot().committedText).toBe('Hello, world!');
   });

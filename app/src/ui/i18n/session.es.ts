@@ -1216,7 +1216,7 @@ export const sessionEs: SessionStrings = {
     stopMic: 'Detener dictado en vivo',
     micShort: 'Dictar',
     listeningShort: 'Parar',
-    idleHint: 'Toca el micro — dicta directo al remoto (sin teclado)',
+    idleHint: 'Toca aquí para dictar — gris hablado, naranja puliendo, verde enviado',
     listeningHint: 'Escuchando… habla con naturalidad',
     finalizingHint: 'Finalizando…',
     unsupportedHint: 'El dictado en el dispositivo no está disponible aquí',

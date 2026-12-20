@@ -1206,7 +1206,7 @@ export const sessionStringsEn = {
     stopMic: 'Stop live dictation',
     micShort: 'Dictate',
     listeningShort: 'Stop',
-    idleHint: 'Tap mic — speaks directly into host (no keyboard)',
+    idleHint: 'Tap here to dictate — gray spoken, orange refining, green pushed',
     listeningHint: 'Listening… speak naturally',
     finalizingHint: 'Finishing…',
     unsupportedHint: 'On-device dictation is unavailable here',

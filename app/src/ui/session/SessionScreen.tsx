@@ -1371,7 +1371,15 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     },
     onToggleDictation: () => {
       if (menu !== null) setMenu(null);
+      const opening = !dictationDeckOpen;
       setDeckState((s) => toggleBottomDeck(s, 'dictate', keyBarVisible));
+      if (opening) {
+        if (!dictSnap.listening && connected && !settings.viewOnly) {
+          void dictation.start();
+        }
+      } else if (dictSnap.listening) {
+        void dictation.stop();
+      }
     },
     onPaste: () => {
       setMenu(null);
@@ -1494,10 +1502,6 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         if (dictSnap.listening) void dictation.stop();
         else void dictation.start();
       }}
-      onSendNow={() => {
-        dictation.sendNow();
-      }}
-      onClear={() => dictation.clear()}
       onEngineChange={(engine) => {
         dictation.setEngine(engine);
         onSettingsChange({ dictationEngine: engine });
@@ -2083,7 +2087,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                         </>
                       ) : dictSnap.committedText ? (
                         <span className="omg-live-dictation-pill__committed">
-                          ✓ {dictSnap.committedText}
+                          {dictSnap.committedText}
                         </span>
                       ) : (
                         <span className="omg-live-dictation-pill__hint">

@@ -310,43 +310,43 @@ describe('v3.0.0 DictationController end-to-end clause delivery', () => {
     expect(started).toBe(true);
     expect(ctrl.getSnapshot().listening).toBe(true);
 
-    // Emit two rapid confirmed clauses in sequence.
+    // Emit two rapid confirmed sentences in sequence.
     mock.emit({
       type: 'partial',
       engine: 'apple',
-      confirmed: 'First clause,',
-      volatile: 'second',
-      fullText: 'First clause, second',
+      confirmed: 'First sentence.',
+      volatile: 'Second',
+      fullText: 'First sentence. Second',
     });
     nowMs = 1100;
     mock.emit({
       type: 'partial',
       engine: 'apple',
-      confirmed: 'First clause, second clause.',
+      confirmed: 'First sentence. Second sentence.',
       volatile: 'tail words',
-      fullText: 'First clause, second clause. tail words',
+      fullText: 'First sentence. Second sentence. tail words',
     });
 
     await ctrl.flushDeliveryQueue();
     // Serialized queue guarantees clip1 -> Ctrl+V -> clip2 -> Ctrl+V (zero overwrite race!).
     expect(events).toEqual([
-      'clip:First clause,',
+      'clip:First sentence.',
       'shortcut:Ctrl+V',
-      'clip: second clause.',
+      'clip: Second sentence.',
       'shortcut:Ctrl+V',
     ]);
 
     // Switch to SSH terminal + Auto-Enter and stop mic -> flushes tail with Ctrl+Shift+V + Enter!
     isTerminal = true;
     ctrl.setAutoEnter(true);
-    mock.setStopText('First clause, second clause. tail words');
+    mock.setStopText('First sentence. Second sentence. tail words');
     await ctrl.stop();
     await ctrl.flushDeliveryQueue();
 
     expect(events).toEqual([
-      'clip:First clause,',
+      'clip:First sentence.',
       'shortcut:Ctrl+V',
-      'clip: second clause.',
+      'clip: Second sentence.',
       'shortcut:Ctrl+V',
       'clip: tail words',
       'shortcut:Ctrl+Shift+V',
@@ -443,7 +443,7 @@ describe('v3.0.0 DictationDeck UI & SessionScreen.css safety', () => {
   if (!fs) throw new Error('Expected Node >= 22 runtime for CSS contract test');
   const css = fs.readFileSync(new URL('./SessionScreen.css', import.meta.url), 'utf8');
 
-  it('renders live transcript with committed checkmark, volatile italic tail, RMS meter, and keeps Parakeet download/delete in Settings', () => {
+  it('renders full-width 3-row icon-free transcript (Green committed, Orange refining, Gray spoken) without tick marks', () => {
     const renderDeck = (snap: DictationSnapshot) =>
       renderToStaticMarkup(
         <DictationDeck
@@ -451,8 +451,6 @@ describe('v3.0.0 DictationDeck UI & SessionScreen.css safety', () => {
           connected
           viewOnly={false}
           onToggleMic={noop}
-          onSendNow={noop}
-          onClear={noop}
           onEngineChange={noop}
           onCommitModeChange={noop}
           onDeliveryChange={noop}
@@ -460,25 +458,29 @@ describe('v3.0.0 DictationDeck UI & SessionScreen.css safety', () => {
         />,
       );
 
-    // 1. Live listening with committed + stable + volatile text — no Parakeet download clutter in the Deck.
+    // 1. Live listening with Green committed + Orange refining + Gray spoken text; zero side icons & zero tick mark.
     const liveHtml = renderDeck(
       makeSnapshot({
         listening: true,
         state: 'listening',
         rms: 0.72,
-        committedText: 'First clause,',
-        pendingStable: 'second part',
+        committedText: 'First sentence pushed.',
+        pendingStable: 'Refining second clause,',
         pendingVolatile: 'still speaking',
         parakeetSupported: true,
         parakeetDownloaded: false,
       }),
     );
-    expect(liveHtml).toContain('omg-dictdeck__mic--live');
-    expect(liveHtml).toContain('omg-dictdeck__meter');
-    expect(liveHtml).toContain('First clause,');
+    expect(liveHtml).toContain('omg-dictdeck__transcript--live');
+    expect(liveHtml).toContain('data-action="dictate-viewport"');
+    expect(liveHtml).toContain('First sentence pushed.');
     expect(liveHtml).toContain('omg-dictdeck__committed');
     expect(liveHtml).toContain('omg-dictdeck__stable');
     expect(liveHtml).toContain('omg-dictdeck__volatile');
+    expect(liveHtml).not.toContain('✓');
+    expect(liveHtml).not.toContain('data-action="dictate-mic"');
+    expect(liveHtml).not.toContain('data-action="dictate-send"');
+    expect(liveHtml).not.toContain('data-action="dictate-clear"');
     expect(liveHtml).not.toContain('data-action="dictate-download-parakeet"');
     expect(liveHtml).not.toContain('data-action="dictate-delete-parakeet"');
 
@@ -496,10 +498,12 @@ describe('v3.0.0 DictationDeck UI & SessionScreen.css safety', () => {
     expect(readyHtml).not.toContain('data-action="dictate-delete-parakeet"');
   });
 
-  it('SessionScreen.css contains ZERO visibility: visible rules (minimized sessions never bleed through)', () => {
+  it('SessionScreen.css contains ZERO visibility: visible rules and styles Gray-Orange-Green 3-row viewport', () => {
     const cssWithoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
     expect(cssWithoutComments.match(/visibility\s*:\s*visible/i)).toBeNull();
     expect(css).toContain('.omg-dictdeck');
+    expect(css).toContain('color: #34d399;');
+    expect(css).toContain('color: #f59e0b;');
     expect(css).toContain('.omg-live-dictation-pill');
     expect(css).toContain('.omg-duo-rail__btn--live');
   });

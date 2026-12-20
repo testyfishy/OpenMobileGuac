@@ -6,7 +6,6 @@ import type {
   DictationSnapshot,
 } from './DictationController.ts';
 import type { DictationCommitMode } from '../../session/dictation/ClauseCommitter.ts';
-import { IconMic, IconTrash } from './icons.tsx';
 import { sessionStrings } from './sessionStrings.ts';
 
 export interface DictationDeckProps {
@@ -14,49 +13,21 @@ export interface DictationDeckProps {
   readonly connected: boolean;
   readonly viewOnly: boolean;
   readonly onToggleMic: () => void;
-  readonly onSendNow: () => void;
-  readonly onClear: () => void;
   readonly onEngineChange: (engine: DictationEngineChoice) => void;
   readonly onCommitModeChange: (mode: DictationCommitMode) => void;
   readonly onDeliveryChange: (mode: DictationDeliveryMode) => void;
   readonly onAutoEnterChange: (enabled: boolean) => void;
 }
 
-/** Crisp 1.8px stroke send-arrow icon matching OMG's session icon language. */
-function IconSendSmall() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="17"
-      height="17"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path d="M4 12h15M13 6l6 6-6 6" />
-    </svg>
-  );
-}
-
-/** Quantize normalized RMS [0, 1] into 4 animated bar levels (0..5) with zero inline styles. */
-function meterBarLevels(
-  rms: number,
-  listening: boolean,
-): readonly [number, number, number, number] {
-  if (!listening) return [0, 0, 0, 0];
-  const base = Math.max(0.12, Math.min(1, rms));
-  const q = (v: number) => Math.max(1, Math.min(5, Math.round(v * 5)));
-  return [q(base * 0.65), q(base * 1.0), q(base * 0.85), q(base * 0.55)];
-}
-
 /**
- * Compact 2-row Live Dictation Deck (~86–96 pt height) that swaps cleanly into the bottom
- * `Keys` deck slot so the user can dictate full paragraphs hands-free without ever summoning
- * the half-screen system keyboard.
+ * Compact full-width Live Dictation Deck (~88–94 pt total) that swaps into the bottom `Keys`
+ * slot with zero side-icon clutter:
+ * - Row 1: Full-width 3-row live scrolling transcript viewport (tap to start/stop listening):
+ *   - Gray: freshly spoken words (`pendingVolatile`)
+ *   - Orange: accumulated clauses being refined with context (`pendingStable`)
+ *   - Green: delivered to the remote host (`committedText`), scrolling smoothly upward
+ * - Row 2: Slim settings pills (`Apple`/`Parakeet (Hex)` when downloaded in Settings,
+ *   `Clause`/`On stop`, `Paste`/`Type`, `↵ Auto`).
  */
 export function DictationDeck(props: DictationDeckProps) {
   const { snapshot: s, connected, viewOnly } = props;
@@ -68,7 +39,6 @@ export function DictationDeck(props: DictationDeckProps) {
   const hasAnyText = hasCommitted || hasPending;
   const canDictate = connected && !viewOnly && s.supported;
   const isParakeetActive = s.resolvedEngine === 'parakeet' && s.parakeetDownloaded;
-  const bars = meterBarLevels(s.rms, s.listening);
 
   useEffect(() => {
     const el = transcriptRef.current;
@@ -109,89 +79,51 @@ export function DictationDeck(props: DictationDeckProps) {
       aria-label={t.deckLabel}
       data-listening={s.listening ? 'true' : 'false'}
     >
-      {/* Row 1: Mic button + live transcript stream + manual Send & Clear */}
-      <div className="omg-dictdeck__row1">
-        <ChromeButton
-          className={
-            s.listening ? 'omg-dictdeck__mic omg-dictdeck__mic--live' : 'omg-dictdeck__mic'
+      {/* Row 1: Full-width 3-row live text viewport (tap to toggle listening; zero side icons) */}
+      <div
+        ref={transcriptRef}
+        className={
+          s.listening
+            ? 'omg-dictdeck__transcript omg-dictdeck__transcript--live'
+            : 'omg-dictdeck__transcript'
+        }
+        role="button"
+        tabIndex={canDictate || s.listening ? 0 : -1}
+        aria-label={s.listening ? t.stopMic : t.startMic}
+        aria-pressed={s.listening}
+        aria-live="polite"
+        data-action="dictate-viewport"
+        onClick={() => {
+          if (canDictate || s.listening) props.onToggleMic();
+        }}
+        onKeyDown={(e) => {
+          if ((e.key === 'Enter' || e.key === ' ') && (canDictate || s.listening)) {
+            e.preventDefault();
+            props.onToggleMic();
           }
-          data-action="dictate-mic"
-          aria-label={s.listening ? t.stopMic : t.startMic}
-          aria-pressed={s.listening}
-          disabled={!canDictate && !s.listening}
-          onClick={props.onToggleMic}
-        >
-          <span className="omg-dictdeck__mic-icon">
-            <IconMic off={false} />
-          </span>
-          {s.listening && (
-            <span className="omg-dictdeck__meter" aria-hidden="true">
-              <span className="omg-dictdeck__bar" data-lvl={bars[0]} />
-              <span className="omg-dictdeck__bar" data-lvl={bars[1]} />
-              <span className="omg-dictdeck__bar" data-lvl={bars[2]} />
-              <span className="omg-dictdeck__bar" data-lvl={bars[3]} />
-            </span>
-          )}
-        </ChromeButton>
-
-        <div
-          ref={transcriptRef}
-          className="omg-dictdeck__transcript"
-          role="status"
-          aria-live="polite"
-        >
-          {s.error ? (
-            <span className="omg-dictdeck__error">{s.error}</span>
-          ) : hasAnyText ? (
-            <p className="omg-dictdeck__text">
-              {hasCommitted && (
-                <span className="omg-dictdeck__committed">
-                  <span className="omg-dictdeck__check" aria-hidden="true">
-                    ✓
-                  </span>{' '}
-                  {s.committedText}
-                </span>
-              )}
-              {s.pendingStable.length > 0 && (
-                <>
-                  {hasCommitted && ' '}
-                  <span className="omg-dictdeck__stable">{s.pendingStable}</span>
-                </>
-              )}
-              {s.pendingVolatile.length > 0 && (
-                <>
-                  {(hasCommitted || s.pendingStable.length > 0) && ' '}
-                  <span className="omg-dictdeck__volatile">{s.pendingVolatile}</span>
-                </>
-              )}
-            </p>
-          ) : (
-            <span className="omg-dictdeck__hint">{statusHint}</span>
-          )}
-        </div>
-
-        <div className="omg-dictdeck__actions">
-          <ChromeButton
-            className="omg-dictdeck__icon-btn omg-dictdeck__icon-btn--send"
-            data-action="dictate-send"
-            aria-label={t.sendNow}
-            title={t.sendNow}
-            disabled={!hasPending || viewOnly || !connected}
-            onClick={props.onSendNow}
-          >
-            <IconSendSmall />
-          </ChromeButton>
-          <ChromeButton
-            className="omg-dictdeck__icon-btn"
-            data-action="dictate-clear"
-            aria-label={t.clear}
-            title={t.clear}
-            disabled={!hasAnyText && s.error === null}
-            onClick={props.onClear}
-          >
-            <IconTrash />
-          </ChromeButton>
-        </div>
+        }}
+      >
+        {s.error ? (
+          <span className="omg-dictdeck__error">{s.error}</span>
+        ) : hasAnyText ? (
+          <p className="omg-dictdeck__text">
+            {hasCommitted && <span className="omg-dictdeck__committed">{s.committedText}</span>}
+            {s.pendingStable.length > 0 && (
+              <>
+                {hasCommitted && ' '}
+                <span className="omg-dictdeck__stable">{s.pendingStable}</span>
+              </>
+            )}
+            {s.pendingVolatile.length > 0 && (
+              <>
+                {(hasCommitted || s.pendingStable.length > 0) && ' '}
+                <span className="omg-dictdeck__volatile">{s.pendingVolatile}</span>
+              </>
+            )}
+          </p>
+        ) : (
+          <span className="omg-dictdeck__hint">{statusHint}</span>
+        )}
       </div>
 
       {/* Row 2: Compact scrollable settings pills (Parakeet download lives in Settings) */}

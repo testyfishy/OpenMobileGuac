@@ -13,10 +13,12 @@ export type DictationCommitMode = 'clause' | 'stop';
 
 export interface ClauseCommitterOptions {
   readonly mode?: DictationCommitMode;
-  /** Milliseconds a volatile clause boundary must remain unchanged before committing (default 450). */
+  /** Milliseconds a volatile clause boundary must remain unchanged before committing (default 750). */
   readonly stableHoldMs?: number;
-  /** Milliseconds of unchanged pending text before a natural pause commits it (default 950). */
+  /** Milliseconds of unchanged pending text before a natural pause commits it (default 1550). */
   readonly silenceCommitMs?: number;
+  /** Minimum words accumulated before a soft comma/semicolon triggers a mid-sentence split (default 10). */
+  readonly minSoftClauseWords?: number;
 }
 
 export interface ClauseInput {
@@ -49,8 +51,10 @@ interface WordSpan {
   readonly end: number;
 }
 
-const DEFAULT_STABLE_HOLD_MS = 450;
-const DEFAULT_SILENCE_COMMIT_MS = 950;
+const DEFAULT_STABLE_HOLD_MS = 750;
+const DEFAULT_SILENCE_COMMIT_MS = 1550;
+const DEFAULT_MIN_SOFT_CLAUSE_WORDS = 10;
+const REFINING_HOLD_MS = 450;
 
 /** Common English/Spanish abbreviations whose trailing period is not a clause boundary. */
 const ABBREVIATIONS = new Set([
@@ -84,22 +88,14 @@ const ABBREVIATIONS = new Set([
   'ej',
 ]);
 
+/** Strong sentence-ending punctuation (commits once the sentence completes). */
+const STRONG_PUNCT = new Set(['.', '?', '!', '…', '。', '！', '？']);
+
+/** Soft clause punctuation (only splits mid-sentence once enough context words have accumulated). */
+const SOFT_PUNCT = new Set([',', ';', ':', '，', '；', '：']);
+
 /** Punctuation characters that terminate a clause or sentence. */
-const CLAUSE_PUNCT = new Set([
-  '.',
-  '?',
-  '!',
-  ',',
-  ';',
-  ':',
-  '…',
-  '。',
-  '！',
-  '？',
-  '，',
-  '；',
-  '：',
-]);
+const CLAUSE_PUNCT = new Set([...STRONG_PUNCT, ...SOFT_PUNCT]);
 
 /** Leading punctuation that attaches directly to previously committed text without a space. */
 const ATTACHING_LEADING_PUNCT = /^[,.?!;:)\]}…"”’'。！？，；：]/;
@@ -328,14 +324,22 @@ function isNumericPunctuation(text: string, idx: number): boolean {
 }
 
 /**
- * Find the character end index (exclusive) of the LAST valid clause boundary in `tail`.
+ * Find the character end index (exclusive) of the LAST valid commit boundary in `tail`.
  *
+ * - Strong sentence punctuation (`.`, `?`, `!`, `\n`) commits as soon as the sentence finishes.
+ * - Soft clause punctuation (`,`, `;`, `:`) only commits once at least `minSoftClauseWords`
+ *   words have accumulated, allowing local ASR models (Hex/Parakeet, Apple) to refine wider
+ *   context before pushing across to the host.
  * - When `requireTrailingWord` is `false` (confirmed text): boundary may be followed by
  *   whitespace or end-of-string.
  * - When `requireTrailingWord` is `true` (volatile text): boundary MUST be followed by
  *   whitespace (or newline) and at least one subsequent word token.
  */
-function findLastClauseBoundary(tail: string, requireTrailingWord: boolean): number {
+function findLastClauseBoundary(
+  tail: string,
+  requireTrailingWord: boolean,
+  minSoftClauseWords: number = 1,
+): number {
   let bestEnd = -1;
 
   for (let i = 0; i < tail.length; i++) {
@@ -372,6 +376,10 @@ function findLastClauseBoundary(tail: string, requireTrailingWord: boolean): num
     const atEnd = end === tail.length;
     const followedBySpace = end < tail.length && /\s/.test(tail[end] ?? '');
     if (!isCjkPunct && !atEnd && !followedBySpace) continue;
+
+    if (SOFT_PUNCT.has(ch) && minSoftClauseWords > 1) {
+      if (tokenizeWords(tail.slice(0, end)).length < minSoftClauseWords) continue;
+    }
 
     if (requireTrailingWord) {
       if (tokenizeWords(after).length > 0) bestEnd = end;
@@ -413,6 +421,7 @@ export class ClauseCommitter {
   private mode: DictationCommitMode;
   private readonly stableHoldMs: number;
   private readonly silenceCommitMs: number;
+  private readonly minSoftClauseWords: number;
 
   private committedText = '';
   private committedWords: string[] = [];
@@ -423,6 +432,7 @@ export class ClauseCommitter {
 
   private lastPendingKey = '';
   private lastPendingChangedAt = 0;
+  private lastObservedNowMs = 0;
 
   private lastVolatileCandidate = '';
   private volatileCandidateSince = 0;
@@ -431,6 +441,7 @@ export class ClauseCommitter {
     this.mode = options.mode ?? 'clause';
     this.stableHoldMs = options.stableHoldMs ?? DEFAULT_STABLE_HOLD_MS;
     this.silenceCommitMs = options.silenceCommitMs ?? DEFAULT_SILENCE_COMMIT_MS;
+    this.minSoftClauseWords = options.minSoftClauseWords ?? DEFAULT_MIN_SOFT_CLAUSE_WORDS;
   }
 
   getMode(): DictationCommitMode {
@@ -452,6 +463,7 @@ export class ClauseCommitter {
     this.lastFullText = '';
     this.lastPendingKey = '';
     this.lastPendingChangedAt = 0;
+    this.lastObservedNowMs = 0;
     this.lastVolatileCandidate = '';
     this.volatileCandidateSince = 0;
   }
@@ -461,6 +473,7 @@ export class ClauseCommitter {
    * Returns the exact delta string to deliver to the host right now, or `null` if holding.
    */
   update(input: ClauseInput, nowMs: number = Date.now()): string | null {
+    this.lastObservedNowMs = nowMs;
     this.lastConfirmed = input.confirmed;
     this.lastFullText =
       input.fullText.length > 0
@@ -491,17 +504,17 @@ export class ClauseCommitter {
       return null;
     }
 
-    // 1. Confirmed punctuation boundary → instant commit (high confidence).
+    // 1. Confirmed boundary → instant commit once a full sentence or long (>=10 words) clause finishes.
     const confirmedTail = this.uncommittedTail(this.lastConfirmed);
-    const confirmedBoundary = findLastClauseBoundary(confirmedTail, false);
+    const confirmedBoundary = findLastClauseBoundary(confirmedTail, false, this.minSoftClauseWords);
     if (confirmedBoundary > 0) {
       const chunk = confirmedTail.slice(0, confirmedBoundary);
       const delta = this.commitChunk(chunk, nowMs);
       if (delta !== null) return delta;
     }
 
-    // 2. Volatile punctuation + trailing word + stability hold.
-    const volatileBoundary = findLastClauseBoundary(pendingFull, true);
+    // 2. Volatile boundary + trailing word + stability hold so model context refines before push.
+    const volatileBoundary = findLastClauseBoundary(pendingFull, true, this.minSoftClauseWords);
     if (volatileBoundary > 0) {
       const candidate = trimHorizontal(pendingFull.slice(0, volatileBoundary));
       if (candidate.length > 0) {
@@ -527,6 +540,7 @@ export class ClauseCommitter {
    * Call periodically (e.g. every 250 ms) while listening.
    */
   tick(nowMs: number = Date.now()): string | null {
+    this.lastObservedNowMs = nowMs;
     if (this.mode !== 'clause') return null;
 
     // 1. Check if a volatile punctuation boundary has been stable for `stableHoldMs`.
@@ -573,7 +587,7 @@ export class ClauseCommitter {
     return this.commitChunk(remaining, Date.now());
   }
 
-  /** Current UI preview snapshot (committed + uncommitted stable + live volatile). */
+  /** Current UI preview snapshot (Green committed + Orange refining/accumulating + Gray spoken). */
   getSnapshot(): ClauseSnapshot {
     const confirmedTail = trimHorizontal(this.uncommittedTail(this.lastConfirmed));
     const fullTail = trimHorizontal(this.uncommittedTail(this.lastFullText));
@@ -583,7 +597,24 @@ export class ClauseCommitter {
 
     if (fullTail.length > 0) {
       if (pendingStable.length === 0) {
-        pendingVolatile = fullTail;
+        // When the recognizer hasn't emitted a separate `confirmed` slice yet (e.g. Apple mid-turn),
+        // highlight already-accumulated clauses (up to a soft/strong boundary with trailing words)
+        // or text holding for refinement (>= 450ms unchanged) in Orange (`pendingStable`), while
+        // the freshest spoken tail stays Gray (`pendingVolatile`).
+        const softSplit = findLastClauseBoundary(fullTail, true, 1);
+        if (softSplit > 0) {
+          pendingStable = trimHorizontal(fullTail.slice(0, softSplit));
+          pendingVolatile = trimHorizontal(fullTail.slice(softSplit));
+        } else if (
+          this.lastPendingChangedAt > 0 &&
+          this.lastObservedNowMs - this.lastPendingChangedAt >= REFINING_HOLD_MS &&
+          tokenizeWords(fullTail).length >= 2
+        ) {
+          pendingStable = fullTail;
+          pendingVolatile = '';
+        } else {
+          pendingVolatile = fullTail;
+        }
       } else if (fullTail.startsWith(pendingStable)) {
         pendingVolatile = trimHorizontal(fullTail.slice(pendingStable.length));
       } else {
