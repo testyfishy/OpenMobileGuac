@@ -62,6 +62,7 @@ export const es: Strings = {
     recentTitle: 'Continuar donde lo dejaste',
     recentConnect: (name: string, server: string) => `Conectar a ${name} en ${server}`,
     openShareLink: 'Abrir un enlace compartido',
+    directVnc: 'VNC directo (LAN)',
     more: 'Más',
   },
 

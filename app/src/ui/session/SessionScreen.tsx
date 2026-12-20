@@ -396,6 +396,9 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         engineChoice: settings.dictationEngine,
         commitMode: settings.dictationCommitMode,
         deliveryMode: settings.dictationDelivery,
+        pasteShortcut: settings.dictationPasteShortcut,
+        removeFillers: settings.dictationRemoveFillers,
+        wordRemappings: settings.dictationWordRemappings,
         autoEnter: settings.dictationAutoEnter,
       }),
   );
@@ -406,6 +409,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       isConnected: () => controller.isConnected(),
       isViewOnly: () => latestSettings.current.viewOnly,
       isTerminal: () => terminalRef.current,
+      // Direct clipboard write bypasses `clipDispatch` so dictated clauses never evict user ClipboardHistory.
       sendClipboard: (text) => controller.sendClipboard(text),
       pressShortcut: (combo) => {
         const c = parseCombo(combo);
@@ -413,8 +417,6 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       },
       typeText: (text) => controller.typeText(text),
       pressEnter: () => controller.pressKey('Enter'),
-      onClipboardSent: (text) =>
-        clipDispatch({ type: 'add', text, direction: 'to-remote', at: Date.now() }),
       onNotify: (text) => setToast({ id: Date.now(), text }),
     });
   }, [dictation, controller]);
@@ -428,12 +430,18 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     dictation.setEngine(settings.dictationEngine);
     dictation.setCommitMode(settings.dictationCommitMode);
     dictation.setDeliveryMode(settings.dictationDelivery);
+    dictation.setPasteShortcut(settings.dictationPasteShortcut);
+    dictation.setRemoveFillers(settings.dictationRemoveFillers);
+    dictation.setWordRemappings(settings.dictationWordRemappings);
     dictation.setAutoEnter(settings.dictationAutoEnter);
   }, [
     dictation,
     settings.dictationEngine,
     settings.dictationCommitMode,
     settings.dictationDelivery,
+    settings.dictationPasteShortcut,
+    settings.dictationRemoveFillers,
+    settings.dictationWordRemappings,
     settings.dictationAutoEnter,
   ]);
 
@@ -1370,16 +1378,9 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       setDeckState((s) => toggleBottomDeck(s, 'keys', keyBarVisible));
     },
     onToggleDictation: () => {
+      // Purely opens/closes the live transcript viewport (mic control lives on the right rail).
       if (menu !== null) setMenu(null);
-      const opening = !dictationDeckOpen;
       setDeckState((s) => toggleBottomDeck(s, 'dictate', keyBarVisible));
-      if (opening) {
-        if (!dictSnap.listening && connected && !settings.viewOnly) {
-          void dictation.start();
-        }
-      } else if (dictSnap.listening) {
-        void dictation.stop();
-      }
     },
     onPaste: () => {
       setMenu(null);
@@ -1537,8 +1538,6 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       {dictationDeckVisible ? dictationDeck : !keyColumn && keyBar}
     </div>
   );
-  const showLiveDictationPill =
-    (dictSnap.listening || dictSnap.state === 'finalizing') && !dictationDeckVisible;
 
   return (
     <SheetSwipeContext.Provider value={settings.sheetSwipeClose}>
@@ -2051,61 +2050,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                 />
               )}
 
-              {showLiveDictationPill ? (
-                <div
-                  className="omg-live-dictation-pill"
-                  role="status"
-                  aria-live="polite"
-                  aria-label={t.screen.dictationLabel}
-                >
-                  <ChromeButton
-                    className="omg-live-dictation-pill__body"
-                    data-action="live-pill-expand"
-                    aria-label={t.dictation.expandDeck}
-                    onClick={() => setDeckState({ keyBarMode: 'hidden', dictationDeckOpen: true })}
-                  >
-                    <span
-                      className="omg-dictation-pill__dot omg-dictation-pill__dot--pulse"
-                      aria-hidden="true"
-                    />
-                    <span className="omg-live-dictation-pill__text">
-                      {dictSnap.pendingStable || dictSnap.pendingVolatile ? (
-                        <>
-                          {dictSnap.pendingStable && (
-                            <span className="omg-live-dictation-pill__stable">
-                              {dictSnap.pendingStable}
-                            </span>
-                          )}
-                          {dictSnap.pendingVolatile && (
-                            <>
-                              {dictSnap.pendingStable && ' '}
-                              <span className="omg-live-dictation-pill__volatile">
-                                {dictSnap.pendingVolatile}
-                              </span>
-                            </>
-                          )}
-                        </>
-                      ) : dictSnap.committedText ? (
-                        <span className="omg-live-dictation-pill__committed">
-                          {dictSnap.committedText}
-                        </span>
-                      ) : (
-                        <span className="omg-live-dictation-pill__hint">
-                          {t.dictation.listeningHint}
-                        </span>
-                      )}
-                    </span>
-                  </ChromeButton>
-                  <ChromeButton
-                    className="omg-live-dictation-pill__stop"
-                    data-action="live-pill-stop"
-                    aria-label={t.dictation.stopMic}
-                    onClick={() => void dictation.stop()}
-                  >
-                    {t.dictation.listeningShort}
-                  </ChromeButton>
-                </div>
-              ) : snap.dictationPreview.length > 0 ? (
+              {snap.dictationPreview.length > 0 ? (
                 <div
                   className="omg-dictation-pill"
                   role="status"

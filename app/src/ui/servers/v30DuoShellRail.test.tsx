@@ -2,6 +2,7 @@ import { isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import appSrc from '../../App.tsx?raw';
+import duoShellRailSrc from './DuoShellRail.tsx?raw';
 import { LaunchContext, type LaunchApi } from '../launch/LaunchContext.ts';
 import { NavContext, type NavApi } from '../nav/NavContext.ts';
 import { initialNavState } from '../nav/navigation.ts';
@@ -9,7 +10,7 @@ import type { AppServices } from '../services/AppServices.ts';
 import { ProfilesVersionContext, ServicesContext, SettingsContext } from '../services/context.ts';
 import { SessionsContext, type SessionsApi } from '../sessions/SessionsContext.ts';
 import { DEFAULT_APP_SETTINGS, type AppSettings } from '../settings/settingsModel.ts';
-import { strings } from '../strings.ts';
+import { setActiveLocale, strings } from '../strings.ts';
 import {
   DuoShellRail,
   detectDuoShellRailSide,
@@ -281,8 +282,8 @@ describe('v3.0.0 DuoShellRail component rendering, handlers & styling', () => {
     expect(html).toContain('class="duo-shell-rail duo-shell-rail--right"');
     expect(html).toContain('data-duo-shell-rail="right"');
     expect(html).toContain('data-rail-action="direct-vnc"');
-    expect(html).toContain('aria-label="Direct VNC (LAN)"');
-    expect(html).toContain('title="Direct VNC (LAN)"');
+    expect(html).toContain(`aria-label="${strings.servers.directVnc}"`);
+    expect(html).toContain(`title="${strings.servers.directVnc}"`);
     expect(html).toContain('data-rail-action="share-link"');
     expect(html).toContain(`aria-label="${strings.servers.openShareLink}"`);
     expect(html).toContain('data-rail-action="theme"');
@@ -300,6 +301,16 @@ describe('v3.0.0 DuoShellRail component rendering, handlers & styling', () => {
     expect(darkLeftHtml).toContain('class="duo-shell-rail duo-shell-rail--left"');
     expect(darkLeftHtml).toContain(`aria-label="${strings.common.lightMode}"`);
     expect(darkLeftHtml).toMatch(/data-rail-action="add-server"[^>]*aria-pressed="true"/);
+
+    // Localizes Direct VNC rail label via strings.servers.directVnc (Spanish check).
+    try {
+      setActiveLocale('es');
+      const esHtml = renderToStaticMarkup(<DuoShellRail {...makeProps()} />);
+      expect(esHtml).toContain('aria-label="VNC directo (LAN)"');
+      expect(esHtml).toContain('title="VNC directo (LAN)"');
+    } finally {
+      setActiveLocale('en');
+    }
   });
 
   it('invokes the exact matching handler when each of the 5 rail buttons is clicked', () => {
@@ -378,11 +389,22 @@ describe('v3.0.0 ServersScreen header deduplication & App Shell integration', ()
     expect(html).not.toContain('duo-shell-rail');
   });
 
-  it('wires DuoShellRailHost into Shell only when duoRailSide is left or right', () => {
+  it('wires DuoShellRailHost into Shell and hoists DirectVncDialog / ShareLinkDialog above conditional mounts so 180° rotation preserves open dialogs', () => {
     expect(appSrc).toContain('useDuoShellRailSide(safeProbeRef)');
     expect(appSrc).toContain('data-duo-shell-rail={duoRailSide}');
-    expect(appSrc).toContain("duoRailSide === 'left' ? <DuoShellRailHost");
-    expect(appSrc).toContain("duoRailSide === 'right' ? <DuoShellRailHost");
+    expect(appSrc).toContain("duoRailSide === 'left' ? (");
+    expect(appSrc).toContain("duoRailSide === 'right' ? (");
+    expect(appSrc).toContain('<DuoShellRailHost');
     expect(appSrc).toContain('<ServersScreen hideGlobalActions={hideGlobalActions} />');
+
+    // Hoisted modal state in App.tsx survives left <-> right rail swap on 180° rotation.
+    expect(appSrc).toContain('const [directVncOpen, setDirectVncOpen] = useState(false);');
+    expect(appSrc).toContain('const [shareOpen, setShareOpen] = useState(false);');
+    expect(appSrc).toContain('<DirectVncDialog');
+    expect(appSrc).toContain('<ShareLinkDialog');
+    const railCode = duoShellRailSrc.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(railCode).not.toContain('DirectVncDialog');
+    expect(railCode).not.toContain('ShareLinkDialog');
+    expect(railCode).toContain('label: s.directVnc');
   });
 });

@@ -48,11 +48,12 @@ class LocalDictationPlugin : Plugin() {
     private var accumulatedConfirmed: String = ""
     private var currentVolatile: String = ""
     private var sessionGeneration: Long = 0L
+    private var segmentCounter: Int = 0
     private var stopping: Boolean = false
     private var listeningActive: Boolean = false
     private var inRestartGap: Boolean = false
     private var consecutiveTransientErrors: Int = 0
-    private var lastLevelEmitMs: Long = 0L
+    private var lastSpeechActivityMs: Long = 0L
 
     private var pendingRestartRunnable: Runnable? = null
     private var pendingStopTimeoutRunnable: Runnable? = null
@@ -110,13 +111,14 @@ class LocalDictationPlugin : Plugin() {
 
             sessionGeneration++
             val gen = sessionGeneration
+            segmentCounter = 0
             activeLocale = requestedLocale
             accumulatedConfirmed = ""
             currentVolatile = ""
             stopping = false
             listeningActive = false
             consecutiveTransientErrors = 0
-            lastLevelEmitMs = 0L
+            lastSpeechActivityMs = SystemClock.elapsedRealtime()
 
             setState(STATE_STARTING, ENGINE_ANDROID)
 
@@ -158,13 +160,14 @@ class LocalDictationPlugin : Plugin() {
                 }
                 STATE_LISTENING -> {
                     stopping = true
+                    val wasInRestartGap = inRestartGap
                     cancelScheduledRestart()
                     pendingStopCalls.add(call)
                     setState(STATE_FINALIZING, ENGINE_ANDROID)
 
                     // Only finalize immediately if we are between segments or have no recognizer.
                     // If onEndOfSpeech() already fired while decoding onResults(), still wait for onResults().
-                    if (inRestartGap || speechRecognizer == null) {
+                    if (wasInRestartGap || speechRecognizer == null) {
                         finalizeStopImmediately()
                         return@runOnMain
                     }
@@ -250,12 +253,17 @@ class LocalDictationPlugin : Plugin() {
     private fun startListeningTurn(gen: Long) {
         if (gen != sessionGeneration || stopping) return
         val recognizer = speechRecognizer ?: return
+        segmentCounter++
         inRestartGap = false
         listeningActive = true
         recognizer.startListening(buildRecognizerIntent())
     }
 
-    private fun scheduleRestart(gen: Long, delayMs: Long = RESTART_DELAY_MS) {
+    private fun scheduleRestart(
+        gen: Long,
+        delayMs: Long = RESTART_DELAY_MS,
+        recreateRecognizer: Boolean = false,
+    ) {
         cancelScheduledRestart()
         inRestartGap = true
         val runnable = Runnable {
@@ -263,6 +271,12 @@ class LocalDictationPlugin : Plugin() {
             inRestartGap = false
             if (gen != sessionGeneration || state != STATE_LISTENING || stopping) return@Runnable
             try {
+                if (recreateRecognizer || speechRecognizer == null) {
+                    teardownRecognizer()
+                    val fresh = createRecognizerInstance()
+                    speechRecognizer = fresh
+                    fresh.setRecognitionListener(createListener(gen))
+                }
                 startListeningTurn(gen)
             } catch (t: Throwable) {
                 emitError("RECOGNITION_ERROR", t.message ?: "Failed to restart speech recognition.", false)
@@ -291,6 +305,7 @@ class LocalDictationPlugin : Plugin() {
         teardownRecognizer()
         accumulatedConfirmed = ""
         currentVolatile = ""
+        segmentCounter = 0
         stopping = false
         listeningActive = false
         inRestartGap = false
@@ -311,6 +326,7 @@ class LocalDictationPlugin : Plugin() {
         teardownRecognizer()
         accumulatedConfirmed = ""
         currentVolatile = ""
+        segmentCounter = 0
         stopping = false
         listeningActive = false
         inRestartGap = false
@@ -355,20 +371,16 @@ class LocalDictationPlugin : Plugin() {
         override fun onBeginningOfSpeech() {
             if (gen != sessionGeneration) return
             consecutiveTransientErrors = 0
+            lastSpeechActivityMs = SystemClock.elapsedRealtime()
         }
 
         override fun onRmsChanged(rmsdB: Float) {
             if (gen != sessionGeneration || state != STATE_LISTENING) return
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastLevelEmitMs < LEVEL_THROTTLE_MS) return
-            lastLevelEmitMs = now
-            val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
-            notifyListeners(
-                EVENT_NAME,
-                JSObject()
-                    .put("type", "level")
-                    .put("rms", normalized.toDouble()),
-            )
+            // Use RMS locally only to track active speech for the 75s auto-idle cutoff;
+            // do not bridge unused 12.5 Hz level events over the Capacitor WebView bridge.
+            if (rmsdB >= SPEECH_ACTIVITY_RMS_DB) {
+                lastSpeechActivityMs = SystemClock.elapsedRealtime()
+            }
         }
 
         override fun onBufferReceived(buffer: ByteArray?) = Unit
@@ -383,6 +395,7 @@ class LocalDictationPlugin : Plugin() {
             consecutiveTransientErrors = 0
             val text = extractBestResult(partialResults)
             if (text.isEmpty()) return
+            lastSpeechActivityMs = SystemClock.elapsedRealtime()
             currentVolatile = text
             val fullText = joinTranscript(accumulatedConfirmed, currentVolatile)
             emitPartial(
@@ -400,6 +413,7 @@ class LocalDictationPlugin : Plugin() {
 
             val segment = extractBestResult(results).ifEmpty { currentVolatile }
             if (segment.isNotEmpty()) {
+                lastSpeechActivityMs = SystemClock.elapsedRealtime()
                 accumulatedConfirmed = joinTranscript(accumulatedConfirmed, segment)
             }
             currentVolatile = ""
@@ -432,7 +446,9 @@ class LocalDictationPlugin : Plugin() {
             when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH,
                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                    if (currentVolatile.isNotEmpty()) {
+                    val hadVolatile = currentVolatile.isNotEmpty()
+                    if (hadVolatile) {
+                        lastSpeechActivityMs = SystemClock.elapsedRealtime()
                         accumulatedConfirmed = joinTranscript(accumulatedConfirmed, currentVolatile)
                         currentVolatile = ""
                         emitPartial(
@@ -442,6 +458,16 @@ class LocalDictationPlugin : Plugin() {
                             isFinal = true,
                         )
                     }
+                    // Gracefully stop & finalize after 75s of continuous silence so battery is
+                    // preserved and OEM timeout chimes stop if dictation is left on unattended.
+                    val idleMs = SystemClock.elapsedRealtime() - lastSpeechActivityMs
+                    if (!hadVolatile && idleMs >= AUTO_IDLE_TIMEOUT_MS) {
+                        stopping = true
+                        cancelScheduledRestart()
+                        setState(STATE_FINALIZING, ENGINE_ANDROID)
+                        finalizeStopImmediately()
+                        return
+                    }
                     scheduleRestart(gen, RESTART_DELAY_MS)
                 }
 
@@ -450,10 +476,19 @@ class LocalDictationPlugin : Plugin() {
                     consecutiveTransientErrors++
                     if (consecutiveTransientErrors <= MAX_TRANSIENT_ERRORS) {
                         if (currentVolatile.isNotEmpty()) {
+                            lastSpeechActivityMs = SystemClock.elapsedRealtime()
                             accumulatedConfirmed = joinTranscript(accumulatedConfirmed, currentVolatile)
                             currentVolatile = ""
+                            emitPartial(
+                                confirmed = accumulatedConfirmed,
+                                volatileText = "",
+                                fullText = accumulatedConfirmed,
+                                isFinal = true,
+                            )
                         }
-                        scheduleRestart(gen, BUSY_RESTART_DELAY_MS)
+                        // Destroy wedged recognizer instance and recreate a fresh one on restart.
+                        teardownRecognizer()
+                        scheduleRestart(gen, BUSY_RESTART_DELAY_MS, recreateRecognizer = true)
                     } else {
                         emitError(
                             code = errorCodeName(error),
@@ -554,6 +589,7 @@ class LocalDictationPlugin : Plugin() {
             JSObject()
                 .put("type", "partial")
                 .put("engine", ENGINE_ANDROID)
+                .put("segmentId", segmentCounter)
                 .put("confirmed", confirmed)
                 .put("volatile", volatileText)
                 .put("fullText", fullText)
@@ -633,10 +669,11 @@ class LocalDictationPlugin : Plugin() {
         private const val STATE_LISTENING = "listening"
         private const val STATE_FINALIZING = "finalizing"
 
-        private const val LEVEL_THROTTLE_MS = 80L
         private const val RESTART_DELAY_MS = 120L
         private const val BUSY_RESTART_DELAY_MS = 250L
         private const val STOP_TIMEOUT_MS = 1500L
+        private const val AUTO_IDLE_TIMEOUT_MS = 75_000L
+        private const val SPEECH_ACTIVITY_RMS_DB = 3.5f
         private const val MAX_TRANSIENT_ERRORS = 3
     }
 }

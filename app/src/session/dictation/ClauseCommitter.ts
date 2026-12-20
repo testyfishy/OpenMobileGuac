@@ -22,6 +22,8 @@ export interface ClauseCommitterOptions {
 }
 
 export interface ClauseInput {
+  /** Monotonic native segment counter so JS never guesses whether a rollover/reset occurred. */
+  readonly segmentId?: number;
   /** Cumulative confirmed/stable text across the active dictation session. */
   readonly confirmed: string;
   /** Live mutable tail still being refined by the recognizer. */
@@ -55,6 +57,7 @@ const DEFAULT_STABLE_HOLD_MS = 750;
 const DEFAULT_SILENCE_COMMIT_MS = 1550;
 const DEFAULT_MIN_SOFT_CLAUSE_WORDS = 10;
 const REFINING_HOLD_MS = 450;
+const MAX_DISPLAY_COMMITTED_CHARS = 2000;
 
 /** Common English/Spanish abbreviations whose trailing period is not a clause boundary. */
 const ABBREVIATIONS = new Set([
@@ -181,19 +184,20 @@ function tokenizeWords(text: string): WordSpan[] {
 interface AlignmentResult {
   readonly endIndex: number;
   readonly resetDetected: boolean;
+  readonly matchedWords: number;
 }
 
 /**
  * Find the character offset in `text` immediately following the already-committed word prefix.
- * Handles capitalization, punctuation, hyphenation, contractions, and minor retroactive edits
- * so already-committed words are NEVER emitted a second time — while detecting when a speech
- * recognizer resets its transcript buffer after a pause (zero/low prefix overlap) so new
- * sentences are never swallowed.
+ * Handles capitalization, punctuation, hyphenation, contractions, 1-word insertions/deletions,
+ * and minor retroactive edits so already-committed words are NEVER emitted a second time — while
+ * detecting when a speech recognizer resets its transcript buffer after a pause (zero/low prefix
+ * overlap) so new sentences are never swallowed.
  */
 function alignCommittedPrefix(text: string, committedWords: readonly string[]): AlignmentResult {
-  if (committedWords.length === 0) return { endIndex: 0, resetDetected: false };
+  if (committedWords.length === 0) return { endIndex: 0, resetDetected: false, matchedWords: 0 };
   const words = tokenizeWords(text);
-  if (words.length === 0) return { endIndex: 0, resetDetected: false };
+  if (words.length === 0) return { endIndex: 0, resetDetected: false, matchedWords: 0 };
 
   // Fast path: exact normalized prefix match.
   if (words.length >= committedWords.length) {
@@ -208,13 +212,15 @@ function alignCommittedPrefix(text: string, committedWords: readonly string[]): 
       return {
         endIndex: words[committedWords.length - 1]?.end ?? text.length,
         resetDetected: false,
+        matchedWords: committedWords.length,
       };
     }
   }
 
-  // Fuzzy alignment with bounded lookahead for 1-word substitutions, 2→1 merges ("do not"→"dont"),
-  // and 1→2 splits ("setup"→"set up"). Track genuine word matches so a complete utterance reset
-  // after a pause is distinguished from minor retroactive edits.
+  // Fuzzy alignment with bounded lookahead for 2→1 merges ("do not"→"dont"), 1→2 splits
+  // ("setup"→"set up"), 1-word deletions ("Uh okay"→"Okay, sure"), 1-word insertions
+  // ("Okay sure"→"Well okay sure"), and 1→1 substitutions. Track genuine word matches so a
+  // complete utterance reset after a pause is distinguished from minor retroactive edits.
   let ci = 0;
   let wi = 0;
   let lastMatchedWordEnd = 0;
@@ -268,6 +274,20 @@ function alignCommittedPrefix(text: string, committedWords: readonly string[]): 
       continue;
     }
 
+    // 1-word deletion in new text (e.g. "Uh okay" → "Okay, sure"): skip deleted committed word.
+    if (cNext !== undefined && wSpan.norm === cNext) {
+      alignedSteps++;
+      ci += 1;
+      continue;
+    }
+
+    // 1-word insertion in new text (e.g. "Okay sure" → "Well okay sure"): skip inserted token.
+    if (wNext !== undefined && cWord === wNext.norm) {
+      alignedSteps++;
+      wi += 1;
+      continue;
+    }
+
     // 1→1 substitution (e.g. "too" → "two", "ok" → "okay", "2" → "two").
     lastMatchedWordEnd = wSpan.end;
     alignedSteps++;
@@ -282,15 +302,38 @@ function alignCommittedPrefix(text: string, committedWords: readonly string[]): 
     const noMatchReset = matchedWords === 0 && (committedWords.length >= 2 || words.length >= 2);
     const lowOverlapReset = alignedSteps >= 3 && matchedWords / alignedSteps < 0.4;
     if (noMatchReset || lowOverlapReset) {
-      return { endIndex: 0, resetDetected: true };
+      return { endIndex: 0, resetDetected: true, matchedWords };
     }
   }
 
   // If the recognizer has not yet emitted more words than already committed, nothing is uncommitted.
   if (ci < committedWords.length) {
-    return { endIndex: text.length, resetDetected: false };
+    return { endIndex: text.length, resetDetected: false, matchedWords };
   }
-  return { endIndex: lastMatchedWordEnd, resetDetected: false };
+  return { endIndex: lastMatchedWordEnd, resetDetected: false, matchedWords };
+}
+
+function startsWithCommittedWords(text: string, committedWords: readonly string[]): boolean {
+  if (committedWords.length === 0) return true;
+  if (text.length === 0) return false;
+  const words = tokenizeWords(text);
+  if (words.length < committedWords.length) return false;
+  for (let i = 0; i < committedWords.length; i++) {
+    if (words[i]?.norm !== committedWords[i]) return false;
+  }
+  return true;
+}
+
+/** Trim long committed history to a sliding display window cleanly on a word boundary. */
+function trimDisplayWindow(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const cutStart = text.length - maxChars;
+  const nextSpace = text.slice(cutStart).search(/\s/);
+  if (nextSpace === -1) {
+    return text.slice(cutStart);
+  }
+  const trimmed = text.slice(cutStart + nextSpace).replace(/^\s+/, '');
+  return trimmed.length > 0 ? trimmed : text.slice(cutStart);
 }
 
 function findCommittedEndIndex(text: string, committedWords: readonly string[]): number {
@@ -425,6 +468,12 @@ export class ClauseCommitter {
 
   private committedText = '';
   private committedWords: string[] = [];
+  private previousSegmentWords: string[] = [];
+  private tentativeResetOpeningWord: string | null = null;
+  private lastSegmentId: number | undefined = undefined;
+  private committedWordsVersion = 0;
+  private readonly endIndexCache = new Map<string, number>();
+  private endIndexCacheVersion = -1;
   private clauseCount = 0;
 
   private lastConfirmed = '';
@@ -457,7 +506,10 @@ export class ClauseCommitter {
   /** Reset all session state for a fresh dictation utterance. */
   reset(): void {
     this.committedText = '';
-    this.committedWords = [];
+    this.setCommittedWords([]);
+    this.previousSegmentWords = [];
+    this.tentativeResetOpeningWord = null;
+    this.lastSegmentId = undefined;
     this.clauseCount = 0;
     this.lastConfirmed = '';
     this.lastFullText = '';
@@ -482,13 +534,65 @@ export class ClauseCommitter {
           ? `${input.confirmed} ${input.volatile}`
           : input.confirmed || input.volatile;
 
-    const fullAlignment = alignCommittedPrefix(this.lastFullText, this.committedWords);
-    if (fullAlignment.resetDetected) {
-      // Recognizer started a fresh buffer after a pause: reset segment word alignment while
-      // preserving `committedText` (full paragraph history shown in the UI).
-      this.committedWords = [];
-      this.lastVolatileCandidate = '';
-      this.volatileCandidateSince = 0;
+    // 1. Explicit native segment rollover via `segmentId` (never guesses when available).
+    let explicitSegmentRollover = false;
+    if (input.segmentId !== undefined) {
+      if (
+        this.lastSegmentId !== undefined &&
+        input.segmentId !== this.lastSegmentId &&
+        this.committedWords.length > 0 &&
+        !startsWithCommittedWords(input.confirmed, this.committedWords)
+      ) {
+        explicitSegmentRollover = true;
+        this.setCommittedWords([]);
+        this.previousSegmentWords = [];
+        this.tentativeResetOpeningWord = null;
+        this.lastVolatileCandidate = '';
+        this.volatileCandidateSince = 0;
+      }
+      this.lastSegmentId = input.segmentId;
+    }
+
+    // 2. Heuristic buffer-reset detection with tentative-reset protection:
+    // NEVER permanently wipe `committedWords` on a single non-final partial flicker!
+    if (!explicitSegmentRollover) {
+      if (this.previousSegmentWords.length > 0 && this.tentativeResetOpeningWord !== null) {
+        const prevAlignment = alignCommittedPrefix(this.lastFullText, this.previousSegmentWords);
+        if (!prevAlignment.resetDetected) {
+          // Next partial snapped back to the full cumulative buffer: restore seamlessly!
+          this.setCommittedWords(this.previousSegmentWords);
+          this.previousSegmentWords = [];
+          this.tentativeResetOpeningWord = null;
+        } else {
+          const opening = tokenizeWords(this.lastFullText)[0]?.norm ?? null;
+          if (
+            input.isFinal === true ||
+            (opening !== null && opening === this.tentativeResetOpeningWord)
+          ) {
+            // Second consecutive consistent low-overlap partial (same opening word) or final:
+            // lock in the segment reset.
+            this.previousSegmentWords = [];
+            this.tentativeResetOpeningWord = null;
+          } else {
+            this.tentativeResetOpeningWord = opening;
+          }
+        }
+      } else {
+        const fullAlignment = alignCommittedPrefix(this.lastFullText, this.committedWords);
+        if (fullAlignment.resetDetected) {
+          if (input.isFinal === true) {
+            this.setCommittedWords([]);
+            this.previousSegmentWords = [];
+            this.tentativeResetOpeningWord = null;
+          } else {
+            this.previousSegmentWords = this.committedWords;
+            this.setCommittedWords([]);
+            this.tentativeResetOpeningWord = tokenizeWords(this.lastFullText)[0]?.norm ?? null;
+          }
+          this.lastVolatileCandidate = '';
+          this.volatileCandidateSince = 0;
+        }
+      }
     }
 
     const pendingFull = this.uncommittedTail(this.lastFullText);
@@ -498,7 +602,7 @@ export class ClauseCommitter {
       this.lastPendingChangedAt = nowMs;
     }
 
-    if (this.mode !== 'clause') {
+    if (this.mode !== 'clause' || this.tentativeResetOpeningWord !== null) {
       this.lastVolatileCandidate = '';
       this.volatileCandidateSince = 0;
       return null;
@@ -581,6 +685,14 @@ export class ClauseCommitter {
     if (finalText !== undefined && finalText.length > 0) {
       this.lastFullText = finalText;
       this.lastConfirmed = finalText;
+      if (this.previousSegmentWords.length > 0) {
+        const prevAlign = alignCommittedPrefix(this.lastFullText, this.previousSegmentWords);
+        if (!prevAlign.resetDetected) {
+          this.setCommittedWords(this.previousSegmentWords);
+        }
+        this.previousSegmentWords = [];
+        this.tentativeResetOpeningWord = null;
+      }
     }
     const remaining = this.uncommittedTail(this.lastFullText);
     if (trimHorizontal(remaining).length === 0) return null;
@@ -636,9 +748,29 @@ export class ClauseCommitter {
     };
   }
 
+  private setCommittedWords(words: string[]): void {
+    this.committedWords = words;
+    this.committedWordsVersion++;
+  }
+
+  private getCachedCommittedEndIndex(text: string): number {
+    if (this.endIndexCacheVersion !== this.committedWordsVersion) {
+      this.endIndexCache.clear();
+      this.endIndexCacheVersion = this.committedWordsVersion;
+    }
+    const cached = this.endIndexCache.get(text);
+    if (cached !== undefined) return cached;
+    const endIndex = findCommittedEndIndex(text, this.committedWords);
+    if (this.endIndexCache.size >= 4) {
+      this.endIndexCache.clear();
+    }
+    this.endIndexCache.set(text, endIndex);
+    return endIndex;
+  }
+
   private uncommittedTail(text: string): string {
     if (text.length === 0) return '';
-    let start = findCommittedEndIndex(text, this.committedWords);
+    let start = this.getCachedCommittedEndIndex(text);
     // If the previously committed clause ended with a newline (e.g. "Line one\n"),
     // advance past that same newline in the cumulative text so it is never duplicated.
     if (this.committedText.endsWith('\n')) {
@@ -658,11 +790,16 @@ export class ClauseCommitter {
     const delta = formatDelta(this.committedText, rawChunk);
     if (delta === null) return null;
 
-    this.committedText += delta;
+    // Committing into the active segment locks in any tentative reset.
+    this.previousSegmentWords = [];
+    this.tentativeResetOpeningWord = null;
+
+    this.committedText = trimDisplayWindow(this.committedText + delta, MAX_DISPLAY_COMMITTED_CHARS);
     const newWords = tokenizeWords(delta).map((w) => w.norm);
     for (const w of newWords) {
       this.committedWords.push(w);
     }
+    this.committedWordsVersion++;
     this.clauseCount += 1;
 
     // Reset timers & candidates against the new uncommitted tail.

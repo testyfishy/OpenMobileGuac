@@ -41,6 +41,8 @@ export type DictationEvent =
   | {
       readonly type: 'partial';
       readonly engine: DictationEngine;
+      /** Monotonic native segment counter so JS never guesses whether a rollover/reset occurred. */
+      readonly segmentId?: number;
       /** Cumulative confirmed/stable text across the active dictation session. */
       readonly confirmed: string;
       /** Live mutable tail still being refined by the recognizer. */
@@ -70,6 +72,13 @@ export type DictationEvent =
       /** Monotonic fraction in [0, 1]. */
       readonly progress: number;
       readonly phase: DictationModelPhase;
+    }
+  | {
+      readonly type: 'modelState';
+      readonly engine: 'parakeet';
+      readonly downloaded: boolean;
+      readonly downloading: boolean;
+      readonly sizeMb?: number;
     }
   | {
       readonly type: 'error';

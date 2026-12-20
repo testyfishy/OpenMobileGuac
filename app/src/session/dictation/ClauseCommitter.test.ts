@@ -311,4 +311,177 @@ describe('ClauseCommitter', () => {
     expect(c.tick(4050)).toBe(' Now testing again');
     expect(c.getSnapshot().committedText).toBe('So the first clause went in Now testing again');
   });
+
+  it('aligns 1-word deletions and insertions cleanly ("Uh okay" -> "Okay, sure") without duplicating words (P1-4)', () => {
+    const c = new ClauseCommitter({ mode: 'clause', silenceCommitMs: 950 });
+
+    // Commit "Uh okay" via silence pause.
+    c.update({ confirmed: '', volatile: 'Uh okay', fullText: 'Uh okay' }, 100);
+    expect(c.tick(1100)).toBe('Uh okay');
+
+    // Recognizer retroactively drops "Uh" and adds ", sure." — must NOT treat as a reset or duplicate "Okay"!
+    const delta = c.update(
+      {
+        confirmed: 'Okay, sure.',
+        volatile: 'Next thought',
+        fullText: 'Okay, sure. Next thought',
+      },
+      1500,
+    );
+    expect(delta).toBe(' sure.');
+    expect(c.getSnapshot().committedText).toBe('Uh okay sure.');
+    expect(c.getSnapshot().pendingVolatile).toBe('Next thought');
+
+    // Also verify 1-word insertion ("Okay sure" -> "Well okay sure thing.").
+    c.reset();
+    c.update({ confirmed: '', volatile: 'Okay sure', fullText: 'Okay sure' }, 100);
+    expect(c.tick(1100)).toBe('Okay sure');
+    const deltaIns = c.update(
+      {
+        confirmed: 'Well okay sure thing.',
+        volatile: '',
+        fullText: 'Well okay sure thing.',
+      },
+      1500,
+    );
+    expect(deltaIns).toBe(' thing.');
+  });
+
+  it('never permanently wipes committedWords on a single transient partial flicker (P1-4)', () => {
+    const c = new ClauseCommitter({ mode: 'clause', silenceCommitMs: 950 });
+
+    // Commit paragraph 1.
+    expect(
+      c.update(
+        {
+          confirmed: 'First paragraph is already committed.',
+          volatile: '',
+          fullText: 'First paragraph is already committed.',
+        },
+        100,
+      ),
+    ).toBe('First paragraph is already committed.');
+
+    // Single transient low-overlap non-final partial flicker (must NOT commit or wipe history!).
+    expect(
+      c.update(
+        {
+          confirmed: 'Transient glitch.',
+          volatile: '',
+          fullText: 'Transient glitch.',
+        },
+        200,
+      ),
+    ).toBeNull();
+
+    // Very next partial snaps back to the full cumulative buffer -> zero duplicated paragraphs!
+    const delta = c.update(
+      {
+        confirmed: 'First paragraph is already committed. Second sentence arrives.',
+        volatile: 'still talking',
+        fullText: 'First paragraph is already committed. Second sentence arrives. still talking',
+      },
+      300,
+    );
+    expect(delta).toBe(' Second sentence arrives.');
+    expect(c.getSnapshot().committedText).toBe(
+      'First paragraph is already committed. Second sentence arrives.',
+    );
+    expect(c.getSnapshot().pendingVolatile).toBe('still talking');
+
+    // Two consecutive consistent low-overlap partials (same opening word) DO lock in a genuine reset.
+    expect(
+      c.update(
+        {
+          confirmed: 'Fresh utterance starts here.',
+          volatile: '',
+          fullText: 'Fresh utterance starts here.',
+        },
+        1000,
+      ),
+    ).toBeNull();
+    expect(
+      c.update(
+        {
+          confirmed: 'Fresh utterance starts here.',
+          volatile: 'continuing',
+          fullText: 'Fresh utterance starts here. continuing',
+        },
+        1100,
+      ),
+    ).toBe(' Fresh utterance starts here.');
+  });
+
+  it('switches segments cleanly on explicit segmentId rollover without guessing', () => {
+    const c = new ClauseCommitter({ mode: 'clause' });
+
+    expect(
+      c.update(
+        {
+          segmentId: 1,
+          confirmed: 'Segment one complete.',
+          volatile: '',
+          fullText: 'Segment one complete.',
+        },
+        100,
+      ),
+    ).toBe('Segment one complete.');
+
+    // Segment 2 starts a fresh buffer -> commits immediately on first confirmed sentence!
+    expect(
+      c.update(
+        {
+          segmentId: 2,
+          confirmed: 'Segment two begins immediately.',
+          volatile: 'more words',
+          fullText: 'Segment two begins immediately. more words',
+        },
+        500,
+      ),
+    ).toBe(' Segment two begins immediately.');
+    expect(c.getSnapshot().pendingVolatile).toBe('more words');
+
+    // If segmentId bumps while confirmed still starts with committedWords, do NOT duplicate!
+    expect(
+      c.update(
+        {
+          segmentId: 3,
+          confirmed: 'Segment two begins immediately. Still cumulative.',
+          volatile: '',
+          fullText: 'Segment two begins immediately. Still cumulative.',
+        },
+        900,
+      ),
+    ).toBe(' Still cumulative.');
+  });
+
+  it('caps display committedText cleanly at a word boundary past 2,000 chars (P2-1)', () => {
+    const c = new ClauseCommitter({ mode: 'clause' });
+    const sentence = 'Streaming dictation sentence keeps long transcripts fast and smooth.';
+    let cumulative = '';
+
+    for (let i = 1; i <= 45; i++) {
+      const nextSentence = `Clause${i} ${sentence}`;
+      cumulative = cumulative.length === 0 ? nextSentence : `${cumulative} ${nextSentence}`;
+      const delta = c.update(
+        {
+          segmentId: i,
+          confirmed: nextSentence,
+          volatile: '',
+          fullText: nextSentence,
+        },
+        i * 100,
+      );
+      expect(delta).toBe(i === 1 ? nextSentence : ` ${nextSentence}`);
+    }
+
+    const snap = c.getSnapshot();
+    expect(cumulative.length).toBeGreaterThan(3000);
+    expect(snap.committedText.length).toBeLessThanOrEqual(2000);
+    expect(snap.committedText.length).toBeGreaterThan(1800);
+    // Must end with the latest clause and start cleanly on a full word boundary (not mid-word).
+    expect(snap.committedText.endsWith(`Clause45 ${sentence}`)).toBe(true);
+    expect(snap.committedText.startsWith(' ')).toBe(false);
+    expect(/^(?:Clause\d+|[A-Za-z]+)/.test(snap.committedText)).toBe(true);
+  });
 });

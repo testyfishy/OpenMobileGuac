@@ -213,7 +213,9 @@ export function SettingsScreen() {
     target.classList.add('setting-flash');
     // After the screen has focused its title: move focus on to the control itself.
     const focusTimer = setTimeout(() => {
-      target.querySelector<HTMLElement>('input, button, select')?.focus({ preventScroll: true });
+      target
+        .querySelector<HTMLElement>('input, textarea, button, select')
+        ?.focus({ preventScroll: true });
     }, 0);
     const timer = setTimeout(() => target.classList.remove('setting-flash'), 2000);
     return () => {
@@ -542,6 +544,30 @@ export function SettingsScreen() {
             onNotify={(msg) => toast.show(msg)}
           />
         );
+      case 'dictationRemappings': {
+        const o = sessionStrings.options;
+        return (
+          <div className="field">
+            <label htmlFor="settings-dictation-remappings" className="field-label">
+              {o.dictationWordRemappings}
+            </label>
+            <textarea
+              id="settings-dictation-remappings"
+              className="field-input"
+              data-setting-control="dictation-remappings"
+              rows={4}
+              maxLength={4000}
+              placeholder={o.dictationWordRemappingsPlaceholder}
+              value={session.dictationWordRemappings}
+              onChange={(e) => setSession({ dictationWordRemappings: e.target.value })}
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+            />
+            <p className="field-hint">{o.dictationWordRemappingsHint}</p>
+          </div>
+        );
+      }
       case 'maxSessions':
         return (
           <>

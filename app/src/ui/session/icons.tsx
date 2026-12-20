@@ -302,6 +302,16 @@ export function IconMic({ off }: { off: boolean }) {
   );
 }
 
+/** Live transcript viewport icon for the bottom toolbar (distinct from the right-rail mic). */
+export function IconTranscript() {
+  return (
+    <Svg>
+      <rect x="3" y="4.5" width="18" height="15" rx="2.5" />
+      <path d="M7 9.5h10M7 13h7.5M7 16h5" />
+    </Svg>
+  );
+}
+
 /** Other users connected to this session. */
 export function IconViewers() {
   return (

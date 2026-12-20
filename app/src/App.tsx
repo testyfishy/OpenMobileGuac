@@ -34,9 +34,11 @@ import {
   useServices,
 } from './ui/services/context.ts';
 import { onAppUrlOpen } from './ui/services/native.ts';
+import { DirectVncDialog } from './ui/servers/DirectVncDialog.tsx';
 import { DuoShellRailHost, useDuoShellRailSide } from './ui/servers/DuoShellRail.tsx';
 import { ServerEditScreen } from './ui/servers/ServerEditScreen.tsx';
 import { ServersScreen } from './ui/servers/ServersScreen.tsx';
+import { ShareLinkDialog } from './ui/servers/ShareLinkDialog.tsx';
 import { SessionLayer } from './ui/sessions/SessionLayer.tsx';
 import { useSessions } from './ui/sessions/SessionsContext.ts';
 import { SessionsProvider } from './ui/sessions/SessionsProvider.tsx';
@@ -195,6 +197,9 @@ function Shell() {
   const safeProbeRef = useRef<HTMLDivElement>(null);
   const duoRailSide = useDuoShellRailSide(safeProbeRef);
   const duoRailActive = duoRailSide !== 'none';
+  // Hoisted above conditional left/right DuoShellRailHost mounts so 180° rotation never unmounts dialogs.
+  const [directVncOpen, setDirectVncOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
   const stack = state.stack;
   const topRoute = stack[stack.length - 1]?.route;
   const inSession = sessions.state.activeId !== null;
@@ -214,7 +219,16 @@ function Shell() {
         aria-hidden={inSession}
       >
         <div ref={safeProbeRef} className="shell-safe-probe" aria-hidden="true" />
-        {duoRailSide === 'left' ? <DuoShellRailHost side="left" topRoute={topRoute} /> : null}
+        {duoRailSide === 'left' ? (
+          <DuoShellRailHost
+            side="left"
+            topRoute={topRoute}
+            directVncOpen={directVncOpen}
+            shareOpen={shareOpen}
+            onOpenDirectVnc={() => setDirectVncOpen(true)}
+            onOpenShareLink={() => setShareOpen(true)}
+          />
+        ) : null}
         {stack.map((entry, i) => {
           const isRoot = i === 0;
           const isTop = i === stack.length - 1;
@@ -231,8 +245,21 @@ function Shell() {
             <EmptyState icon="server" title={strings.servers.selectPrompt} />
           </div>
         ) : null}
-        {duoRailSide === 'right' ? <DuoShellRailHost side="right" topRoute={topRoute} /> : null}
+        {duoRailSide === 'right' ? (
+          <DuoShellRailHost
+            side="right"
+            topRoute={topRoute}
+            directVncOpen={directVncOpen}
+            shareOpen={shareOpen}
+            onOpenDirectVnc={() => setDirectVncOpen(true)}
+            onOpenShareLink={() => setShareOpen(true)}
+          />
+        ) : null}
       </div>
+      {shareOpen ? <ShareLinkDialog onClose={() => setShareOpen(false)} /> : null}
+      {directVncOpen ? (
+        <DirectVncDialog initialAddress="" initialName="" onClose={() => setDirectVncOpen(false)} />
+      ) : null}
       <SessionLayer />
       <DeepLinks />
       <FirstRun />

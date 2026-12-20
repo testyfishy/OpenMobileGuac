@@ -16,8 +16,6 @@ import { onNativeDuoScreenChange, readNativeDuoScreen } from '../session/platfor
 import { strings } from '../strings.ts';
 import { systemPrefersDark, watchSystemTheme } from '../theme/applyTheme.ts';
 import { resolveTheme } from '../theme/theme.ts';
-import { DirectVncDialog } from './DirectVncDialog.tsx';
-import { ShareLinkDialog } from './ShareLinkDialog.tsx';
 
 export interface SideInsets {
   readonly left: number;
@@ -161,7 +159,7 @@ export function DuoShellRail({
     {
       id: 'direct-vnc',
       icon: 'monitor',
-      label: 'Direct VNC (LAN)',
+      label: s.directVnc,
       pressed: directVncOpen,
       onClick: onOpenDirectVnc,
     },
@@ -221,51 +219,52 @@ export function DuoShellRail({
 }
 
 /**
- * Connected shell-level host for `DuoShellRail`: wires the 5 global actions directly to
- * navigation, theme settings, and the portaled `DirectVncDialog` / `ShareLinkDialog` modals.
+ * Connected shell-level host for `DuoShellRail`: wires the 5 global actions to navigation,
+ * theme settings, and shell-owned `DirectVncDialog` / `ShareLinkDialog` state so rotating
+ * iPhone Duo 180° never unmounts an open dialog or loses form input.
  */
 export function DuoShellRailHost({
   side,
   topRoute,
+  directVncOpen,
+  shareOpen,
+  onOpenDirectVnc,
+  onOpenShareLink,
 }: {
   readonly side: Exclude<DuoRailSide, 'none'>;
   readonly topRoute: Route | undefined;
+  readonly directVncOpen: boolean;
+  readonly shareOpen: boolean;
+  readonly onOpenDirectVnc: () => void;
+  readonly onOpenShareLink: () => void;
 }) {
   const nav = useNav();
   const { settings, update } = useAppSettings();
   const systemDark = useSyncExternalStore(watchSystemTheme, systemPrefersDark, () => false);
   const dark = resolveTheme(settings.theme, systemDark) === 'dark';
-  const [directVncOpen, setDirectVncOpen] = useState(false);
-  const [shareOpen, setShareOpen] = useState(false);
 
   const settingsActive = topRoute?.name === 'settings';
   const addServerActive = topRoute?.name === 'server-edit' && topRoute.serverId === undefined;
 
   return (
-    <>
-      <DuoShellRail
-        side={side}
-        dark={dark}
-        directVncOpen={directVncOpen}
-        shareOpen={shareOpen}
-        settingsActive={settingsActive}
-        addServerActive={addServerActive}
-        onOpenDirectVnc={() => setDirectVncOpen(true)}
-        onOpenShareLink={() => setShareOpen(true)}
-        onToggleTheme={() => update({ ...settings, theme: dark ? 'light' : 'dark' })}
-        onOpenSettings={() => {
-          if (settingsActive) nav.back();
-          else nav.open({ name: 'settings' });
-        }}
-        onAddServer={() => {
-          if (addServerActive) nav.back();
-          else nav.open({ name: 'server-edit' });
-        }}
-      />
-      {shareOpen ? <ShareLinkDialog onClose={() => setShareOpen(false)} /> : null}
-      {directVncOpen ? (
-        <DirectVncDialog initialAddress="" initialName="" onClose={() => setDirectVncOpen(false)} />
-      ) : null}
-    </>
+    <DuoShellRail
+      side={side}
+      dark={dark}
+      directVncOpen={directVncOpen}
+      shareOpen={shareOpen}
+      settingsActive={settingsActive}
+      addServerActive={addServerActive}
+      onOpenDirectVnc={onOpenDirectVnc}
+      onOpenShareLink={onOpenShareLink}
+      onToggleTheme={() => update({ ...settings, theme: dark ? 'light' : 'dark' })}
+      onOpenSettings={() => {
+        if (settingsActive) nav.back();
+        else nav.open({ name: 'settings' });
+      }}
+      onAddServer={() => {
+        if (addServerActive) nav.back();
+        else nav.open({ name: 'server-edit' });
+      }}
+    />
   );
 }

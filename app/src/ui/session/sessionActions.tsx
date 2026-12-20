@@ -17,6 +17,7 @@ import {
   IconSliders,
   IconTouch,
   IconTrackpad,
+  IconTranscript,
   IconView,
   IconVolume,
   IconEye,
@@ -183,9 +184,9 @@ export function buildSessionActions(c: SessionActionContext): SessionActions {
       name: c.keyBarVisible ? t.extraKeysOn : t.extraKeysOff,
       pressed: c.keyBarVisible,
     }),
-    dictate: a('dictate', <IconMic off={false} />, c.onToggleDictation ?? (() => undefined), {
-      name: c.dictationListening ? t.dictateStop : c.dictationOpen ? t.dictateClose : t.dictateOpen,
-      pressed: c.dictationOpen === true || c.dictationListening === true,
+    dictate: a('dictate', <IconTranscript />, c.onToggleDictation ?? (() => undefined), {
+      name: c.dictationOpen ? t.dictateClose : c.dictationListening ? t.dictateStop : t.dictateOpen,
+      pressed: c.dictationOpen === true,
       live: c.dictationListening === true,
       available: c.dictationAvailable !== false,
     }),

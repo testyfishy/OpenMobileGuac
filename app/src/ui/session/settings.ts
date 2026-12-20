@@ -226,13 +226,19 @@ export interface SessionSettings {
   /** Opt-12: Native-resolution WebGL Catmull-Rom + AMD FidelityFX CAS crisp text sharpening. */
   crispText?: CrispTextMode;
 
-  // ---- On-device live voice dictation (v3.0)
+  // ---- On-device live voice dictation (v3.0–v3.2)
   /** Speech engine preference (`auto` picks platform default; `parakeet` picks Hex CoreML on iOS). */
   dictationEngine?: DictationEngineSetting;
   /** `clause`: auto-paste each clause with full-paragraph context; `stop`: send all on mic off. */
   dictationCommitMode?: DictationCommitSetting;
-  /** `paste`: remote clipboard + Ctrl+V / Ctrl+Shift+V; `type`: direct keystrokes. */
+  /** `hybrid`: types short clauses and pastes longer ones; `paste`: remote clipboard + shortcut; `type`: direct keystrokes. */
   dictationDelivery?: DictationDeliverySetting;
+  /** Paste shortcut used for Smart Paste (`auto` uses Ctrl+V on desktops, Ctrl+Shift+V in terminals). */
+  dictationPasteShortcut?: DictationPasteShortcutSetting;
+  /** Strip spoken filler words ("um", "uh", etc.) before delivering dictated clauses. */
+  dictationRemoveFillers?: boolean;
+  /** Custom word/phrase remappings (`from => to`, one rule per line, max 4,000 chars). */
+  dictationWordRemappings?: string;
   /** Send Enter automatically after the final clause is delivered on mic stop / manual Send. */
   dictationAutoEnter?: boolean;
 }
@@ -241,8 +247,20 @@ export type DictationEngineSetting = 'auto' | 'apple' | 'parakeet';
 export const DICTATION_ENGINES: readonly DictationEngineSetting[] = ['auto', 'apple', 'parakeet'];
 export type DictationCommitSetting = 'clause' | 'stop';
 export const DICTATION_COMMIT_MODES: readonly DictationCommitSetting[] = ['clause', 'stop'];
-export type DictationDeliverySetting = 'paste' | 'type';
-export const DICTATION_DELIVERY_MODES: readonly DictationDeliverySetting[] = ['paste', 'type'];
+export type DictationDeliverySetting = 'hybrid' | 'paste' | 'type';
+export const DICTATION_DELIVERY_MODES: readonly DictationDeliverySetting[] = [
+  'hybrid',
+  'paste',
+  'type',
+];
+export type DictationPasteShortcutSetting = 'auto' | 'ctrl-v' | 'ctrl-shift-v' | 'meta-v';
+export const DICTATION_PASTE_SHORTCUTS: readonly DictationPasteShortcutSetting[] = [
+  'auto',
+  'ctrl-v',
+  'ctrl-shift-v',
+  'meta-v',
+];
+export const MAX_DICTATION_REMAPPINGS_CHARS = 4000;
 
 export type CrispTextMode = 'off' | 'subtle' | 'crisp';
 export const CRISP_TEXT_MODES: readonly CrispTextMode[] = ['off', 'subtle', 'crisp'];
@@ -257,10 +275,16 @@ export type ReceivedFilesMode = 'downloads' | 'share';
 export const RECEIVED_FILES_MODES: readonly ReceivedFilesMode[] = ['downloads', 'share'];
 
 /**
- * Fields still read (for migration and old stored values) but no longer edited as session
- * settings: key sets and the key library replace them. The descriptor table skips them.
+ * Fields excluded from the generic `SETTING_DESCRIPTORS` table: legacy migration fields
+ * (`keyBarLayout`, `customCombos`, `audioMuted`) plus multiline app-level settings edited by
+ * dedicated controls in `SettingsScreen.tsx` (`dictationWordRemappings`).
  */
-export const LEGACY_SESSION_KEYS = ['keyBarLayout', 'customCombos', 'audioMuted'] as const;
+export const LEGACY_SESSION_KEYS = [
+  'keyBarLayout',
+  'customCombos',
+  'audioMuted',
+  'dictationWordRemappings',
+] as const;
 
 /** Settings with every optional field resolved. */
 export type ResolvedSessionSettings = Required<SessionSettings>;
@@ -340,7 +364,10 @@ export const DEFAULT_SESSION_SETTINGS: ResolvedSessionSettings = {
   crispText: 'crisp',
   dictationEngine: 'auto',
   dictationCommitMode: 'clause',
-  dictationDelivery: 'paste',
+  dictationDelivery: 'hybrid',
+  dictationPasteShortcut: 'auto',
+  dictationRemoveFillers: true,
+  dictationWordRemappings: '',
   dictationAutoEnter: false,
 };
 
@@ -507,6 +534,16 @@ export function normalizeSessionSettings(
       DICTATION_DELIVERY_MODES,
       d.dictationDelivery,
     ),
+    dictationPasteShortcut: oneOf(
+      raw['dictationPasteShortcut'],
+      DICTATION_PASTE_SHORTCUTS,
+      d.dictationPasteShortcut,
+    ),
+    dictationRemoveFillers: bool(raw['dictationRemoveFillers'], d.dictationRemoveFillers),
+    dictationWordRemappings:
+      typeof raw['dictationWordRemappings'] === 'string'
+        ? raw['dictationWordRemappings'].slice(0, MAX_DICTATION_REMAPPINGS_CHARS)
+        : d.dictationWordRemappings,
     dictationAutoEnter: bool(raw['dictationAutoEnter'], d.dictationAutoEnter),
   };
 }
@@ -582,6 +619,9 @@ export const INPUT_SETTING_KEYS = [
   'dictationEngine',
   'dictationCommitMode',
   'dictationDelivery',
+  'dictationPasteShortcut',
+  'dictationRemoveFillers',
+  'dictationWordRemappings',
   'dictationAutoEnter',
 ] as const satisfies readonly (keyof SessionSettings)[];
 

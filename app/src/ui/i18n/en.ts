@@ -61,6 +61,7 @@ export const en = {
     recentTitle: 'Jump back in',
     recentConnect: (name: string, server: string) => `Connect to ${name} on ${server}`,
     openShareLink: 'Open a share link',
+    directVnc: 'Direct VNC (LAN)',
     more: 'More',
   },
 

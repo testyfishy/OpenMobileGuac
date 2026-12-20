@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   getNativeDictationPlugin,
   hasNativeDictation,
@@ -26,8 +26,16 @@ export function ParakeetModelSetting(props: ParakeetModelSettingProps) {
   const { onDownloaded, onDeleted, onNotify } = props;
   const t = sessionStrings.dictation;
 
+  const mountedRef = useRef(true);
   const [status, setStatus] = useState<DictationStatus | null>(null);
   const [busyDelete, setBusyDelete] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!hasNativeDictation()) return undefined;
@@ -37,13 +45,13 @@ export function ParakeetModelSetting(props: ParakeetModelSettingProps) {
     void plugin
       .getStatus()
       .then((next) => {
-        if (live) setStatus(next);
+        if (live && mountedRef.current) setStatus(next);
       })
       .catch(() => undefined);
 
     const handlePromise = plugin
       .addListener('dictation', (ev: DictationEvent) => {
-        if (!live) return;
+        if (!live || !mountedRef.current) return;
         if (ev.type === 'downloadProgress') {
           setStatus((prev) =>
             prev
@@ -56,16 +64,42 @@ export function ParakeetModelSetting(props: ParakeetModelSettingProps) {
                 }
               : prev,
           );
-        } else if (ev.type === 'error' && ev.code === 'MODEL_DOWNLOAD_FAILED') {
+        } else if (ev.type === 'modelState') {
           setStatus((prev) =>
             prev
               ? {
                   ...prev,
-                  parakeetDownloading: false,
-                  parakeetPhase: undefined,
+                  parakeetDownloaded: ev.downloaded,
+                  parakeetDownloading: ev.downloading,
+                  parakeetProgress: ev.downloaded ? 1 : ev.downloading ? prev.parakeetProgress : 0,
+                  parakeetPhase: ev.downloaded
+                    ? 'ready'
+                    : ev.downloading
+                      ? prev.parakeetPhase
+                      : undefined,
+                  ...(ev.sizeMb !== undefined ? { parakeetSizeMb: ev.sizeMb } : {}),
                 }
               : prev,
           );
+        } else if (ev.type === 'error') {
+          // Re-fetch authoritative native status on any error so UI never sticks at "Downloading XX%".
+          void plugin
+            .getStatus()
+            .then((next) => {
+              if (live && mountedRef.current) setStatus(next);
+            })
+            .catch(() => {
+              if (!live || !mountedRef.current) return;
+              setStatus((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      parakeetDownloading: false,
+                      parakeetPhase: undefined,
+                    }
+                  : prev,
+              );
+            });
         }
       })
       .catch(() => null);
@@ -107,6 +141,7 @@ export function ParakeetModelSetting(props: ParakeetModelSettingProps) {
     void plugin
       .prepareModel({ engine: 'parakeet' })
       .then((next) => {
+        if (!mountedRef.current) return;
         setStatus(next);
         if (next.parakeetDownloaded) {
           onDownloaded?.();
@@ -114,11 +149,34 @@ export function ParakeetModelSetting(props: ParakeetModelSettingProps) {
         }
       })
       .catch((err: unknown) => {
+        if (!mountedRef.current) return;
         setStatus((prev) =>
           prev ? { ...prev, parakeetDownloading: false, parakeetPhase: undefined } : prev,
         );
         const msg = err instanceof Error ? err.message : String(err);
         onNotify?.(msg);
+      });
+  };
+
+  const cancelDownload = () => {
+    const plugin = getNativeDictationPlugin();
+    setBusyDelete(true);
+    void plugin
+      .deleteModel({ engine: 'parakeet' })
+      .then((next) => {
+        if (!mountedRef.current) return;
+        setStatus(next);
+        if (!next.parakeetDownloading && !next.parakeetDownloaded) {
+          onNotify?.(t.parakeetCancelledNotice);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!mountedRef.current) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        onNotify?.(msg);
+      })
+      .finally(() => {
+        if (mountedRef.current) setBusyDelete(false);
       });
   };
 
@@ -128,6 +186,7 @@ export function ParakeetModelSetting(props: ParakeetModelSettingProps) {
     void plugin
       .deleteModel({ engine: 'parakeet' })
       .then((next) => {
+        if (!mountedRef.current) return;
         setStatus(next);
         if (!next.parakeetDownloaded) {
           onDeleted?.();
@@ -135,11 +194,12 @@ export function ParakeetModelSetting(props: ParakeetModelSettingProps) {
         }
       })
       .catch((err: unknown) => {
+        if (!mountedRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
         onNotify?.(msg);
       })
       .finally(() => {
-        setBusyDelete(false);
+        if (mountedRef.current) setBusyDelete(false);
       });
   };
 
@@ -165,7 +225,17 @@ export function ParakeetModelSetting(props: ParakeetModelSettingProps) {
         ) : null}
       </span>
 
-      {status.parakeetDownloaded ? (
+      {status.parakeetDownloading ? (
+        <button
+          type="button"
+          className="btn btn-small btn-danger-ghost"
+          data-action="settings-cancel-parakeet"
+          disabled={busyDelete}
+          onClick={cancelDownload}
+        >
+          {t.parakeetCancelButton}
+        </button>
+      ) : status.parakeetDownloaded ? (
         <button
           type="button"
           className="btn btn-small btn-danger-ghost"
@@ -180,14 +250,10 @@ export function ParakeetModelSetting(props: ParakeetModelSettingProps) {
           type="button"
           className="btn btn-small"
           data-action="settings-download-parakeet"
-          disabled={status.parakeetDownloading}
+          disabled={busyDelete}
           onClick={startDownload}
         >
-          {status.parakeetDownloading
-            ? phase === 'compiling'
-              ? t.compilingParakeet
-              : `${pct}%`
-            : t.downloadParakeet(sizeMb)}
+          {t.downloadParakeet(sizeMb)}
         </button>
       )}
     </div>

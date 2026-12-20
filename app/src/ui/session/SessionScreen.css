@@ -3462,7 +3462,7 @@
   opacity: 0.7;
 }
 
-/* ---- v3.0 On-Device Live Dictation Deck, Toolbar Live State & Floating Pill ------------ */
+/* ---- v3.0–v3.2 On-Device Live Dictation Deck & Toolbar Live State ---------------------- */
 
 .omg-tool__icon {
   position: relative;
@@ -3549,85 +3549,6 @@
   padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 6px);
 }
 
-.omg-dictdeck__row1 {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 44px;
-}
-
-.omg-dictdeck__mic {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  min-width: 44px;
-  height: 44px;
-  min-height: 44px;
-  padding: 0 11px;
-  border-radius: 999px;
-  background: var(--_accent);
-  color: var(--_accent-text);
-  border-color: transparent;
-  font-weight: 700;
-}
-
-.omg-dictdeck__mic--live {
-  background: var(--_danger-fill);
-  color: #ffffff;
-  border-color: color-mix(in srgb, var(--_danger) 80%, #ffffff);
-  box-shadow:
-    0 0 0 2px color-mix(in srgb, var(--_danger) 35%, transparent),
-    inset 0 1px 0 rgba(255, 255, 255, 0.2);
-}
-
-.omg-dictdeck__mic-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.omg-dictdeck__mic svg {
-  width: 19px;
-  height: 19px;
-}
-
-.omg-dictdeck__meter {
-  display: inline-flex;
-  align-items: flex-end;
-  gap: 2px;
-  height: 16px;
-}
-
-.omg-dictdeck__bar {
-  width: 3px;
-  height: 4px;
-  border-radius: 999px;
-  background: currentColor;
-  transition: height 65ms ease-out;
-}
-
-.omg-dictdeck__bar[data-lvl='1'] {
-  height: 5px;
-}
-
-.omg-dictdeck__bar[data-lvl='2'] {
-  height: 8px;
-}
-
-.omg-dictdeck__bar[data-lvl='3'] {
-  height: 11px;
-}
-
-.omg-dictdeck__bar[data-lvl='4'] {
-  height: 14px;
-}
-
-.omg-dictdeck__bar[data-lvl='5'] {
-  height: 16px;
-}
-
 .omg-dictdeck__transcript {
   flex: 1 1 auto;
   width: 100%;
@@ -3650,7 +3571,7 @@
 }
 
 .omg-dictdeck__transcript--live {
-  border-color: color-mix(in srgb, #f59e0b 70%, var(--_border));
+  border-color: color-mix(in srgb, var(--omg-dict-stable, #fbbf24) 70%, var(--_border));
 }
 
 .omg-dictdeck__transcript::-webkit-scrollbar {
@@ -3663,14 +3584,14 @@
   word-break: break-word;
 }
 
-/* Green: delivered to the remote host, scrolling up out of view */
+/* Green: delivered to the remote host, scrolling up out of view (WCAG AA in light & dark) */
 .omg-dictdeck__committed {
-  color: #34d399;
+  color: var(--omg-dict-committed, #34d399);
 }
 
-/* Orange: accumulated clauses refining with wider context before push */
+/* Orange: accumulated clauses refining with wider context before push (WCAG AA in light & dark) */
 .omg-dictdeck__stable {
-  color: #f59e0b;
+  color: var(--omg-dict-stable, #fbbf24);
   font-weight: 500;
 }
 
@@ -3691,19 +3612,6 @@
   font-weight: 500;
 }
 
-.omg-dictdeck__status {
-  color: var(--_text);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.omg-dictdeck__dl-inline {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-}
-
 .omg-dictdeck__progress {
   flex: 1 1 auto;
   height: 6px;
@@ -3712,38 +3620,6 @@
   border: 0;
   background: rgba(255, 255, 255, 0.14);
   accent-color: var(--_accent);
-}
-
-.omg-dictdeck__progress--chip {
-  width: 52px;
-  flex: none;
-}
-
-.omg-dictdeck__actions {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.omg-dictdeck__icon-btn {
-  min-width: 38px;
-  width: 38px;
-  min-height: 38px;
-  height: 38px;
-  padding: 0;
-  border-radius: 10px;
-  background: var(--_surface-2);
-}
-
-.omg-dictdeck__icon-btn svg {
-  width: 17px;
-  height: 17px;
-}
-
-.omg-dictdeck__icon-btn--send:not(:disabled) {
-  border-color: color-mix(in srgb, var(--_accent) 55%, var(--_border));
-  color: var(--_accent);
 }
 
 .omg-dictdeck__row2 {
@@ -3759,13 +3635,6 @@
 
 .omg-dictdeck__row2::-webkit-scrollbar {
   display: none;
-}
-
-.omg-dictdeck__engine-group {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
 }
 
 .omg-dictdeck__pill {
@@ -3800,130 +3669,15 @@
   color: var(--_text);
 }
 
-.omg-dictdeck__pill--static {
-  cursor: default;
+.omg-dictdeck__pill--recover {
+  border-color: color-mix(in srgb, var(--omg-dict-stable, #fbbf24) 75%, var(--_border));
+  background: color-mix(in srgb, var(--omg-dict-stable, #fbbf24) 16%, var(--_surface-2));
   color: var(--_text);
-  border-color: color-mix(in srgb, var(--_accent) 45%, var(--_border));
-}
-
-.omg-dictdeck__pill--dl {
-  color: var(--_accent);
-  border-color: color-mix(in srgb, var(--_accent) 55%, var(--_border));
-}
-
-.omg-dictdeck__pill--icon {
-  width: 28px;
-  padding: 0;
-  color: var(--_muted);
-}
-
-.omg-dictdeck__pill--progress {
-  color: var(--_text);
-  border-color: color-mix(in srgb, var(--_accent) 55%, var(--_border));
-}
-
-/* Slim floating live-transcript pill (0% vertical screen lost when Deck is closed) */
-.omg-live-dictation-pill {
-  position: fixed;
-  left: 50%;
-  bottom: calc(max(var(--_kb), var(--omg-dock-bottom, 0px)) + 10px);
-  transform: translateX(-50%);
-  max-width: min(88vw, 520px);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 6px 4px 10px;
-  border-radius: 999px;
-  background: rgba(16, 20, 28, 0.92);
-  color: var(--_text);
-  border: 1px solid color-mix(in srgb, var(--_accent) 65%, var(--_border));
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
-  pointer-events: none;
-  z-index: 9;
-}
-
-.omg-session[data-toolbar='floating'] .omg-live-dictation-pill {
-  bottom: calc(max(var(--_kb), 68px) + 10px);
-}
-
-.omg-session:has(.omg-keybar-slot .omg-keybar) .omg-live-dictation-pill {
-  bottom: calc(max(var(--_kb), var(--omg-dock-bottom, 0px)) + 58px);
-}
-
-.omg-session[data-duo-rail='right'] .omg-live-dictation-pill {
-  left: calc(50% - var(--omg-duo-rail-w, 0px) / 2);
-  max-width: min(calc(100vw - var(--omg-duo-rail-w, 0px) - 24px), 520px);
-}
-
-.omg-session[data-duo-rail='left'] .omg-live-dictation-pill {
-  left: calc(50% + var(--omg-duo-rail-w, 0px) / 2);
-  max-width: min(calc(100vw - var(--omg-duo-rail-w, 0px) - 24px), 520px);
-}
-
-.omg-live-dictation-pill__body {
-  pointer-events: auto;
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 32px;
-  height: 32px;
-  padding: 0 6px 0 2px;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
-  justify-content: flex-start;
-  gap: 8px;
-}
-
-.omg-dictation-pill__dot--pulse {
-  background: var(--_danger);
-  animation: omg-dict-pulse 1.2s ease-in-out infinite;
-}
-
-.omg-live-dictation-pill__text {
-  font-size: 13px;
-  line-height: 1.25;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.omg-live-dictation-pill__stable {
-  color: #f59e0b;
-  font-weight: 500;
-}
-
-.omg-live-dictation-pill__volatile {
-  color: var(--_muted);
-}
-
-.omg-live-dictation-pill__committed {
-  color: #34d399;
-}
-
-.omg-live-dictation-pill__hint {
-  color: var(--_muted);
-}
-
-.omg-live-dictation-pill__stop {
-  pointer-events: auto;
-  flex: none;
-  min-width: 48px;
-  min-height: 30px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 999px;
-  background: var(--_danger-fill);
-  border-color: transparent;
-  color: #ffffff;
-  font-size: 12px;
-  font-weight: 700;
-  box-shadow: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .omg-tool__live-dot,
-  .omg-duo-rail__live-dot,
-  .omg-dictation-pill__dot--pulse {
+  .omg-duo-rail__live-dot {
     animation: none;
   }
 }

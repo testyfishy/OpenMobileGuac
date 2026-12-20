@@ -54,6 +54,7 @@ export const APP_ITEMS = [
   'keySets',
   'combos',
   'parakeetModel',
+  'dictationRemappings',
   // Sessions
   'maxSessions',
   'openAgain',
@@ -256,6 +257,9 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
           app('parakeetModel'),
           'dictationCommitMode',
           'dictationDelivery',
+          'dictationPasteShortcut',
+          'dictationRemoveFillers',
+          app('dictationRemappings'),
           'dictationAutoEnter',
         ],
       },
@@ -419,6 +423,13 @@ export function appItemText(id: AppItemId, ctx: SearchContext): { label: string;
       return {
         label: d.parakeetModelTitle,
         text: [d.engineParakeet, d.parakeetModelHint(600), d.parakeetIosOnlyHint, 'Hex', 'CoreML'],
+      };
+    }
+    case 'dictationRemappings': {
+      const o = O();
+      return {
+        label: o.dictationWordRemappings,
+        text: [o.dictationWordRemappingsHint, sessionStrings.dictation.title, 'Hex'],
       };
     }
     case 'maxSessions':

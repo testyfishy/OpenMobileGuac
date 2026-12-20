@@ -192,9 +192,12 @@ function makeSnapshot(overrides: Partial<DictationSnapshot> = {}): DictationSnap
     platform: 'ios',
     engines: ['apple', 'parakeet'],
     resolvedEngine: 'apple',
+    activeEngine: null,
     engineChoice: 'auto',
     commitMode: 'clause',
-    deliveryMode: 'paste',
+    deliveryMode: 'hybrid',
+    pasteShortcut: 'auto',
+    removeFillers: true,
     autoEnter: false,
     state: 'idle',
     listening: false,
@@ -246,25 +249,48 @@ describe('v3.0.0 DictationDeck ↔ Keys mutual exclusion & toggle-to-close', () 
     const liveHtml = renderToolbar({
       context: makeActionContext({ dictationListening: true, dictationOpen: false }),
     });
-    expect(liveHtml).toMatch(/omg-tool omg-tool--on omg-tool--live[^>]*data-action="dictate"/);
+    expect(liveHtml).toMatch(/omg-tool omg-tool--live[^>]*data-action="dictate"/);
     expect(liveHtml).toContain('omg-tool__live-dot');
+    expect(liveHtml).toContain('Transcript');
     expect(buildSessionActions(makeActionContext({ dictationListening: true })).dictate.live).toBe(
       true,
     );
+    expect(buildSessionActions(makeActionContext({ dictationListening: true })).dictate.label).toBe(
+      'Transcript',
+    );
   });
 
-  it('wires Duo Right AMOLED Rail Mic quick-toggle and floating live-transcript pill in SessionScreen', () => {
+  it('wires Duo Right AMOLED Rail Mic quick-toggle with ZERO floating live-transcript overlay and isolated clipboard history', () => {
     expect(sessionScreenSrc).toContain('data-action="duo-dictate"');
     expect(sessionScreenSrc).toContain('onClick={toggleDuoRailMic}');
     expect(sessionScreenSrc).toContain("toggleBottomDeck(s, 'dictate', keyBarVisible)");
     expect(sessionScreenSrc).toContain("toggleBottomDeck(s, 'keys', keyBarVisible)");
-    // Floating pill appears when listening and DictationDeck is closed (0% vertical screen lost).
-    expect(sessionScreenSrc).toContain('className="omg-live-dictation-pill"');
-    expect(sessionScreenSrc).toContain('data-action="live-pill-expand"');
-    expect(sessionScreenSrc).toContain('data-action="live-pill-stop"');
-    expect(sessionScreenSrc).toContain(
-      "const showLiveDictationPill =\n    (dictSnap.listening || dictSnap.state === 'finalizing') && !dictationDeckVisible;",
-    );
+
+    // Floating live-transcript overlay is completely removed in v3.2.0, and the bottom Transcript
+    // button purely opens/closes the transcript deck without auto-starting the microphone.
+    expect(sessionScreenSrc).not.toContain('omg-live-dictation-pill');
+    expect(sessionScreenSrc).not.toContain('showLiveDictationPill');
+    expect(sessionScreenSrc).not.toContain('live-pill-expand');
+    expect(sessionScreenSrc).not.toContain('live-pill-stop');
+    const toggleDictStart = sessionScreenSrc.indexOf('onToggleDictation: () => {');
+    const toggleDictEnd = sessionScreenSrc.indexOf('onPaste:', toggleDictStart);
+    expect(toggleDictStart).toBeGreaterThan(-1);
+    const toggleDictBody = sessionScreenSrc.slice(toggleDictStart, toggleDictEnd);
+    expect(toggleDictBody).not.toContain('dictation.start(');
+    expect(toggleDictBody).not.toContain('dictation.stop(');
+
+    // Dictation host bridge writes remote clipboard directly without polluting ClipboardHistory.
+    const hostStart = sessionScreenSrc.indexOf('dictation.setHost({');
+    const hostEnd = sessionScreenSrc.indexOf('});', hostStart);
+    expect(hostStart).toBeGreaterThan(-1);
+    const hostCode = sessionScreenSrc
+      .slice(hostStart, hostEnd)
+      .replace(/\/\/[^\n]*/g, '')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(hostCode).toContain('sendClipboard: (text) => controller.sendClipboard(text)');
+    expect(hostCode).not.toContain('clipDispatch');
+    expect(hostCode).not.toContain('onClipboardSent');
+    expect(hostCode).not.toContain('sendClipboardWithHistory');
   });
 });
 
@@ -442,8 +468,9 @@ describe('v3.0.0 DictationDeck UI & SessionScreen.css safety', () => {
   const fs = proc?.getBuiltinModule?.('node:fs');
   if (!fs) throw new Error('Expected Node >= 22 runtime for CSS contract test');
   const css = fs.readFileSync(new URL('./SessionScreen.css', import.meta.url), 'utf8');
+  const indexCss = fs.readFileSync(new URL('../../index.css', import.meta.url), 'utf8');
 
-  it('renders full-width 3-row icon-free transcript (Green committed, Orange refining, Gray spoken) without tick marks', () => {
+  it('renders full-width 3-row VoiceOver-safe transcript, Parakeet recovery pill, truthful active engine, and Hybrid/Paste/Type cycle', () => {
     const renderDeck = (snap: DictationSnapshot) =>
       renderToStaticMarkup(
         <DictationDeck
@@ -458,7 +485,7 @@ describe('v3.0.0 DictationDeck UI & SessionScreen.css safety', () => {
         />,
       );
 
-    // 1. Live listening with Green committed + Orange refining + Gray spoken text; zero side icons & zero tick mark.
+    // 1. Live listening with Green committed + Orange refining + Gray spoken text; NO aria-live on viewport.
     const liveHtml = renderDeck(
       makeSnapshot({
         listening: true,
@@ -473,6 +500,7 @@ describe('v3.0.0 DictationDeck UI & SessionScreen.css safety', () => {
     );
     expect(liveHtml).toContain('omg-dictdeck__transcript--live');
     expect(liveHtml).toContain('data-action="dictate-viewport"');
+    expect(liveHtml).not.toContain('aria-live');
     expect(liveHtml).toContain('First sentence pushed.');
     expect(liveHtml).toContain('omg-dictdeck__committed');
     expect(liveHtml).toContain('omg-dictdeck__stable');
@@ -484,27 +512,71 @@ describe('v3.0.0 DictationDeck UI & SessionScreen.css safety', () => {
     expect(liveHtml).not.toContain('data-action="dictate-download-parakeet"');
     expect(liveHtml).not.toContain('data-action="dictate-delete-parakeet"');
 
-    // 2. When Parakeet IS downloaded via Settings, the Deck offers a clean Apple ↔ Parakeet toggle (no delete icon).
-    const readyHtml = renderDeck(
+    // Errors render in role="alert" without putting aria-live on the scrollable transcript.
+    const errorHtml = renderDeck(makeSnapshot({ error: 'Microphone unavailable' }));
+    expect(errorHtml).toContain('role="alert"');
+    expect(errorHtml).toContain('Microphone unavailable');
+    expect(errorHtml).not.toContain('aria-live');
+
+    // 2. Dead-end Parakeet recovery: selecting Parakeet without a downloaded model shows 1-tap Switch to Apple.
+    const missingParakeetHtml = renderDeck(
       makeSnapshot({
         parakeetSupported: true,
-        parakeetDownloaded: true,
+        parakeetDownloaded: false,
         engineChoice: 'parakeet',
         resolvedEngine: 'parakeet',
       }),
     );
-    expect(readyHtml).toContain('Parakeet (Hex)');
-    expect(readyHtml).toContain('data-action="dictate-engine"');
-    expect(readyHtml).not.toContain('data-action="dictate-delete-parakeet"');
+    expect(missingParakeetHtml).toContain('data-action="dictate-switch-apple"');
+    expect(missingParakeetHtml).toContain('Switch to Apple');
+
+    // 3. No manual Apple vs Parakeet switcher clutter in Row 2 when Parakeet is downloaded
+    // (Auto mode automatically uses live Parakeet TDT v3 once downloaded in Settings).
+    const readyHtml = renderDeck(
+      makeSnapshot({
+        parakeetSupported: true,
+        parakeetDownloaded: true,
+        engineChoice: 'auto',
+        resolvedEngine: 'parakeet',
+        activeEngine: 'parakeet',
+      }),
+    );
+    expect(readyHtml).not.toContain('data-action="dictate-engine"');
+    expect(readyHtml).not.toContain('data-action="dictate-switch-apple"');
+
+    // 4. Delivery pill renders Hybrid, Paste, and Type cleanly.
+    const hybridHtml = renderDeck(makeSnapshot({ deliveryMode: 'hybrid' }));
+    expect(hybridHtml).toContain('data-delivery="hybrid"');
+    expect(hybridHtml).toContain('>Hybrid<');
+    const pasteHtml = renderDeck(makeSnapshot({ deliveryMode: 'paste' }));
+    expect(pasteHtml).toContain('data-delivery="paste"');
+    expect(pasteHtml).toContain('>Paste<');
+    const typeHtml = renderDeck(makeSnapshot({ deliveryMode: 'type' }));
+    expect(typeHtml).toContain('data-delivery="type"');
+    expect(typeHtml).toContain('>Type<');
   });
 
-  it('SessionScreen.css contains ZERO visibility: visible rules and styles Gray-Orange-Green 3-row viewport', () => {
+  it('SessionScreen.css contains ZERO visibility: visible rules, ZERO floating pill rules, and uses theme-aware WCAG AA tokens', () => {
     const cssWithoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
     expect(cssWithoutComments.match(/visibility\s*:\s*visible/i)).toBeNull();
     expect(css).toContain('.omg-dictdeck');
-    expect(css).toContain('color: #34d399;');
-    expect(css).toContain('color: #f59e0b;');
-    expect(css).toContain('.omg-live-dictation-pill');
+    expect(css).toContain('var(--omg-dict-committed');
+    expect(css).toContain('var(--omg-dict-stable');
     expect(css).toContain('.omg-duo-rail__btn--live');
+
+    // Floating live-transcript pill & dead v3.0.0 CSS must be pruned completely.
+    expect(css).not.toContain('.omg-live-dictation-pill');
+    expect(css).not.toContain('.omg-dictdeck__mic');
+    expect(css).not.toContain('.omg-dictdeck__meter');
+    expect(css).not.toContain('.omg-dictdeck__actions');
+    expect(css).not.toContain('.omg-dictdeck__icon-btn');
+    expect(css).not.toContain('.omg-dictdeck__dl-inline');
+    expect(css).not.toContain('.omg-dictdeck__engine-group');
+
+    // Theme tokens in index.css provide WCAG AA contrast in both light and dark themes.
+    expect(indexCss).toContain('--omg-dict-committed: #047857;');
+    expect(indexCss).toContain('--omg-dict-stable: #9a3412;');
+    expect(indexCss).toContain('--omg-dict-committed: #34d399;');
+    expect(indexCss).toContain('--omg-dict-stable: #fbbf24;');
   });
 });

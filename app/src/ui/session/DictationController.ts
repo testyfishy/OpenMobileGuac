@@ -15,12 +15,17 @@ import {
   ClauseCommitter,
   type DictationCommitMode,
 } from '../../session/dictation/ClauseCommitter.ts';
+import {
+  cleanDictationText,
+  parseWordRemappings,
+  type WordRemappingRule,
+} from '../../session/dictation/HexTextCleaner.ts';
 import { PASTE_KEY_DELAY_MS, pasteShortcut } from './sendPaste.ts';
 import { sessionStrings } from './sessionStrings.ts';
-import type { DictationDeliverySetting, DictationEngineSetting } from './settings.ts';
 
-export type DictationEngineChoice = DictationEngineSetting;
-export type DictationDeliveryMode = DictationDeliverySetting;
+export type DictationEngineChoice = 'auto' | 'apple' | 'parakeet';
+export type DictationDeliveryMode = 'hybrid' | 'paste' | 'type';
+export type DictationPasteShortcut = 'auto' | 'ctrl-v' | 'ctrl-shift-v' | 'meta-v';
 
 export interface DictationHostBridge {
   readonly isConnected: () => boolean;
@@ -41,6 +46,9 @@ export interface DictationControllerOptions {
   readonly engineChoice?: DictationEngineChoice;
   readonly commitMode?: DictationCommitMode;
   readonly deliveryMode?: DictationDeliveryMode;
+  readonly pasteShortcut?: DictationPasteShortcut;
+  readonly removeFillers?: boolean;
+  readonly wordRemappings?: string;
   readonly autoEnter?: boolean;
   /** Interval for silence/stability clause checks (default 250 ms). */
   readonly tickIntervalMs?: number;
@@ -57,9 +65,12 @@ export interface DictationSnapshot {
   readonly platform: 'ios' | 'android' | 'web';
   readonly engines: readonly DictationEngine[];
   readonly resolvedEngine: DictationEngine;
+  readonly activeEngine: DictationEngine | null;
   readonly engineChoice: DictationEngineChoice;
   readonly commitMode: DictationCommitMode;
   readonly deliveryMode: DictationDeliveryMode;
+  readonly pasteShortcut: DictationPasteShortcut;
+  readonly removeFillers: boolean;
   readonly autoEnter: boolean;
   readonly state: DictationState;
   readonly listening: boolean;
@@ -112,6 +123,28 @@ export function toggleBottomDeck(
 const DEFAULT_TICK_MS = 250;
 const DEFAULT_POST_PASTE_SETTLE_MS = 40;
 const DEFAULT_PARAKEET_SIZE_MB = 600;
+const HYBRID_DIRECT_TYPE_MAX_LEN = 60;
+const PRINTABLE_ASCII_SINGLE_LINE_RE = /^[\x20-\x7E]+$/;
+
+function resolvePasteShortcutCombo(mode: DictationPasteShortcut, isTerminal: boolean): string {
+  switch (mode) {
+    case 'ctrl-v':
+      return 'Ctrl+V';
+    case 'ctrl-shift-v':
+      return 'Ctrl+Shift+V';
+    case 'meta-v':
+      return 'Meta+V';
+    case 'auto':
+    default:
+      return pasteShortcut(isTerminal);
+  }
+}
+
+function shouldUseDirectType(mode: DictationDeliveryMode, text: string): boolean {
+  if (mode === 'type') return true;
+  if (mode === 'paste') return false;
+  return text.length <= HYBRID_DIRECT_TYPE_MAX_LEN && PRINTABLE_ASCII_SINGLE_LINE_RE.test(text);
+}
 
 const UNSUPPORTED_STATUS: DictationStatus = {
   supported: false,
@@ -384,6 +417,10 @@ function resolveEngineForStatus(
   if (choice === 'apple' && status.engines.includes('apple')) {
     return 'apple';
   }
+  // In Auto mode on iOS, automatically upgrade to live Parakeet TDT v3 once downloaded in Settings.
+  if (choice === 'auto' && status.parakeetSupported && status.parakeetDownloaded) {
+    return 'parakeet';
+  }
   return status.defaultEngine;
 }
 
@@ -415,14 +452,21 @@ export class DictationController {
   private status: DictationStatus = UNSUPPORTED_STATUS;
   private engineChoice: DictationEngineChoice;
   private deliveryMode: DictationDeliveryMode;
+  private pasteShortcutMode: DictationPasteShortcut;
+  private removeFillers: boolean;
+  private wordRemappingsRaw: string;
+  private parsedRemappings: readonly WordRemappingRule[];
   private autoEnter: boolean;
   private state: DictationState = 'idle';
+  private activeEngine: DictationEngine | null = null;
   private rms = 0;
   private error: string | null = null;
   private disposed = false;
   private ignoringFinal = false;
   private enterSentForUtterance = false;
+  private deliveredChunkCount = 0;
   private startGen = 0;
+  private startInFlight = false;
 
   private listenerHandle: PluginListenerHandle | null = null;
   private listenerAttached = false;
@@ -441,7 +485,11 @@ export class DictationController {
           : createWebSpeechDictationPlugin();
     this.host = options.host ?? NOOP_HOST;
     this.engineChoice = options.engineChoice ?? 'auto';
-    this.deliveryMode = options.deliveryMode ?? 'paste';
+    this.deliveryMode = options.deliveryMode ?? 'hybrid';
+    this.pasteShortcutMode = options.pasteShortcut ?? 'auto';
+    this.removeFillers = options.removeFillers ?? true;
+    this.wordRemappingsRaw = options.wordRemappings ?? '';
+    this.parsedRemappings = parseWordRemappings(this.wordRemappingsRaw);
     this.autoEnter = options.autoEnter ?? false;
     this.tickIntervalMs = options.tickIntervalMs ?? DEFAULT_TICK_MS;
     this.pasteDelayMs = options.pasteDelayMs ?? PASTE_KEY_DELAY_MS;
@@ -474,7 +522,17 @@ export class DictationController {
       const next = await this.plugin.getStatus();
       if (!this.disposed) {
         this.status = next;
-        this.state = next.state;
+        // P0-1: NEVER clobber an in-flight start or active finalizing transition with `'idle'`.
+        const busyTransition =
+          this.startInFlight || this.state === 'starting' || this.state === 'finalizing';
+        if (!busyTransition || next.state !== 'idle') {
+          this.state = next.state;
+          if (next.state === 'idle') {
+            this.activeEngine = null;
+          } else if (next.activeEngine) {
+            this.activeEngine = next.activeEngine;
+          }
+        }
         this.emitChange();
       }
     } catch {
@@ -488,6 +546,16 @@ export class DictationController {
     this.engineChoice = choice;
     this.error = null;
     this.emitChange();
+
+    // P1-9: If actively listening and the resolved engine actually changed (and is ready),
+    // cleanly restart on the new engine so the UI never lies about what is recording.
+    if (this.state === 'listening') {
+      const nextEngine = resolveEngineForStatus(choice, this.status);
+      const nextReady = nextEngine !== 'parakeet' || this.status.parakeetDownloaded;
+      if (nextEngine !== this.activeEngine && nextReady) {
+        void this.restartWithNewEngine();
+      }
+    }
   }
 
   setCommitMode(mode: DictationCommitMode): void {
@@ -502,6 +570,25 @@ export class DictationController {
     this.emitChange();
   }
 
+  setPasteShortcut(mode: DictationPasteShortcut): void {
+    if (this.pasteShortcutMode === mode) return;
+    this.pasteShortcutMode = mode;
+    this.emitChange();
+  }
+
+  setRemoveFillers(enabled: boolean): void {
+    if (this.removeFillers === enabled) return;
+    this.removeFillers = enabled;
+    this.emitChange();
+  }
+
+  setWordRemappings(raw: string): void {
+    if (this.wordRemappingsRaw === raw) return;
+    this.wordRemappingsRaw = raw;
+    this.parsedRemappings = parseWordRemappings(raw);
+    this.emitChange();
+  }
+
   setAutoEnter(enabled: boolean): void {
     if (this.autoEnter === enabled) return;
     this.autoEnter = enabled;
@@ -513,13 +600,14 @@ export class DictationController {
     this.committer.reset();
     this.error = null;
     this.enterSentForUtterance = false;
+    this.deliveredChunkCount = 0;
     this.emitChange();
   }
 
   /** Start on-device listening and streaming clauses to the remote host. */
   async start(): Promise<boolean> {
     if (this.disposed) return false;
-    if (this.state === 'listening' || this.state === 'starting') return true;
+    if (this.startInFlight || this.state === 'listening' || this.state === 'starting') return true;
     if (this.host.isViewOnly()) {
       this.failStart(sessionStrings.dictation.viewOnlyHint);
       return false;
@@ -530,8 +618,10 @@ export class DictationController {
     }
 
     const gen = ++this.startGen;
+    this.startInFlight = true;
     this.ignoringFinal = false;
     this.enterSentForUtterance = false;
+    this.deliveredChunkCount = 0;
     this.error = null;
     this.rms = 0;
     this.state = 'starting';
@@ -539,84 +629,111 @@ export class DictationController {
 
     const isStale = () => this.disposed || gen !== this.startGen;
 
-    await this.ensureListener();
-    if (isStale()) return false;
-    await this.refreshStatus();
-    if (isStale()) return false;
+    try {
+      await this.ensureListener();
+      if (isStale()) return false;
+      await this.refreshStatus();
+      if (isStale()) return false;
 
-    if (!this.status.supported) {
-      this.state = 'idle';
-      this.failStart(sessionStrings.dictation.unsupportedHint);
-      return false;
-    }
+      if (!this.status.supported) {
+        this.startInFlight = false;
+        this.state = 'idle';
+        this.activeEngine = null;
+        this.failStart(sessionStrings.dictation.unsupportedHint);
+        return false;
+      }
 
-    const engine = resolveEngineForStatus(this.engineChoice, this.status);
-    if (engine === 'parakeet' && !this.status.parakeetDownloaded) {
-      this.state = 'idle';
-      this.failStart(sessionStrings.dictation.parakeetNotDownloaded);
-      return false;
-    }
+      const engine = resolveEngineForStatus(this.engineChoice, this.status);
+      if (engine === 'parakeet' && !this.status.parakeetDownloaded) {
+        this.startInFlight = false;
+        this.state = 'idle';
+        this.activeEngine = null;
+        this.failStart(sessionStrings.dictation.parakeetNotDownloaded);
+        return false;
+      }
 
-    const needsMic = this.status.microphonePermission !== 'granted';
-    const needsSpeech = engine === 'apple' && this.status.speechPermission !== 'granted';
-    if (needsMic || needsSpeech) {
-      try {
-        const perm = await this.plugin.requestPermissions({ engine });
-        if (isStale()) return false;
-        this.status = {
-          ...this.status,
-          microphonePermission: perm.microphone,
-          speechPermission: perm.speech,
-        };
-        if (perm.microphone !== 'granted' || (engine === 'apple' && perm.speech !== 'granted')) {
+      const needsMic = this.status.microphonePermission !== 'granted';
+      const needsSpeech = engine === 'apple' && this.status.speechPermission !== 'granted';
+      if (needsMic || needsSpeech) {
+        try {
+          const perm = await this.plugin.requestPermissions({ engine });
+          if (isStale()) return false;
+          this.status = {
+            ...this.status,
+            microphonePermission: perm.microphone,
+            speechPermission: perm.speech,
+          };
+          if (perm.microphone !== 'granted' || (engine === 'apple' && perm.speech !== 'granted')) {
+            this.startInFlight = false;
+            this.state = 'idle';
+            this.activeEngine = null;
+            this.failStart(sessionStrings.dictation.permissionDenied);
+            return false;
+          }
+        } catch (err) {
+          if (isStale()) return false;
+          this.startInFlight = false;
           this.state = 'idle';
-          this.failStart(sessionStrings.dictation.permissionDenied);
+          this.activeEngine = null;
+          this.failStart(
+            err instanceof Error ? err.message : sessionStrings.dictation.permissionDenied,
+          );
           return false;
         }
+      }
+
+      this.committer.reset();
+      this.emitChange();
+
+      try {
+        const res = await this.plugin.start({ engine });
+        if (isStale()) {
+          if (res.started) {
+            void this.plugin.cancel().catch(() => undefined);
+          }
+          return false;
+        }
+        if (!res.started) {
+          this.startInFlight = false;
+          this.state = 'idle';
+          this.activeEngine = null;
+          this.stopTickTimer();
+          this.emitChange();
+          return false;
+        }
+        this.startInFlight = false;
+        this.activeEngine = res.engine ?? engine;
+        this.state = 'listening';
+        this.startTickTimer();
+        this.emitChange();
+        return true;
       } catch (err) {
         if (isStale()) return false;
+        this.startInFlight = false;
         this.state = 'idle';
-        this.failStart(
-          err instanceof Error ? err.message : sessionStrings.dictation.permissionDenied,
-        );
-        return false;
-      }
-    }
-
-    this.committer.reset();
-    this.emitChange();
-
-    try {
-      const res = await this.plugin.start({ engine });
-      if (isStale()) {
-        if (res.started) {
-          void this.plugin.cancel().catch(() => undefined);
-        }
-        return false;
-      }
-      if (!res.started) {
-        this.state = 'idle';
+        this.activeEngine = null;
         this.stopTickTimer();
-        this.emitChange();
+        this.failStart(err instanceof Error ? err.message : String(err));
         return false;
       }
-      this.state = 'listening';
-      this.startTickTimer();
-      this.emitChange();
-      return true;
-    } catch (err) {
-      if (isStale()) return false;
-      this.state = 'idle';
-      this.stopTickTimer();
-      this.failStart(err instanceof Error ? err.message : String(err));
-      return false;
+    } finally {
+      if (gen === this.startGen) {
+        this.startInFlight = false;
+      }
     }
   }
 
   /** Stop listening and flush any remaining uncommitted clause to the remote host. */
   async stop(): Promise<void> {
-    if (this.state === 'idle') return;
+    return this.stopInternal(false);
+  }
+
+  private async stopInternal(suppressAutoEnter: boolean): Promise<void> {
+    const wasInFlight = this.startInFlight;
+    if (!wasInFlight && this.state === 'idle') return;
     this.startGen++;
+    this.startInFlight = false;
+    const wasStarting = wasInFlight || this.state === 'starting';
     this.stopTickTimer();
     this.state = 'finalizing';
     this.rms = 0;
@@ -624,40 +741,60 @@ export class DictationController {
 
     let finalText: string | undefined;
     try {
-      const res = await this.plugin.stop();
-      if (res && typeof res.text === 'string' && res.text.length > 0) {
-        finalText = res.text;
+      if (wasStarting) {
+        await this.plugin.cancel();
+      } else {
+        const res = await this.plugin.stop();
+        if (res && typeof res.text === 'string' && res.text.length > 0) {
+          finalText = res.text;
+        }
       }
     } catch {
       // Fall back to last buffered transcript on stop error.
     }
 
-    if (!this.ignoringFinal) {
+    if (!this.ignoringFinal && !wasStarting) {
       const delta = this.committer.flushAll(finalText);
+      const allowAutoEnter = !suppressAutoEnter && this.autoEnter;
       if (delta !== null) {
-        this.enterSentForUtterance = this.autoEnter;
-        this.enqueueDelivery(delta, true);
-      } else if (
-        this.autoEnter &&
-        !this.enterSentForUtterance &&
-        this.committer.getSnapshot().clauseCount > 0
-      ) {
+        const delivered = this.enqueueDelivery(delta, allowAutoEnter);
+        if (delivered && allowAutoEnter) {
+          this.enterSentForUtterance = true;
+        } else if (
+          !delivered &&
+          allowAutoEnter &&
+          !this.enterSentForUtterance &&
+          this.deliveredChunkCount > 0
+        ) {
+          this.enterSentForUtterance = true;
+          this.enqueueEnterOnly();
+        }
+      } else if (allowAutoEnter && !this.enterSentForUtterance && this.deliveredChunkCount > 0) {
         this.enterSentForUtterance = true;
         this.enqueueEnterOnly();
       }
     }
 
     this.state = 'idle';
+    this.activeEngine = null;
     this.rms = 0;
     this.emitChange();
+  }
+
+  private async restartWithNewEngine(): Promise<void> {
+    await this.stopInternal(true);
+    if (this.disposed || this.ignoringFinal) return;
+    await this.start();
   }
 
   /** Abort listening without delivering any uncommitted tail. */
   async cancel(): Promise<void> {
     this.startGen++;
+    this.startInFlight = false;
     this.ignoringFinal = true;
     this.stopTickTimer();
     this.state = 'idle';
+    this.activeEngine = null;
     this.rms = 0;
     this.emitChange();
     try {
@@ -678,10 +815,12 @@ export class DictationController {
     if (!this.host.isConnected() || this.host.isViewOnly()) return false;
     const delta = this.committer.flushAll();
     if (delta === null) return false;
-    this.enterSentForUtterance = this.autoEnter;
-    this.enqueueDelivery(delta, true);
+    const delivered = this.enqueueDelivery(delta, this.autoEnter);
+    if (delivered && this.autoEnter) {
+      this.enterSentForUtterance = true;
+    }
     this.emitChange();
-    return true;
+    return delivered;
   }
 
   /** Download and compile the on-device Parakeet TDT v3 CoreML model (iOS). */
@@ -751,10 +890,20 @@ export class DictationController {
   /** Trigger a deterministic stability/silence tick (public for testing and timer). */
   tick(nowMs?: number): void {
     if (this.disposed || this.state !== 'listening') return;
+    const prev = this.committer.getSnapshot();
     const delta = this.committer.tick(nowMs ?? this.now());
     if (delta !== null) {
       this.enterSentForUtterance = false;
       this.enqueueDelivery(delta, false);
+      this.emitChange();
+      return;
+    }
+    // P1-7: Emit change when pendingVolatile promotes to pendingStable (Gray -> Orange after 450 ms).
+    const next = this.committer.getSnapshot();
+    if (
+      next.pendingStable !== prev.pendingStable ||
+      next.pendingVolatile !== prev.pendingVolatile
+    ) {
       this.emitChange();
     }
   }
@@ -768,10 +917,13 @@ export class DictationController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.startGen++;
+    this.startInFlight = false;
     this.stopTickTimer();
     if (this.state !== 'idle') {
       this.ignoringFinal = true;
       this.state = 'idle';
+      this.activeEngine = null;
       void this.plugin.cancel().catch(() => undefined);
     }
     const handle = this.listenerHandle;
@@ -807,6 +959,7 @@ export class DictationController {
         if (this.ignoringFinal) return;
         const delta = this.committer.update(
           {
+            ...(event.segmentId !== undefined ? { segmentId: event.segmentId } : {}),
             confirmed: event.confirmed,
             volatile: event.volatile,
             fullText: event.fullText,
@@ -825,26 +978,32 @@ export class DictationController {
         if (this.ignoringFinal) return;
         const delta = this.committer.flushAll(event.text);
         if (delta !== null) {
-          this.enterSentForUtterance = this.autoEnter;
-          this.enqueueDelivery(delta, true);
+          const delivered = this.enqueueDelivery(delta, this.autoEnter);
+          if (delivered && this.autoEnter) {
+            this.enterSentForUtterance = true;
+          }
         }
         this.emitChange();
         break;
       }
       case 'level': {
-        const clamped = Math.max(0, Math.min(1, Number.isFinite(event.rms) ? event.rms : 0));
-        if (Math.abs(clamped - this.rms) >= 0.02 || (clamped === 0 && this.rms !== 0)) {
-          this.rms = clamped;
-          this.emitChange();
-        }
+        // P1-7: Update RMS silently without emitting React re-renders at 12.5 Hz.
+        this.rms = Math.max(0, Math.min(1, Number.isFinite(event.rms) ? event.rms : 0));
         break;
       }
       case 'state': {
+        if (this.startInFlight && event.state === 'idle') {
+          break;
+        }
         this.state = event.state;
         if (event.state === 'listening') {
+          if (event.engine) {
+            this.activeEngine = event.engine;
+          }
           this.startTickTimer();
         } else if (event.state === 'idle') {
           this.stopTickTimer();
+          this.activeEngine = null;
           this.rms = 0;
         }
         this.emitChange();
@@ -862,10 +1021,30 @@ export class DictationController {
         this.emitChange();
         break;
       }
+      case 'modelState': {
+        // P2-4: Reflect live Parakeet download/delete changes emitted from Settings immediately.
+        this.status = {
+          ...this.status,
+          parakeetDownloaded: event.downloaded,
+          parakeetDownloading: event.downloading,
+          ...(event.sizeMb !== undefined ? { parakeetSizeMb: event.sizeMb } : {}),
+          ...(event.downloaded
+            ? { parakeetProgress: 1, parakeetPhase: 'ready' as const }
+            : !event.downloading
+              ? { parakeetProgress: 0, parakeetPhase: undefined }
+              : {}),
+        };
+        if (!event.downloaded && this.engineChoice === 'parakeet') {
+          this.engineChoice = this.status.engines.includes('apple') ? 'apple' : 'auto';
+        }
+        this.emitChange();
+        break;
+      }
       case 'error': {
         this.error = event.message;
         if (event.recoverable === false) {
           this.state = 'idle';
+          this.activeEngine = null;
           this.stopTickTimer();
           this.rms = 0;
           this.host.onNotify?.(event.message);
@@ -889,30 +1068,39 @@ export class DictationController {
     this.tickTimer = null;
   }
 
-  private enqueueDelivery(delta: string, isFinalFlush: boolean): void {
+  private enqueueDelivery(delta: string, isFinalFlush: boolean): boolean {
+    const cleaned = cleanDictationText(delta, {
+      removeFillers: this.removeFillers,
+      remappings: this.parsedRemappings,
+    });
+    if (cleaned.length === 0) return false;
+
+    this.deliveredChunkCount += 1;
     const mode = this.deliveryMode;
+    const shortcutMode = this.pasteShortcutMode;
     const sendEnter = isFinalFlush && this.autoEnter;
     this.deliveryQueue = this.deliveryQueue
       .then(async () => {
         if (this.disposed || !this.host.isConnected() || this.host.isViewOnly()) return;
-        if (mode === 'paste') {
-          const sent = this.host.sendClipboard(delta);
+        if (shouldUseDirectType(mode, cleaned)) {
+          this.host.typeText(cleaned);
+        } else {
+          const sent = this.host.sendClipboard(cleaned);
           if (!sent) return;
-          this.host.onClipboardSent?.(delta);
+          this.host.onClipboardSent?.(cleaned);
           await this.sleep(this.pasteDelayMs);
           if (this.disposed || !this.host.isConnected() || this.host.isViewOnly()) return;
-          this.host.pressShortcut(pasteShortcut(this.host.isTerminal()));
+          this.host.pressShortcut(resolvePasteShortcutCombo(shortcutMode, this.host.isTerminal()));
           if (this.postPasteSettleMs > 0) {
             await this.sleep(this.postPasteSettleMs);
           }
-        } else {
-          this.host.typeText(delta);
         }
         if (sendEnter && !this.disposed && this.host.isConnected() && !this.host.isViewOnly()) {
           this.host.pressEnter();
         }
       })
       .catch(() => undefined);
+    return true;
   }
 
   private enqueueEnterOnly(): void {
@@ -931,9 +1119,12 @@ export class DictationController {
       platform: this.status.platform,
       engines: this.status.engines,
       resolvedEngine: resolveEngineForStatus(this.engineChoice, this.status),
+      activeEngine: this.activeEngine,
       engineChoice: this.engineChoice,
       commitMode: this.committer.getMode(),
       deliveryMode: this.deliveryMode,
+      pasteShortcut: this.pasteShortcutMode,
+      removeFillers: this.removeFillers,
       autoEnter: this.autoEnter,
       state: this.state,
       listening: this.state === 'listening' || this.state === 'starting',

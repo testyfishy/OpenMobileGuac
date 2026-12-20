@@ -15,6 +15,7 @@ import {
   DICTATION_COMMIT_MODES,
   DICTATION_DELIVERY_MODES,
   DICTATION_ENGINES,
+  DICTATION_PASTE_SHORTCUTS,
   INPUT_RANGES,
   LEGACY_SESSION_KEYS,
   RECEIVED_FILES_MODES,
@@ -25,6 +26,7 @@ import {
   type DictationCommitSetting,
   type DictationDeliverySetting,
   type DictationEngineSetting,
+  type DictationPasteShortcutSetting,
   type ReceivedFilesMode,
   type RemoteFilesPolicy,
   type TabletKeyboardLayout,
@@ -511,6 +513,22 @@ export const SETTING_DESCRIPTORS: readonly SettingDescriptor[] = [
     hint: () => S().options.dictationDeliveryHint,
     optionLabel: (v) => S().options.dictationDeliveries[v as DictationDeliverySetting] ?? v,
   },
+  {
+    key: 'dictationPasteShortcut',
+    section: 'keyboard',
+    control: 'choice',
+    options: DICTATION_PASTE_SHORTCUTS,
+    label: () => S().options.dictationPasteShortcut,
+    hint: () => S().options.dictationPasteShortcutHint,
+    optionLabel: (v) =>
+      S().options.dictationPasteShortcuts[v as DictationPasteShortcutSetting] ?? v,
+  },
+  sw(
+    'dictationRemoveFillers',
+    'keyboard',
+    () => S().options.dictationRemoveFillers,
+    () => S().options.dictationRemoveFillersHint,
+  ),
   sw(
     'dictationAutoEnter',
     'keyboard',
