@@ -43,8 +43,8 @@ export const FIT_MODES: readonly FitMode[] = [
 export type AlignX = 'left' | 'center' | 'right';
 export const ALIGN_X: readonly AlignX[] = ['left', 'center', 'right'];
 
-/** Where content shorter than the free height sits (`top` for tablet landscape bottom deck). */
-export type AlignY = 'top' | 'center';
+/** Where content shorter than the free height sits (`top` for tablet landscape bottom deck, `bottom` for Duo inner-landscape bezel clearance). */
+export type AlignY = 'top' | 'center' | 'bottom';
 
 export interface Point {
   readonly x: number;
@@ -395,7 +395,7 @@ export function offsetBounds(state: ViewportState): { x: AxisBounds; y: AxisBoun
       vis.height,
       f.top,
       Math.max(0, state.screen.height - f.top - fBottom),
-      state.alignY === 'top' ? 'left' : 'center',
+      state.alignY === 'top' ? 'left' : state.alignY === 'bottom' ? 'right' : 'center',
     ),
   };
 }
@@ -464,7 +464,7 @@ export function setAlignX(state: ViewportState, alignX: AlignX): ViewportState {
   return clampPan({ ...state, alignX });
 }
 
-/** Change where short content sits vertically (`top` anchors to the top margin). */
+/** Change where short content sits vertically (`top` anchors to the top margin, `bottom` to the bottom margin). */
 export function setAlignY(state: ViewportState, alignY: AlignY): ViewportState {
   return clampPan({ ...state, alignY });
 }

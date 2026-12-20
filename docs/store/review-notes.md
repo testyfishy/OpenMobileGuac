@@ -3,7 +3,7 @@
 ## Notes for the reviewer (App Store Connect › App Review Information › Notes)
 
 ```
-OpenMobileGuac is a client for Apache Guacamole, a remote desktop gateway that users host themselves. The app has no accounts and no server of its own, so there is no demo login to give you. Instead, the app contains a built-in Demo: a simulated remote desktop that runs entirely on the device, with no network access.
+OpenMobileGuac is a client for Apache Guacamole and Direct Native VNC (RFB 3.8) servers that users host themselves. The app has no accounts and no server of its own, so there is no demo login to give you. Instead, the app contains a built-in Demo: a simulated remote desktop that runs entirely on the device, with no network access.
 
 To try it on a fresh install:
 1. The introduction appears on first launch. Tap "Next", then "Next" again.
@@ -12,9 +12,9 @@ To try it on a fresh install:
 
 If you skipped the introduction: on the Servers screen, tap the row "Demo" ("Built-in sample desktop. Works offline."), then tap "Demo desktop".
 
-In the Demo you can try the touch pointer modes, pinch zoom, the soft keyboard and extra-key bar, the clipboard, and the toolbar. The two "fixed" desktops (1024 x 768 and 1920 x 1080) are for trying zoom and pan.
+In the Demo you can try the touch & trackpad pointer modes, pinch zoom, the soft keyboard and 2-row extra-key deck, the clipboard, the Speed/Quality toggle, Live Telemetry HUD, and the toolbar/Duo system rail. The two "fixed" desktops (1024 x 768 and 1920 x 1080) are for trying zoom and pan.
 
-Network: App Transport Security allows arbitrary loads because users connect to servers on their own home or private networks, often by IP address or private DNS names over plain http, and the addresses are only known at run time. The app connects only to servers the user adds. HTTPS is used whenever the user's server supports it, and the app warns before sending a password over http.
+Network & Local Network / Bonjour: App Transport Security allows arbitrary loads because users connect to servers on their own home or private networks, often by IP address or private DNS names over plain http/vnc, and the addresses are only known at run time. Local Network permission and Bonjour (_rfb._tcp) are used solely when the user taps "Scan LAN" in the Direct VNC dialog or sends a Wake-on-LAN packet to their own computer. The app connects only to servers the user adds. HTTPS / VeNCrypt TLS is used whenever the user's server supports it.
 
 Microphone: used only when the user turns on "Send microphone" during an RDP session whose server accepts audio input. It is off by default.
 

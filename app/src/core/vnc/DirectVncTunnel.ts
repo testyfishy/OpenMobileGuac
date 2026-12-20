@@ -19,14 +19,17 @@
 
 import type { PluginListenerHandle } from '@capacitor/core';
 import { base64ToBytes, bytesToBase64 } from '../../session/transfer/savedFiles.ts';
-import type { NativeTcpEvent, PinnedTlsPlugin } from '../tls/plugin.ts';
+import type { NativeTcpEvent, OpenTcpResult, PinnedTlsPlugin } from '../tls/plugin.ts';
 import { TunnelState, type StatusLike, type TunnelLike } from '../transport/TunnelLike.ts';
+import { getV2Flags } from '../v2Flags.ts';
 import { AdaptiveVncQuality, type AdaptiveQualityPreset } from './adaptiveQuality.ts';
 import type { DirectVncTarget } from './directVncUrl.ts';
 import { encodeRgbaToBmp, RfbClient } from './RfbProtocol.ts';
 import {
   RfbWorkerClient,
   tryCreateRfbWorker,
+  type RfbDamageRect,
+  type RfbFramePaintedInfo,
   type RfbWorkerLike,
   type RfbWorkerRect,
 } from './RfbWorkerClient.ts';
@@ -115,6 +118,8 @@ export interface DirectVncDisplaySink {
   ): void;
   /** Live wire RTT measurement (ms) from RFB Fence or 1×1 liveness probe. */
   onRttSample?(rttMs: number): void;
+  /** Opt-10: forwards worker-painted damage rectangles into `SafeDisplayAdapter` for `smartDamageFollow` & `PredictiveEcho`. */
+  recordDamage?(rects: readonly RfbDamageRect[]): void;
 }
 
 export interface DirectVncTunnelOptions {
@@ -162,6 +167,16 @@ export class DirectVncTunnel implements TunnelLike {
 
   private rfb: RfbEngine | null = null;
   private workerActive = false;
+  private loopbackActive = false;
+  private loopbackPendingTcpId: string | null = null;
+  private offscreenActive = false;
+  private pendingOffscreen: {
+    readonly canvas: OffscreenCanvas;
+    readonly width: number;
+    readonly height: number;
+  } | null = null;
+  private onOffscreenFallback: (() => void) | null = null;
+  private onOffscreenReady: (() => void) | null = null;
   private adaptiveQuality: AdaptiveVncQuality | null = null;
   private ws: WebSocket | null = null;
   private tcpId: string | null = null;
@@ -206,6 +221,74 @@ export class DirectVncTunnel implements TunnelLike {
     this.displaySink = sink;
   }
 
+  /**
+   * Opt-10 (v2.4): transfers an `OffscreenCanvas` into `rfbWorker.ts` for direct worker-thread
+   * painting (zero main-thread pixel blits). May be called before or after `connect()`.
+   * Returns `true` when the canvas was accepted for worker painting.
+   */
+  attachOffscreenCanvas(
+    canvas: OffscreenCanvas | null,
+    width = 0,
+    height = 0,
+    onFallback?: () => void,
+    onReady?: () => void,
+  ): boolean {
+    if (canvas === null) {
+      this.offscreenActive = false;
+      this.pendingOffscreen = null;
+      this.onOffscreenFallback = null;
+      this.onOffscreenReady = null;
+      return false;
+    }
+    if (!getV2Flags().offscreenWorkerCanvas || !this.useWorker || rfbWorkerDisabled) {
+      onFallback?.();
+      return false;
+    }
+    this.onOffscreenFallback = onFallback ?? null;
+    this.onOffscreenReady = onReady ?? null;
+    if (this.rfb instanceof RfbWorkerClient && this.workerActive) {
+      this.offscreenActive = true;
+      this.pendingOffscreen = null;
+      this.rfb.attachCanvas(canvas, width, height);
+      return this.offscreenActive;
+    }
+    if (this.rfb === null) {
+      this.pendingOffscreen = { canvas, width, height };
+      return true;
+    }
+    onFallback?.();
+    return false;
+  }
+
+  /** Opt-10: releases the worker's `OffscreenCanvas` GPU VRAM (e.g., on background hibernation). */
+  releaseOffscreenCanvas(): void {
+    this.offscreenActive = false;
+    this.pendingOffscreen = null;
+    if (this.rfb instanceof RfbWorkerClient) {
+      this.rfb.releaseCanvas();
+    }
+  }
+
+  /** Requests a full non-incremental framebuffer refresh (e.g., after canvas hibernation restore). */
+  requestFullRefresh(): void {
+    if (this.rfb && this.isConnected()) {
+      this.rfb.requestUpdate(false);
+    }
+  }
+
+  /** Returns true when `rfbWorker.ts` is painting frames directly onto an `OffscreenCanvas`. */
+  isOffscreenActive(): boolean {
+    return this.offscreenActive;
+  }
+
+  /** Opt-10: captures a JPEG snapshot data URL directly from the worker's `OffscreenCanvas`. */
+  captureSnapshot(maxWidth = 320): Promise<string | null> {
+    if (this.offscreenActive && this.rfb instanceof RfbWorkerClient) {
+      return this.rfb.captureSnapshot(maxWidth);
+    }
+    return Promise.resolve(null);
+  }
+
   /** Dynamically adjust TightJPEG quality mid-session (0..9) without reconnecting. */
   setJpegQuality(quality: number): void {
     this.adaptiveQuality?.setManualQuality(quality);
@@ -226,6 +309,8 @@ export class DirectVncTunnel implements TunnelLike {
     readonly extendedClipboard: boolean;
     readonly zeroCopyActive: boolean;
     readonly workerActive: boolean;
+    readonly loopbackActive: boolean;
+    readonly offscreenActive: boolean;
     readonly lastRttMs: number | null;
     readonly coalescedFlushes: number;
   } {
@@ -241,8 +326,10 @@ export class DirectVncTunnel implements TunnelLike {
       fenceReplies: r?.fenceReplies ?? 0,
       continuousUpdates: r?.continuousUpdatesActive ?? false,
       extendedClipboard: r?.supportsExtendedClipboard ?? false,
-      zeroCopyActive: this.displaySink !== null,
+      zeroCopyActive: this.displaySink !== null || this.offscreenActive,
       workerActive: this.workerActive,
+      loopbackActive: this.loopbackActive,
+      offscreenActive: this.offscreenActive,
       lastRttMs: this.lastRttMs,
       coalescedFlushes: this.coalescedFlushes,
     };
@@ -344,7 +431,14 @@ export class DirectVncTunnel implements TunnelLike {
   }
 
   private startConnection(tlsUpgradeCapable: boolean): void {
+    const pendingOffscreen = this.pendingOffscreen;
+    const hadOffscreen = this.offscreenActive;
+    this.pendingOffscreen = null;
     this.cleanupTransport();
+    if (hadOffscreen && !pendingOffscreen) {
+      // Previously transferred OffscreenCanvas cannot be reused across a worker restart -> restore fallback layer.
+      this.onOffscreenFallback?.();
+    }
     this.firstFrameReceived = false;
     this.lastRxAt = performance.now();
     this.probeSentAt = 0;
@@ -355,10 +449,11 @@ export class DirectVncTunnel implements TunnelLike {
     const canUpgradeTls =
       this.target.scheme === 'tcp' && typeof this.nativePlugin?.upgradeTcpTls === 'function';
 
+    let rfbRef: RfbEngine | null = null;
     const callbacks = {
       sendBytes: (bytes: Uint8Array<ArrayBuffer>) => this.enqueueOutbound(bytes),
       onReady: ({ width, height, name }: { width: number; height: number; name: string }) => {
-        this.lastRxAt = performance.now();
+        this.onWireActivity();
         this.setState(TunnelState.OPEN);
         this.startWatchdog();
         this.oninstruction?.('size', ['0', String(width), String(height)]);
@@ -367,6 +462,7 @@ export class DirectVncTunnel implements TunnelLike {
       },
       onFrame: (rects: readonly RfbWorkerRect[]) => {
         this.firstFrameReceived = true;
+        this.onWireActivity();
         // When Fence (-312) is supported, RTT comes strictly from Fence replies so unrelated video frames never emit bogus RTT.
         if (!this.rfb?.supportsFence) {
           this.recordProbeReplyIfPending();
@@ -374,7 +470,72 @@ export class DirectVncTunnel implements TunnelLike {
         this.reportFrameMotion(rects);
         this.emitFrame(rects);
       },
+      onFramePainted: (info: RfbFramePaintedInfo) => {
+        if (this.state === TunnelState.CLOSED) return;
+        this.firstFrameReceived = true;
+        this.onWireActivity();
+        if (!this.rfb?.supportsFence) {
+          this.recordProbeReplyIfPending();
+        }
+        const fbArea = info.width * info.height;
+        if (this.adaptiveQuality && fbArea > 0 && info.damagedPixels > 0) {
+          this.adaptiveQuality.onFrameMotion(Math.min(1, info.damagedPixels / fbArea));
+        }
+        if (info.desktopSizeChanged && info.width > 0 && info.height > 0) {
+          this.oninstruction?.('size', ['0', String(info.width), String(info.height)]);
+        }
+        if (info.cursor) {
+          this.displaySink?.setCursor(
+            info.cursor.hotspotX,
+            info.cursor.hotspotY,
+            info.cursor.width,
+            info.cursor.height,
+            info.cursor.rgba,
+          );
+        }
+        if (info.rects.length > 0) {
+          this.displaySink?.recordDamage?.(info.rects);
+        }
+        this.oninstruction?.('sync', [String(Date.now()), '1']);
+      },
+      onOffscreenReady: () => {
+        if (this.rfb !== rfbRef || this.state === TunnelState.CLOSED) return;
+        this.offscreenActive = true;
+        this.onOffscreenReady?.();
+      },
+      onOffscreenFailed: () => {
+        if (this.rfb !== rfbRef) return;
+        this.offscreenActive = false;
+        this.onOffscreenFallback?.();
+      },
+      onLoopbackOpen: () => {
+        if (this.rfb !== rfbRef || this.state === TunnelState.CLOSED) return;
+        this.loopbackPendingTcpId = null;
+        this.loopbackActive = true;
+        this.onWireActivity();
+      },
+      onLoopbackFailed: () => {
+        if (this.rfb !== rfbRef || this.state === TunnelState.CLOSED) return;
+        this.loopbackActive = false;
+        const fallbackId = this.loopbackPendingTcpId ?? this.tcpId;
+        this.loopbackPendingTcpId = null;
+        if (fallbackId) {
+          // Seamlessly switch native socket to classic Base64 `tcp` event bridge without dropping connection.
+          void this.nativePlugin?.ackTcp?.({ id: fallbackId }).catch(() => undefined);
+        }
+      },
+      onLoopbackClosed: (_code: number, reason: string) => {
+        if (this.rfb !== rfbRef) return;
+        const wasActive = this.loopbackActive;
+        this.loopbackActive = false;
+        if (wasActive && this.state !== TunnelState.CLOSED) {
+          this.closeWithStatus(
+            this.makeStatus(Code.UPSTREAM_NOT_FOUND, reason || 'VNC loopback connection closed'),
+          );
+        }
+      },
       onClipboard: (text: string) => {
+        this.onWireActivity();
         const sid = String(this.nextStreamId++);
         this.oninstruction?.('clipboard', [sid, 'text/plain']);
         if (text.length > 0) {
@@ -383,9 +544,11 @@ export class DirectVncTunnel implements TunnelLike {
         this.oninstruction?.('end', [sid]);
       },
       onDesktopName: (name: string) => {
+        this.onWireActivity();
         this.oninstruction?.('name', [name]);
       },
       onFence: (_flags: number, payload: Uint8Array) => {
+        this.onWireActivity();
         if (payload.byteLength >= 8) {
           const sentAt = new DataView(
             payload.buffer,
@@ -410,13 +573,17 @@ export class DirectVncTunnel implements TunnelLike {
         );
       },
       onChunkProcessed: () => {
-        if (this.tcpId) {
+        if (this.tcpId && !this.loopbackActive) {
           void this.nativePlugin?.ackTcp?.({ id: this.tcpId }).catch(() => undefined);
         }
       },
       onWorkerStartupError: () => {
         // Host WebView blocked/failed module worker startup -> transparently fall back to in-thread RfbClient!
         rfbWorkerDisabled = true;
+        if (this.offscreenActive) {
+          this.offscreenActive = false;
+          this.onOffscreenFallback?.();
+        }
         if (this.state !== TunnelState.CLOSED) {
           this.startConnection(tlsUpgradeCapable);
         }
@@ -433,7 +600,7 @@ export class DirectVncTunnel implements TunnelLike {
     let rfb: RfbEngine;
     if (worker) {
       this.workerActive = true;
-      rfb = new RfbWorkerClient({
+      const workerClient = new RfbWorkerClient({
         worker,
         username: this.username,
         password: this.password,
@@ -442,8 +609,22 @@ export class DirectVncTunnel implements TunnelLike {
         ...(this.compressionLevel !== undefined ? { compressionLevel: this.compressionLevel } : {}),
         callbacks,
       });
+      rfb = workerClient;
+      rfbRef = workerClient;
+      this.rfb = workerClient;
+      if (pendingOffscreen && getV2Flags().offscreenWorkerCanvas) {
+        this.offscreenActive = true;
+        workerClient.attachCanvas(
+          pendingOffscreen.canvas,
+          pendingOffscreen.width,
+          pendingOffscreen.height,
+        );
+      }
     } else {
       this.workerActive = false;
+      if (pendingOffscreen) {
+        this.onOffscreenFallback?.();
+      }
       rfb = new RfbClient({
         username: this.username,
         password: this.password,
@@ -452,8 +633,9 @@ export class DirectVncTunnel implements TunnelLike {
         ...(this.compressionLevel !== undefined ? { compressionLevel: this.compressionLevel } : {}),
         callbacks,
       });
+      rfbRef = rfb;
+      this.rfb = rfb;
     }
-    this.rfb = rfb;
 
     if (this.qualityPreset) {
       this.adaptiveQuality = new AdaptiveVncQuality({
@@ -541,6 +723,8 @@ export class DirectVncTunnel implements TunnelLike {
 
     const id = `vnc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     this.tcpId = id;
+    const wantLoopback =
+      getV2Flags().directWorkerLoopback && this.workerActive && rfb instanceof RfbWorkerClient;
     const addTcpListener = plugin.addListener as unknown as (
       this: PinnedTlsPlugin,
       eventName: 'tcp',
@@ -550,6 +734,7 @@ export class DirectVncTunnel implements TunnelLike {
       .call(plugin, 'tcp', (ev: NativeTcpEvent) => {
         if (ev.id !== id || this.tcpId !== id) return;
         if (ev.type === 'data') {
+          if (this.loopbackActive) return;
           this.onWireActivity();
           if (this.workerActive) {
             // Worker drives end-to-end TCP backpressure via `onChunkProcessed` -> `ackTcp`.
@@ -572,7 +757,7 @@ export class DirectVncTunnel implements TunnelLike {
       .then((handle) => {
         if (this.tcpId !== id) {
           void handle.remove();
-          return;
+          return undefined;
         }
         this.tcpListener = handle;
         return plugin.openTcp?.({
@@ -581,7 +766,22 @@ export class DirectVncTunnel implements TunnelLike {
           port: this.target.port,
           timeoutMs: 12_000,
           ...(tlsUpgradeCapable ? { tlsUpgradeCapable: true } : {}),
+          ...(wantLoopback ? { loopback: true } : {}),
         });
+      })
+      .then((result) => {
+        if (this.tcpId !== id || this.rfb !== rfb || !wantLoopback) return;
+        const openRes = result as OpenTcpResult | undefined;
+        if (
+          openRes &&
+          typeof openRes.wsUrl === 'string' &&
+          openRes.wsUrl.length > 0 &&
+          typeof openRes.wsToken === 'string' &&
+          openRes.wsToken.length > 0
+        ) {
+          this.loopbackPendingTcpId = id;
+          (rfb as RfbWorkerClient).connectLoopback(openRes.wsUrl, `omg.${openRes.wsToken}`);
+        }
       })
       .catch((err: unknown) => {
         if (this.tcpId !== id) return;
@@ -844,6 +1044,10 @@ export class DirectVncTunnel implements TunnelLike {
     const prevRfb = this.rfb;
     this.rfb = null;
     this.workerActive = false;
+    this.loopbackActive = false;
+    this.loopbackPendingTcpId = null;
+    this.offscreenActive = false;
+    this.pendingOffscreen = null;
     prevRfb?.dispose?.();
     const ws = this.ws;
     this.ws = null;

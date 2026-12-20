@@ -107,6 +107,13 @@ export interface DiscoveredVncHost {
   readonly port: number;
 }
 
+export interface OpenTcpResult {
+  /** Ephemeral local loopback binary WebSocket URL (`ws://127.0.0.1:<port>/rfb`) when `loopback: true` is supported. */
+  readonly wsUrl?: string;
+  /** Single-use 256-bit hex token passed via WebSocket subprotocol `omg.<wsToken>` (never in URL). */
+  readonly wsToken?: string;
+}
+
 export interface PinnedTlsPlugin {
   /**
    * Connects to the URL's host and port, completes as much of a TLS handshake as needed to
@@ -127,14 +134,16 @@ export interface PinnedTlsPlugin {
   /** The last `messages` event for this socket has been processed. */
   ack(options: { id: string }): Promise<void>;
   closeSocket(options: { id: string; code: number; reason: string }): Promise<void>;
-  /** v2.1/v2.2 Direct LAN VNC: native raw TCP socket with TCP_NODELAY (bypasses guacd). */
+  /** v2.1–v2.4 Direct LAN VNC: native raw TCP socket with TCP_NODELAY (bypasses guacd). */
   openTcp?(options: {
     id: string;
     host: string;
     port: number;
     timeoutMs: number;
     tlsUpgradeCapable?: boolean;
-  }): Promise<void>;
+    /** Opt-9 (v2.4): bind a single-use authenticated `127.0.0.1` binary WebSocket proxy straight to this TCP socket. */
+    loopback?: boolean;
+  }): Promise<OpenTcpResult | undefined>;
   sendTcp?(options: { id: string; data: string }): Promise<void>;
   ackTcp?(options: { id: string }): Promise<void>;
   upgradeTcpTls?(options: { id: string; host: string; allowSelfSigned?: boolean }): Promise<void>;

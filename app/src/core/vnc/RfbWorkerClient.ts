@@ -10,13 +10,33 @@
 import {
   closeWorkerRectBitmaps,
   type RfbBitmapRect,
+  type RfbDamageRect,
   type RfbWorkerCommand,
+  type RfbWorkerCursorPayload,
   type RfbWorkerEvent,
   type RfbWorkerRect,
   type RfbWorkerStats,
 } from './rfbWorker.ts';
 
-export type { RfbBitmapRect, RfbWorkerCommand, RfbWorkerEvent, RfbWorkerRect, RfbWorkerStats };
+export type {
+  RfbBitmapRect,
+  RfbDamageRect,
+  RfbWorkerCommand,
+  RfbWorkerCursorPayload,
+  RfbWorkerEvent,
+  RfbWorkerRect,
+  RfbWorkerStats,
+};
+
+export interface RfbFramePaintedInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly damagedPixels: number;
+  readonly rectsCount: number;
+  readonly rects: readonly RfbDamageRect[];
+  readonly desktopSizeChanged?: boolean;
+  readonly cursor?: RfbWorkerCursorPayload;
+}
 
 export interface RfbWorkerLike {
   onmessage: ((ev: { readonly data: RfbWorkerEvent }) => void) | null;
@@ -43,6 +63,18 @@ export interface RfbWorkerCallbacks {
   readonly onChunkProcessed?: () => void;
   /** Called if the worker fails to start before delivering any message (allows in-thread fallback). */
   readonly onWorkerStartupError?: (message: string) => void;
+  /** Opt-9: direct loopback binary WebSocket opened inside the RFB worker. */
+  readonly onLoopbackOpen?: () => void;
+  /** Opt-9: direct loopback binary WebSocket failed/timed out before opening (caller should fall back to `ackTcp`). */
+  readonly onLoopbackFailed?: (reason: string) => void;
+  /** Opt-9: direct loopback binary WebSocket closed after opening. */
+  readonly onLoopbackClosed?: (code: number, reason: string) => void;
+  /** Opt-10: worker painted one frame directly onto its transferred `OffscreenCanvas`. */
+  readonly onFramePainted?: (info: RfbFramePaintedInfo) => void;
+  /** Opt-10: worker acquired a valid 2D `OffscreenCanvas` context and is painting directly. */
+  readonly onOffscreenReady?: () => void;
+  /** Opt-10: worker could not acquire a 2D `OffscreenCanvas` context (caller should fall back). */
+  readonly onOffscreenFailed?: (reason: string) => void;
 }
 
 export interface RfbWorkerClientOptions {
@@ -108,6 +140,14 @@ export class RfbWorkerClient {
   private disposed = false;
   private receivedAnyMessage = false;
   private stats: RfbWorkerStats;
+  private nextSnapshotId = 1;
+  private readonly pendingSnapshots = new Map<
+    number,
+    {
+      readonly resolve: (dataUrl: string | null) => void;
+      readonly timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   constructor(options: RfbWorkerClientOptions) {
     this.cb = options.callbacks;
@@ -298,6 +338,41 @@ export class RfbWorkerClient {
     this.post({ type: 'resumeAfterTlsUpgrade' });
   }
 
+  /** Opt-9: open the native loopback binary WebSocket directly inside the worker. */
+  connectLoopback(url: string, subprotocol: string): void {
+    this.post({ type: 'connectLoopback', url, subprotocol });
+  }
+
+  /** Opt-9: close any active worker loopback WebSocket. */
+  disconnectLoopback(): void {
+    this.post({ type: 'disconnectLoopback' });
+  }
+
+  /** Opt-10: transfer ownership of an `OffscreenCanvas` into the worker for direct painting. */
+  attachCanvas(canvas: OffscreenCanvas, width: number, height: number): void {
+    this.post({ type: 'attachCanvas', canvas, width, height }, [canvas as unknown as Transferable]);
+  }
+
+  /** Opt-10: zero and release the worker's `OffscreenCanvas` VRAM (e.g., on canvas hibernation). */
+  releaseCanvas(): void {
+    this.post({ type: 'releaseCanvas' });
+  }
+
+  /** Opt-10: capture a JPEG data-URL snapshot directly from the worker's `OffscreenCanvas`. */
+  captureSnapshot(maxWidth: number): Promise<string | null> {
+    if (this.disposed || !this.worker) return Promise.resolve(null);
+    const requestId = this.nextSnapshotId++;
+    return new Promise<string | null>((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingSnapshots.delete(requestId)) {
+          resolve(null);
+        }
+      }, 2000);
+      this.pendingSnapshots.set(requestId, { resolve, timer });
+      this.post({ type: 'captureSnapshot', requestId, maxWidth });
+    });
+  }
+
   /**
    * Disposes the worker bridge and terminates the worker. Installs a lightweight post-dispose
    * message sink so any already-queued late `frame` events immediately `.close()` transferred
@@ -306,6 +381,11 @@ export class RfbWorkerClient {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    for (const entry of this.pendingSnapshots.values()) {
+      clearTimeout(entry.timer);
+      entry.resolve(null);
+    }
+    this.pendingSnapshots.clear();
     const w = this.worker;
     this.worker = null;
     if (!w) return;
@@ -369,6 +449,47 @@ export class RfbWorkerClient {
       }
       case 'frame': {
         this.cb.onFrame(msg.rects);
+        return;
+      }
+      case 'framePainted': {
+        this.cb.onFramePainted?.({
+          width: msg.width,
+          height: msg.height,
+          damagedPixels: msg.damagedPixels,
+          rectsCount: msg.rectsCount,
+          rects: msg.rects,
+          ...(msg.desktopSizeChanged ? { desktopSizeChanged: true } : {}),
+          ...(msg.cursor ? { cursor: msg.cursor } : {}),
+        });
+        return;
+      }
+      case 'offscreenReady': {
+        this.cb.onOffscreenReady?.();
+        return;
+      }
+      case 'offscreenFailed': {
+        this.cb.onOffscreenFailed?.(msg.reason);
+        return;
+      }
+      case 'snapshot': {
+        const entry = this.pendingSnapshots.get(msg.requestId);
+        if (entry) {
+          this.pendingSnapshots.delete(msg.requestId);
+          clearTimeout(entry.timer);
+          entry.resolve(msg.dataUrl);
+        }
+        return;
+      }
+      case 'loopbackOpen': {
+        this.cb.onLoopbackOpen?.();
+        return;
+      }
+      case 'loopbackFailed': {
+        this.cb.onLoopbackFailed?.(msg.reason);
+        return;
+      }
+      case 'loopbackClosed': {
+        this.cb.onLoopbackClosed?.(msg.code, msg.reason);
         return;
       }
       case 'clipboard': {

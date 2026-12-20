@@ -45,45 +45,38 @@ already in the app name or subtitle do not need repeating.
 ## Description (both stores, max 4000 characters)
 
 ```
-OpenMobileGuac is a free, open-source app for using your own Apache Guacamole server from a phone or tablet. It is an unofficial client: it is not made or endorsed by the Apache Software Foundation.
+OpenMobileGuac is a free, open-source remote desktop client for your own Apache Guacamole server AND Direct Native VNC (RFB 3.8) hosts on your LAN or Tailscale network. It is an unofficial client: it is not made or endorsed by the Apache Software Foundation.
 
-You need a Guacamole server that you or your organisation runs. The app connects to that server and shows your remote desktops and terminals (RDP, VNC, SSH, Telnet and Kubernetes, whatever your server offers). You can try every control first with the built-in Demo, which runs on the device and needs no server.
+Connect to your self-hosted Guacamole gateway (RDP, VNC, SSH, Telnet and Kubernetes) or connect directly to VNC servers (`vnc://` / `ws://`) with zero gateway overhead. You can try every control immediately with the built-in offline Demo desktop—no server or account required.
 
-MADE FOR TOUCH
-- Direct touch or trackpad pointer, switched with one tap
-- Pinch to zoom and pan, fit to screen, fit width or 1:1
-- RDP multi-touch, hardware mouse and keyboard support
-- Every gesture explained in Settings, each with its own switch
+HIGH-SPEED VNC ENGINE
+- Direct Native VNC (RFB 3.8) with native TCP_NODELAY, Tight/TightJPEG, ZRLE, CopyRect, ContinuousUpdates, VeNCrypt TLS, macOS Screen Sharing (ARD), and UTF-8 ExtendedClipboard
+- Off-main-thread RFB Web Worker with zero-Base64 binary streaming and OffscreenCanvas painting for fluid 120 Hz touch & trackpad responsiveness
+- Dynamic mid-session TightJPEG quality adaptation, 1-tap Speed / Quality mode toggle, and an optional Live Latency & FPS Telemetry HUD
+- Automatic Bonjour/mDNS LAN VNC discovery and Wake-on-LAN magic packets
 
-A KEYBOARD THAT WORKS
+TAILORED FOR iPHONE, iPHONE DUO & iPAD
+- Dedicated iPhone Duo layouts: outer cover screen thumb trackpad + 2-row key deck, unfolded inner landscape edge-to-edge framing, and an AMOLED black system rail with quick toggle-to-close controls
+- iPad 11" & 13" multi-layered bottom key deck, Stage Manager / Split View isolation, floating keyboard awareness, and Magic Keyboard Cmd-to-Ctrl auto-remap
+- Direct touch, trackpad, or RDP multi-touch pointer modes switched with one tap
+- Pinch to zoom and pan, fit to screen, fit width, or 1:1 pixel view
+
+A KEYBOARD BUILT FOR REAL WORK
 - Soft keyboard on demand, even when nothing on the remote has focus
-- Extra-key bar with Esc, Tab, Ctrl, Alt, Win, arrows and F1–F12
-- Key sets for Windows, macOS, Linux terminals and more, or build your own
-- Saved key combos such as Ctrl+Alt+Del
+- Editable extra-key bar & 2-row decks with Esc, Tab, Ctrl, Alt, Win, arrows, and F1–F12
+- Hardware keyboard QEMU Extended Key Event scancodes + Apple Dictation support
+- Switchable key sets for Windows, macOS, and Linux terminals, plus custom saved combos
 
-CLIPBOARD, FILES AND SOUND
-- Clipboard in both directions, with a history panel
-- Upload and download files through the drive or SFTP your server provides
-- RDP print jobs as PDF
-- Sound, and the microphone for RDP when you turn it on
+CLIPBOARD, FILES & SOUND
+- Two-way UTF-8 clipboard with a local session history panel
+- Upload and download files through Guacamole drive or SFTP, plus RDP PDF print jobs
+- Remote audio and optional RDP microphone input
 
-YOUR SERVERS, YOUR WAY
-- Several servers and several sessions at once
-- Folders, search, favourites, recents and thumbnails
-- Two-factor sign-in with TOTP, single sign-on (experimental)
-- Self-signed HTTPS: trust your server's certificate after checking its fingerprint
-- Toolbar at the bottom, top, side or floating; many options in Settings
-- Connection management for accounts that are allowed to edit connections
-
-PRIVATE BY DESIGN
-- No account, no analytics, no ads, no tracking
-- The app talks only to the servers you add
-- Saved passwords stay in the device keychain
-- Optional app lock with Face ID or the device passcode
-- Backups are encrypted with your passphrase if they contain passwords
-
-OPEN SOURCE
-The full source code, the build workflow and the privacy policy are public at github.com/testyfishy/OpenMobileGuac. The app is licensed under the GNU GPL version 3 or later. Anyone can build it themselves.
+PRIVATE & OPEN SOURCE
+- No account, no analytics, no ads, no tracking—connects only to the servers you add
+- Saved passwords and TOTP keys stay in the iOS Keychain, protected by optional Face ID / Passcode App Lock
+- Self-signed HTTPS certificate pinning by SHA-256 fingerprint and passphrase-encrypted backups
+- Full source code, build workflows, and privacy policy are public under GPL-3.0-or-later at github.com/testyfishy/OpenMobileGuac
 
 Apache, Apache Guacamole and Guacamole are trademarks of the Apache Software Foundation.
 ```
@@ -94,10 +87,10 @@ About 2,300 characters. For Google Play, replace "Face ID or the device passcode
 Before publishing, remove any line for a feature you have not seen working on a device
 (see [docs/FEATURES.md](../FEATURES.md); most rows are still "untested on device").
 
-## What's New (first version)
+## What's New (v2.4.0)
 
 ```
-First release. Connect to your own Apache Guacamole server with touch-friendly controls, an extra-key bar, clipboard in both directions, file transfer and a built-in Demo. Free and open source, with no account and no tracking.
+OpenMobileGuac 2.4.0 — High-speed VNC Engine v2.4, Direct Native VNC (RFB 3.8 with TightJPEG, ZRLE, VeNCrypt TLS, macOS Screen Sharing ARD, Bonjour LAN discovery, Wake-on-LAN, off-main-thread RFB Worker & OffscreenCanvas rendering), dedicated iPhone Duo dual-display & iPad 11"/13" layouts, Live Telemetry HUD, and unified toggle-to-close menus. Free, open source, zero tracking.
 ```
 
 For later versions, copy the user-facing lines of [CHANGELOG.md](../../CHANGELOG.md).

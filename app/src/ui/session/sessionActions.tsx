@@ -65,6 +65,8 @@ export interface SessionActionContext {
   /** Holding Paste types the clipboard instead (`pasteLongPress`); default on. */
   readonly pasteLongPress?: boolean;
   readonly runningTransfers: number;
+  /** Currently active top-level menu root (for pressed-state highlight on menu-opening buttons). */
+  readonly activeMenu?: string | null;
   readonly onTogglePointerMode: () => void;
   readonly onToggleKeyboard: () => void;
   readonly onToggleKeyBar: () => void;
@@ -89,6 +91,43 @@ export interface SessionActionContext {
 }
 
 export type SessionActions = Readonly<Record<ToolbarAction, SessionAction>>;
+
+/** Navigation stack for session sheets/menus (`trail[0]` is the root menu that opened a sub-sheet). */
+export interface MenuNavState<M extends string> {
+  readonly menu: M | null;
+  readonly trail: readonly M[];
+}
+
+/**
+ * Unified toggle-to-close transition for top-level menu buttons:
+ * - While a non-dismissible modal prompt is open (`blocked`), leave menu state untouched.
+ * - If `target` is currently open or is the root of the active sub-sheet trail, close the menu.
+ * - Otherwise switch directly to `{ menu: target, trail: [] }`.
+ */
+export function toggleMenuNav<M extends string>(
+  nav: MenuNavState<M>,
+  target: M,
+  blocked = false,
+): MenuNavState<M> {
+  if (blocked) return nav;
+  if (nav.menu === target || nav.trail[0] === target) {
+    return { menu: null, trail: [] };
+  }
+  return { menu: target, trail: [] };
+}
+
+/** Whether `target` is the currently open sheet or the root menu that opened the current sub-sheet. */
+export function isMenuNavActive<M extends string>(nav: MenuNavState<M>, target: M): boolean {
+  return nav.menu === target || nav.trail[0] === target;
+}
+
+/** Root top-level menu for the active navigation stack (`trail[0] ?? menu`). */
+export function activeMenuRootOf<M extends string>(nav: MenuNavState<M>): M | null {
+  return nav.trail[0] ?? nav.menu;
+}
+
+/** Toolbar action ids already pinned on the iPhone Duo AMOLED system rail (omitted from bottom bar). */
+export const DUO_RAIL_DEDUPED_IDS: ReadonlySet<string> = new Set(['view']);
 
 /** Every action with its current state, keyed by id. */
 export function buildSessionActions(c: SessionActionContext): SessionActions {
@@ -143,19 +182,33 @@ export function buildSessionActions(c: SessionActionContext): SessionActions {
         ? { name: c.pasteHint }
         : { name: t.pasteLongPress(c.pasteHint), onLongPress: c.onTypeClipboard },
     ),
-    view: a('view', <IconView />, c.onView, { name: t.viewLabel, opensSheet: true }),
+    view: a('view', <IconView />, c.onView, {
+      name: t.viewLabel,
+      opensSheet: true,
+      pressed: c.activeMenu === 'view',
+    }),
     'zoom-reset': a('zoom-reset', <IconZoomReset />, c.onZoomReset),
     'zoom-in': a('zoom-in', <IconZoomIn />, () => c.onZoom(1.25)),
     'zoom-out': a('zoom-out', <IconZoomOut />, () => c.onZoom(0.8)),
-    combos: a('combos', <IconCombo />, c.onCombos, { opensSheet: true }),
-    'key-sets': a('key-sets', <IconKeySets />, c.onKeySets, { opensSheet: true }),
+    combos: a('combos', <IconCombo />, c.onCombos, {
+      opensSheet: true,
+      pressed: c.activeMenu === 'combos',
+    }),
+    'key-sets': a('key-sets', <IconKeySets />, c.onKeySets, {
+      opensSheet: true,
+      pressed: c.activeMenu === 'keypicker' || c.activeMenu === 'keysets',
+    }),
     'ctrl-alt-del': a('ctrl-alt-del', <IconShield />, c.onCtrlAltDel, {
       available: c.showCtrlAltDel,
     }),
     'type-clipboard': a('type-clipboard', <IconPaste />, c.onTypeClipboard),
-    clipboard: a('clipboard', <IconClipboard />, c.onClipboard, { opensSheet: true }),
+    clipboard: a('clipboard', <IconClipboard />, c.onClipboard, {
+      opensSheet: true,
+      pressed: c.activeMenu === 'clipboard',
+    }),
     files: a('files', <IconFolder />, c.onFiles, {
       opensSheet: true,
+      pressed: c.activeMenu === 'files',
       ...(c.runningTransfers > 0 ? { badge: c.runningTransfers } : {}),
     }),
     sound: a('sound', <IconVolume muted={c.audioMuted} />, c.onToggleAudio, {
@@ -171,8 +224,14 @@ export function buildSessionActions(c: SessionActionContext): SessionActions {
     'view-only': a('view-only', <IconEye off={false} />, c.onToggleViewOnly, {
       pressed: c.viewOnly,
     }),
-    options: a('options', <IconSliders />, c.onOptions, { opensSheet: true }),
-    info: a('info', <IconInfo />, c.onInfo, { opensSheet: true }),
+    options: a('options', <IconSliders />, c.onOptions, {
+      opensSheet: true,
+      pressed: c.activeMenu === 'input',
+    }),
+    info: a('info', <IconInfo />, c.onInfo, {
+      opensSheet: true,
+      pressed: c.activeMenu === 'info',
+    }),
     back: a('back', <IconBack />, c.onMinimize, { available: c.canMinimize }),
     disconnect: a('disconnect', <IconPower />, c.onDisconnect, { danger: true }),
   };

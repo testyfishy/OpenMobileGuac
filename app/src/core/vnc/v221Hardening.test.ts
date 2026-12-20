@@ -178,6 +178,7 @@ describe('v2.2.1 VeNCrypt (19) TLS Upgrade, Fence, DesktopName & UTF-8 ExtendedC
       openTcp: async (opts) => {
         activeId = opts.id;
         openCalls.push({ tlsUpgradeCapable: opts.tlsUpgradeCapable });
+        return undefined;
       },
       sendTcp: async () => undefined,
       ackTcp: async () => undefined,

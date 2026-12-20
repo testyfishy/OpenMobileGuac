@@ -542,6 +542,8 @@ export class SessionController {
   private passwordMode = false;
   private lastPublishedEchoText = '';
   private displayAdapter: SafeDisplayAdapter | null = null;
+  private offscreenOverlayCanvas: HTMLCanvasElement | null = null;
+  private lastOffscreenSnapshotUrl: string | null = null;
   private pendingSyncAck: (() => void) | null = null;
   private syncAckTimer: ReturnType<typeof setTimeout> | null = null;
   private orientationTimer: ReturnType<typeof setTimeout> | null = null;
@@ -745,6 +747,7 @@ export class SessionController {
     for (const c of this.surfaceCleanups.splice(0)) c();
     this.surface = null;
     this.frozenSnapshotUrl = null;
+    this.lastOffscreenSnapshotUrl = null;
     this.dictationPreview = '';
     this.els = null;
     this.infoTunnel = null;
@@ -775,6 +778,11 @@ export class SessionController {
     if (this.active || this.disposed) return null;
     const snap = this.captureSnapshotUrl(THUMBNAIL_MAX_WIDTH, 0.65);
     if (snap) this.frozenSnapshotUrl = snap;
+    // Opt-10: release worker OffscreenCanvas VRAM & detach overlay before zeroing fallback canvases.
+    if (this.tunnel instanceof DirectVncTunnel && this.tunnel.isOffscreenActive()) {
+      this.tunnel.releaseOffscreenCanvas();
+    }
+    this.removeOffscreenOverlay();
     if (this.els?.displayHost) releaseCanvasElements(this.els.displayHost);
     this.hibernated = true;
     this.publish();
@@ -786,6 +794,16 @@ export class SessionController {
     if (!this.hibernated) return;
     this.hibernated = false;
     if (!this.disposed && this.machine.phase.kind === 'connected') {
+      if (
+        this.tunnel instanceof DirectVncTunnel &&
+        this.client &&
+        this.mountOffscreenOverlay(this.tunnel, this.client.getDisplay())
+      ) {
+        this.tunnel.requestFullRefresh();
+        this.frozenSnapshotUrl = null;
+        this.publish();
+        return;
+      }
       this.quietUntil = Date.now() + QUIET_RECONNECT_MS;
       this.reconnect('Restoring live canvas after hibernation');
     } else {
@@ -998,6 +1016,7 @@ export class SessionController {
   disconnect(): void {
     if (this.machine.phase.kind === 'connected') this.captureThumbnail();
     this.frozenSnapshotUrl = null;
+    this.lastOffscreenSnapshotUrl = null;
     this.dictationPreview = '';
     if (this.dictationBurstTimer) clearTimeout(this.dictationBurstTimer);
     this.dictationBurstTimer = null;
@@ -1351,7 +1370,11 @@ export class SessionController {
     display.scale(1);
     // Pillar 1 & 2 & 3: resource-safe decode wrapper (VideoFrame/ImageDecoder/ImageBitmap
     // close + deadlock immunity), localized damage tracking, and SyncGovernor ACK pacing.
-    if (tunnel instanceof DirectVncTunnel) tunnel.attachDisplaySink(null);
+    if (tunnel instanceof DirectVncTunnel) {
+      tunnel.attachDisplaySink(null);
+      tunnel.attachOffscreenCanvas(null);
+    }
+    this.removeOffscreenOverlay();
     this.displayAdapter?.dispose();
     this.displayAdapter = new SafeDisplayAdapter(display as unknown as DisplayLike, {
       earlySyncPipeline: true,
@@ -1438,7 +1461,11 @@ export class SessionController {
         onRttSample: (rttMs) => {
           if (live()) this.governor.onRttSample(rttMs);
         },
+        recordDamage: (rects) => {
+          if (live()) adapter.recordExternalDamage(rects);
+        },
       });
+      this.mountOffscreenOverlay(tunnel, display);
     }
     this.startGovernorWatchdog(live);
     // Frame statistics computed by the library from `sync` timing (Display.js
@@ -1462,7 +1489,20 @@ export class SessionController {
       display.getCursorLayer().getElement().style.visibility = 'hidden';
     }
     display.onresize = (w, h) => {
-      if (live()) this.onRemoteResize({ width: w, height: h });
+      if (!live()) return;
+      if (
+        this.tunnel instanceof DirectVncTunnel &&
+        this.tunnel.isOffscreenActive() &&
+        this.offscreenOverlayCanvas !== null
+      ) {
+        // Opt-10 (P2 #13): keep unused layer-0 fallback canvas zeroed to avoid double GPU VRAM.
+        const fallbackCanvas = display.getDefaultLayer().getCanvas();
+        if (fallbackCanvas.width > 0 || fallbackCanvas.height > 0) {
+          fallbackCanvas.width = 0;
+          fallbackCanvas.height = 0;
+        }
+      }
+      this.onRemoteResize({ width: w, height: h });
     };
     display.oncursor = (canvas, x, y) => {
       if (!live()) return;
@@ -1522,7 +1562,11 @@ export class SessionController {
     client.onleave = null;
     this.mic.stop();
     this.setViewers(null);
-    if (tunnel instanceof DirectVncTunnel) tunnel.attachDisplaySink(null);
+    if (tunnel instanceof DirectVncTunnel) {
+      tunnel.attachDisplaySink(null);
+      tunnel.attachOffscreenCanvas(null);
+    }
+    this.removeOffscreenOverlay();
     this.displayAdapter?.dispose();
     this.displayAdapter = null;
     this.clearSyncAckTimer();
@@ -1707,10 +1751,87 @@ export class SessionController {
     this.idleThumbIsIdle = false;
   }
 
+  private mountOffscreenOverlay(
+    tunnel: DirectVncTunnel,
+    display: ReturnType<GuacClient['getDisplay']>,
+  ): boolean {
+    if (
+      !getV2Flags().offscreenWorkerCanvas ||
+      this.settings.pictureInPicture ||
+      typeof HTMLCanvasElement === 'undefined' ||
+      typeof HTMLCanvasElement.prototype.transferControlToOffscreen !== 'function'
+    ) {
+      return false;
+    }
+    this.removeOffscreenOverlay();
+    const layer = display.getDefaultLayer();
+    const layerEl = layer.getElement();
+    const overlay = document.createElement('canvas');
+    overlay.dataset['omgOffscreen'] = '1';
+    overlay.style.position = 'absolute';
+    overlay.style.left = '0px';
+    overlay.style.top = '0px';
+    overlay.style.width = '100%';
+    overlay.style.height = '100%';
+    overlay.style.pointerEvents = 'none';
+    try {
+      const offscreen = overlay.transferControlToOffscreen();
+      layerEl.appendChild(overlay);
+      this.offscreenOverlayCanvas = overlay;
+      const accepted = tunnel.attachOffscreenCanvas(
+        offscreen,
+        display.getWidth(),
+        display.getHeight(),
+        () => {
+          if (this.offscreenOverlayCanvas === overlay) {
+            this.removeOffscreenOverlay();
+            // Restore fallback layer-0 canvas backing dimensions so SafeDisplayAdapter paints visibly.
+            const fallbackCanvas = layer.getCanvas();
+            const fbW = display.getWidth();
+            const fbH = display.getHeight();
+            if (fbW > 0 && fbH > 0) {
+              fallbackCanvas.width = fbW;
+              fallbackCanvas.height = fbH;
+            }
+          }
+        },
+        () => {
+          // Worker confirmed 2D OffscreenCanvas context: zero unused layer-0 canvas to halve GPU VRAM.
+          if (this.offscreenOverlayCanvas === overlay) {
+            const fallbackCanvas = layer.getCanvas();
+            if (fallbackCanvas.width > 0 || fallbackCanvas.height > 0) {
+              fallbackCanvas.width = 0;
+              fallbackCanvas.height = 0;
+            }
+          }
+        },
+      );
+      if (!accepted) {
+        this.removeOffscreenOverlay();
+        return false;
+      }
+      return true;
+    } catch {
+      overlay.remove();
+      return false;
+    }
+  }
+
+  private removeOffscreenOverlay(): void {
+    const overlay = this.offscreenOverlayCanvas;
+    this.offscreenOverlayCanvas = null;
+    if (overlay) {
+      overlay.remove();
+    }
+  }
+
   /** Fast-path JPEG snapshot using `default_layer.getCanvas()` when no child layers exist. */
   private captureSnapshotUrl(maxWidth: number, quality: number): string | null {
     const client = this.client;
     if (!client) return null;
+    if (this.tunnel instanceof DirectVncTunnel && this.tunnel.isOffscreenActive()) {
+      return this.lastOffscreenSnapshotUrl;
+    }
     let src: HTMLCanvasElement | null = null;
     let out: HTMLCanvasElement | null = null;
     let disposable = false;
@@ -1750,6 +1871,15 @@ export class SessionController {
     const cb = this.opts?.onThumbnail;
     if (!cb || !this.client) return;
     this.lastThumbAt = Date.now();
+    if (this.tunnel instanceof DirectVncTunnel && this.tunnel.isOffscreenActive()) {
+      void this.tunnel.captureSnapshot(THUMBNAIL_MAX_WIDTH).then((url) => {
+        if (!this.disposed && url && url.startsWith('data:image/jpeg')) {
+          this.lastOffscreenSnapshotUrl = url;
+          cb(url);
+        }
+      });
+      return;
+    }
     if (getV2Flags().zeroThrashHotPath) {
       this.captureThumbnailAsync(cb);
       return;

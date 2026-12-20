@@ -673,6 +673,27 @@
     align-items: center;
   }
 
+  /* Keep dismissible menu sheets clear of docked top/bottom toolbars on wide layouts so
+     every visible toolbar button remains immediately tappable to toggle/switch menus cleanly. */
+  .omg-session[data-toolbar='dock-bottom'][data-keyboard='closed']
+    .omg-sheet-layer:not(.omg-sheet-layer--card):not(:has(> .omg-sheet--prompt)) {
+    bottom: max(var(--_kb), var(--omg-dock-bottom, 0px));
+  }
+
+  .omg-session[data-toolbar='dock-top']
+    .omg-sheet-layer:not(.omg-sheet-layer--card):not(:has(> .omg-sheet--prompt)) {
+    top: var(--omg-dock-top, 0px);
+  }
+
+  .omg-session[data-toolbar='dock-bottom'][data-keyboard='closed']
+    .omg-sheet-layer:not(.omg-sheet-layer--card):not(:has(> .omg-sheet--prompt))
+    > .omg-sheet,
+  .omg-session[data-toolbar='dock-top']
+    .omg-sheet-layer:not(.omg-sheet-layer--card):not(:has(> .omg-sheet--prompt))
+    > .omg-sheet {
+    max-height: min(92%, 640px);
+  }
+
   .omg-sheet {
     border-bottom: 1px solid var(--_border);
     border-radius: calc(var(--_radius) + 6px);
@@ -2631,22 +2652,45 @@
 
 .omg-keybar--tablet-deck .omg-keybar__pinned {
   align-self: stretch;
-  flex-direction: column;
-  justify-content: center;
+  display: flex;
+  align-items: stretch;
   gap: 6px;
   padding-left: 12px;
   border-left: 1px solid var(--_border);
 }
 
 .omg-keybar--tablet-deck .omg-key--set {
-  min-width: 118px;
-  max-width: 156px;
-  min-height: 46px;
-  padding: 4px 12px;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+  height: auto;
+  align-self: stretch;
+  min-height: 62px;
+  min-width: 88px;
+  max-width: 118px;
+  padding: 6px 8px;
 }
 
 .omg-keybar--tablet-deck .omg-key__set-name {
-  max-width: 116px;
+  display: block;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  max-width: none;
+  text-align: center;
+  line-height: 1.15;
+  overflow-wrap: break-word;
+  text-wrap: balance;
+}
+
+.omg-keybar--tablet-deck .omg-key--hide-kb,
+.omg-keybar--tablet-deck .omg-key--collapse {
+  flex: none;
+  min-width: 40px;
+  width: 40px;
+  padding: 4px;
+  align-self: stretch;
 }
 
 /* Compact vertical profile on shorter landscape tablets (e.g. iPad 11" / mini) or keyboard open. */
@@ -2660,28 +2704,25 @@
     gap: 5px;
   }
 
-  .omg-keybar--tablet-deck .omg-key {
+  .omg-keybar--tablet-deck
+    .omg-key:not(.omg-key--set):not(.omg-key--hide-kb):not(.omg-key--collapse) {
     min-height: 40px;
     min-width: 72px;
     font-size: 13px;
-  }
-
-  .omg-keybar--tablet-deck .omg-key--set {
-    min-width: 118px;
-    min-height: 40px;
   }
 }
 
 @media (min-width: 1200px) and (min-height: 900px) {
   /* iPad Air 13" / iPad Pro 13": uniform multi-row bottom deck in the reclaimed 4:3 space. */
-  .omg-keybar--tablet-deck .omg-key {
+  .omg-keybar--tablet-deck
+    .omg-key:not(.omg-key--set):not(.omg-key--hide-kb):not(.omg-key--collapse) {
     min-width: 92px;
     min-height: 48px;
   }
 
   .omg-keybar--tablet-deck .omg-key--set {
-    min-width: 124px;
-    max-width: 164px;
+    min-width: 96px;
+    max-width: 128px;
   }
 }
 
@@ -2828,16 +2869,33 @@
 }
 
 .omg-session[data-duo-posture='outer'] .omg-keybar--tablet-deck .omg-keybar__pinned {
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
   padding-left: 5px;
   gap: 4px;
 }
 
 .omg-session[data-duo-posture='outer'] .omg-keybar--tablet-deck .omg-key--set {
   flex: none;
+  flex-direction: row;
+  align-self: center;
   min-width: 36px;
   width: 36px;
   max-width: 36px;
+  height: 36px;
   min-height: 36px;
+  padding: 0;
+}
+
+.omg-session[data-duo-posture='outer'] .omg-keybar--tablet-deck .omg-key--hide-kb,
+.omg-session[data-duo-posture='outer'] .omg-keybar--tablet-deck .omg-key--collapse {
+  flex: none;
+  align-self: center;
+  min-width: 36px;
+  width: 36px;
+  height: 34px;
+  min-height: 34px;
   padding: 0;
 }
 
@@ -2952,14 +3010,24 @@
 }
 
 .omg-session[data-duo-posture='inner-portrait'] .omg-keybar--tablet-deck .omg-key--set {
-  min-width: 82px;
-  max-width: 108px;
-  min-height: 38px;
-  padding: 3px 8px;
+  min-width: 84px;
+  max-width: 114px;
+  min-height: 62px;
+  padding: 5px 6px;
 }
 
 .omg-session[data-duo-posture='inner-portrait'] .omg-keybar--tablet-deck .omg-key__set-name {
-  max-width: 72px;
+  max-width: none;
+  font-size: 11px;
+}
+
+.omg-session[data-duo-posture='inner-portrait'] .omg-keybar--tablet-deck .omg-key--hide-kb,
+.omg-session[data-duo-posture='inner-portrait'] .omg-keybar--tablet-deck .omg-key--collapse {
+  flex: none;
+  min-width: 38px;
+  width: 38px;
+  padding: 4px;
+  align-self: stretch;
 }
 
 .omg-session[data-duo-posture='inner-portrait'] .omg-toolbar--dock-bottom .omg-tool {
@@ -2969,13 +3037,14 @@
 }
 
 /* 3. iPhone Duo unfolded inner screen — Landscape (890-951 x 626-669 pt):
-   Full usable width remote desktop vertically centered above the ultra-compact 2-row
-   dual-thumb deck + slim toolbar (vertical centering naturally drops the top ~25-30 pt
-   below the curved OLED bezel without shrinking desktop width). */
+   Tier 2 expanded full-width remote desktop pinned flush above the ultra-compact 2-row
+   dual-thumb deck + slim toolbar (bottom alignment drops the top-left corner >31 pt below
+   the curved OLED bezel with zero corner clipping while reclaiming +26 pt horizontal width). */
 .omg-session[data-duo-posture='inner-landscape'] .omg-safe-probe {
-  padding-top: max(env(safe-area-inset-top, 0px), 8px);
-  padding-right: max(env(safe-area-inset-right, 0px), 8px);
-  padding-left: max(env(safe-area-inset-left, 0px), 8px);
+  padding-top: 0;
+  padding-right: 0;
+  padding-bottom: 6px;
+  padding-left: 0;
 }
 
 .omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck {
@@ -3025,14 +3094,24 @@
 }
 
 .omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck .omg-key--set {
-  min-width: 96px;
-  max-width: 128px;
-  min-height: 34px;
-  padding: 2px 9px;
+  min-width: 88px;
+  max-width: 118px;
+  min-height: 62px;
+  padding: 5px 8px;
 }
 
 .omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck .omg-key__set-name {
-  max-width: 92px;
+  max-width: none;
+  font-size: 11.5px;
+}
+
+.omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck .omg-key--hide-kb,
+.omg-session[data-duo-posture='inner-landscape'] .omg-keybar--tablet-deck .omg-key--collapse {
+  flex: none;
+  min-width: 40px;
+  width: 40px;
+  padding: 4px;
+  align-self: stretch;
 }
 
 .omg-session[data-duo-posture='inner-landscape'] .omg-toolbar--dock-bottom {
@@ -3068,7 +3147,7 @@
   padding-bottom: 4px;
 }
 
-.omg-session[data-keyboard='open'] .omg-keybar--tablet-deck .omg-key {
+.omg-session[data-keyboard='open'] .omg-keybar--tablet-deck .omg-key:not(.omg-key--set) {
   min-height: 34px;
 }
 
@@ -3077,15 +3156,23 @@
 /* Demarcate the entire OMG application proper strictly to the left (or right when rotated
    180 deg) of Apple's side interaction/status column so accidental touchpad touches never
    trigger from the system column, and zero safe-area width is double-counted. */
+.omg-session[data-duo-rail='right'] {
+  --omg-duo-rail-w: env(safe-area-inset-right, 0px);
+}
+
+.omg-session[data-duo-posture='inner-landscape'][data-duo-rail='right'] {
+  --omg-duo-rail-w: max(58px, calc(env(safe-area-inset-right, 0px) - 10px));
+}
+
 .omg-session[data-duo-rail='right'] .omg-stage,
 .omg-session[data-duo-rail='right'] .omg-trackpad,
 .omg-session[data-duo-rail='right'] .omg-dock,
 .omg-session[data-duo-rail='right'] .omg-sheet-layer,
 .omg-session[data-duo-rail='right'] .omg-toast-region {
-  right: env(safe-area-inset-right, 0px);
+  right: var(--omg-duo-rail-w);
 }
 
-.omg-session[data-duo-rail='right'] .omg-safe-probe {
+.omg-session[data-duo-rail='right']:not([data-duo-posture='inner-landscape']) .omg-safe-probe {
   padding-right: 8px;
 }
 
@@ -3108,15 +3195,23 @@
   left: 50%;
 }
 
+.omg-session[data-duo-rail='left'] {
+  --omg-duo-rail-w: env(safe-area-inset-left, 0px);
+}
+
+.omg-session[data-duo-posture='inner-landscape'][data-duo-rail='left'] {
+  --omg-duo-rail-w: max(58px, calc(env(safe-area-inset-left, 0px) - 10px));
+}
+
 .omg-session[data-duo-rail='left'] .omg-stage,
 .omg-session[data-duo-rail='left'] .omg-trackpad,
 .omg-session[data-duo-rail='left'] .omg-dock,
 .omg-session[data-duo-rail='left'] .omg-sheet-layer,
 .omg-session[data-duo-rail='left'] .omg-toast-region {
-  left: env(safe-area-inset-left, 0px);
+  left: var(--omg-duo-rail-w);
 }
 
-.omg-session[data-duo-rail='left'] .omg-safe-probe {
+.omg-session[data-duo-rail='left']:not([data-duo-posture='inner-landscape']) .omg-safe-probe {
   padding-left: 8px;
 }
 
@@ -3148,13 +3243,13 @@
 
 .omg-duo-rail--right {
   right: 0;
-  width: env(safe-area-inset-right, 0px);
+  width: var(--omg-duo-rail-w, env(safe-area-inset-right, 0px));
   border-left: 1px solid color-mix(in srgb, var(--_border) 85%, rgba(255, 255, 255, 0.16));
 }
 
 .omg-duo-rail--left {
   left: 0;
-  width: env(safe-area-inset-left, 0px);
+  width: var(--omg-duo-rail-w, env(safe-area-inset-left, 0px));
   border-right: 1px solid color-mix(in srgb, var(--_border) 85%, rgba(255, 255, 255, 0.16));
 }
 
@@ -3178,6 +3273,18 @@
   border: 1px solid rgba(255, 255, 255, 0.11);
   color: rgba(255, 255, 255, 0.88);
   box-shadow: none;
+}
+
+.omg-duo-rail__btn[data-active='true'] {
+  background: color-mix(in srgb, var(--_accent) 24%, rgba(255, 255, 255, 0.08));
+  border-color: var(--_accent);
+  color: var(--_accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--_accent) 40%, transparent);
+}
+
+.omg-duo-rail__btn[data-active='true'] .omg-duo-rail__label {
+  color: #ffffff;
+  font-weight: 700;
 }
 
 .omg-duo-rail__btn svg {

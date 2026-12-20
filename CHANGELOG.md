@@ -11,6 +11,29 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-19
+
+### Added (VNC Engine v2.4 — A/B Proven Speedups)
+
+- **Zero-Base64 Direct-to-Worker Native Loopback Binary WebSocket (`Opt-9`, `67.3×` faster wire-to-worker transport, `-25.5%` bridge bytes):**
+  - Native ephemeral `127.0.0.1` RFC 6455 binary WebSocket proxy in Swift (`PinnedTlsPlugin.swift` raw TCP `NWListener`) and Kotlin (`PinnedTlsPlugin.kt` `ServerSocket`) secured by single-use 256-bit constant-time `Sec-WebSocket-Protocol` tokens (`omg.<token>`) with `16 MiB` frame caps, full `VeNCrypt` STARTTLS compatibility, and automatic fallback to the Capacitor bridge on timeout.
+  - `rfbWorker.ts` connects directly to native TCP with `binaryType = 'arraybuffer'`, bypassing Base64 encoding, JSON bridge crossings, and main-thread wakeups for Direct LAN VNC I/O.
+- **`OffscreenCanvas` Direct Worker Painting (`Opt-10`, `720 → 0` main-thread pixel blits, `-99.9%` main-thread paint CPU):**
+  - Transfers a dedicated Direct VNC `<canvas>` (`{ alpha: false }`) directly to `rfbWorker.ts` so `Raw`, `Fill`, `CopyRect`, `ZRLE`, and `TightJPEG` frames paint straight to the GPU compositor off the main thread while forwarding compact damage rects (`smartDamageFollow` / `PredictiveEcho`), zeroing duplicate layer-0 VRAM, releasing GPU backing store on background hibernation, and preserving full iOS PiP and fallback compatibility.
+- **Flat-Buffer 10-Bit Fast `ZlibInflater` (`Opt-11`, `2.46×`–`4.42×` faster inflate, up to `1,477 MB/s`, zero CSP relaxation):**
+  - Replaces dual-write circular-window byte loops with a single flat 32 KiB-prefixed buffer, packed 10-bit primary Huffman lookup tables, inlined register-promoted bit/symbol decoding, `Uint8Array.fill` RLE (`distance === 1`), and native `copyWithin` LZ77 runs — verified 100% bit-exact against `node:zlib` and hardened against crafted malformed Huffman symbols.
+- **Reproducible v2.4 A/B Benchmark Suite (`npm run bench:v24`):** 15-round interleaved ABBA timing across `Opt-9`, `Opt-10`, `Opt-11` (3 `node:zlib` VNC workloads), and composite v2.3 vs v2.4 Direct VNC pipeline (`1.45×` composite speedup, `-30.9%` CPU).
+
+### Improved (iPhone Duo Tier 2 Layout & Unified Menu Toggles)
+
+- **Tier 2 iPhone Duo Inner-Landscape Expansion (`+26 pt` width / `+5.8%` display area, zero corner clip):**
+  - Reclaimed `16 pt` of horizontal stage dead space (`padding-left/right: 0`) plus `10 pt` from the empty black gutter inside the AMOLED right rail (`--omg-duo-rail-w`), paired with new `AlignY = 'bottom'` framing (`6 pt` above the key deck) so the top-left corner clears the curved OLED bezel by `>31 pt`.
+- **Unified Toggle-to-Close Across All Menu & Sheet Buttons:**
+  - Tapping any open menu button (Duo right rail `View` / `More`, bottom/top/side toolbar menu actions, or key-set picker) now closes the open menu or nested sub-menu stack cleanly, highlights the active button (`aria-pressed` / `data-active`), and respects non-dismissible credential/file prompts.
+- **Zero-Redundancy Duo Bottom Bar & Tall Word-Wrapped Key-Set Switcher:**
+  - Automatically hides redundant `View` and `More` buttons from the bottom toolbar whenever the Duo AMOLED system rail is active.
+  - Expanded the 2-row tablet/Duo deck key-set button (`Editing / navigation`, etc.) to span the full 2-row height with clean stacked 2-line word wrapping and zero `...` ellipsis truncation.
+
 ## [2.3.0] - 2026-12-19
 
 ### Added (Direct VNC Pro Engine & LAN Tooling)
@@ -387,6 +410,12 @@ First public version.
   planned, but release signing has not run yet, so none is attached to the release.)
 - iOS builds uploaded to TestFlight from `main` by the public workflow.
 
+[2.4.0]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v2.4.0
+[2.3.0]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v2.3.0
+[2.2.1]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v2.2.1
+[2.2.0]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v2.2.0
+[2.1.0]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v2.1.0
+[2.0.0]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v2.0.0
 [1.2.1]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v1.2.1
 [1.1.1]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v1.1.1
 [1.1.0]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v1.1.0

@@ -62,10 +62,12 @@ Full list with the status of each feature: [docs/FEATURES.md](docs/FEATURES.md).
 Comparison with the Guacamole 1.6.0 web client: [docs/GUACAMOLE-PARITY.md](docs/GUACAMOLE-PARITY.md).
 
 - **Direct Native VNC (RFB 3.8 — bypassing `guacd`):** connect directly via native `TCP_NODELAY`
-  sockets (`vnc://host:5900`) or WebSockets (`ws://`) with an **off-main-thread RFB Web Worker**
-  (`Tight` / `TightJPEG` with dynamic mid-session quality adaptation, `ZRLE`, `CopyRect`,
-  `ContinuousUpdates`, `RichCursor` 0 ms local hardware cursor), `VeNCrypt` STARTTLS, macOS
-  Screen Sharing `ARD` auth, `QEMU Extended Key Event` hardware scancodes, UTF-8
+  sockets (`vnc://host:5900`) or WebSockets (`ws://`) with a **Zero-Base64 loopback binary stream
+  straight into the off-main-thread RFB Web Worker**, **`OffscreenCanvas` direct GPU worker
+  painting** (zero main-thread pixel blits), a **flat-buffer 10-bit `ZlibInflater`** (`2.5×–4.4×`
+  faster inflate), `Tight` / `TightJPEG` with dynamic mid-session quality adaptation, `ZRLE`,
+  `CopyRect`, `ContinuousUpdates`, `RichCursor` 0 ms local hardware cursor, `VeNCrypt` STARTTLS,
+  macOS Screen Sharing `ARD` auth, `QEMU Extended Key Event` hardware scancodes, UTF-8
   `ExtendedClipboard`, native Bonjour/mDNS LAN auto-discovery (`_rfb._tcp`), Wake-on-LAN,
   Keychain/Keystore 1-tap connect, and live last-frame thumbnails.
 - **VNC Streaming Engine v2 (Guacamole & Direct VNC):** zero-regex `FastWebSocketTunnel`,
@@ -73,9 +75,11 @@ Comparison with the Guacamole 1.6.0 web client: [docs/GUACAMOLE-PARITY.md](docs/
   `{ alpha: false }` primary framebuffer, native TLS bridge micro-batching, 1-tap
   **Speed / Quality** toggle, and an optional **Live Latency & FPS Telemetry HUD**.
 - **Tailored device layouts:** iPad Air 13" / 11" multi-layered bottom key deck with Magic
-  Keyboard `Cmd → Ctrl` auto-remap and floating-keyboard / Split View isolation; iPhone Duo
-  dual-display UI (outer cover screen thumb trackpad + 2-row deck, unfolded inner landscape
-  framing, demarcated `#000000` AMOLED system rail); and automatic per-device default profiles.
+  Keyboard `Cmd → Ctrl` auto-remap, tall word-wrapped key-set switcher, and floating-keyboard /
+  Split View isolation; iPhone Duo dual-display UI (outer cover screen thumb trackpad + 2-row
+  deck, unfolded inner landscape edge-to-edge Tier 2 framing, demarcated `#000000` AMOLED system
+  rail with toggle-to-close menus & zero bottom-bar redundancy); and automatic per-device default
+  profiles.
 - Servers: several Guacamole profiles, passwords and tokens in the iOS Keychain / Android Keystore,
   TOTP (optionally with a stored secret), self-signed HTTPS by trusting a certificate
   fingerprint, plain-`http` warning, silent re-login, biometric app lock, backup and

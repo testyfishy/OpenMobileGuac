@@ -362,6 +362,61 @@ describe('Viewport coordinate mapping', () => {
     expect(centered.offsetY).toBeGreaterThan(24);
   });
 
+  it('pins shorter content to the bottom of the free layout area when alignY is bottom without regressing zoom or pan bounds', () => {
+    // iPhone Duo inner-landscape: 820px usable width x 626px height, 134px bottom deck+breather.
+    const duo = createViewport({
+      remote: { width: 1920, height: 1080 },
+      screen: { width: 820, height: 626 },
+      insets: { top: 0, right: 0, bottom: 134, left: 0 },
+      alignY: 'bottom',
+      mode: 'fit-screen',
+      pixelRatio: 3,
+    });
+    const scale = 820 / 1920;
+    const contentH = 1080 * scale;
+    const freeH = 626 - 134;
+    expect(scaleOf(duo)).toBeCloseTo(scale, 6);
+    expect(duo.offsetX).toBe(0);
+    // Pinned flush to the bottom of the free area -> top clears curved top glass bezel by >30 pt.
+    expect(duo.offsetY).toBeCloseTo(freeH - contentH, 6);
+    expect(duo.offsetY).toBeGreaterThan(30);
+    expect(duo.offsetY + contentH).toBeCloseTo(freeH, 6);
+
+    // Switching alignY between top, center, and bottom re-clamps cleanly without changing zoom.
+    const top = setAlignY(duo, 'top');
+    expect(top.offsetY).toBe(0);
+    expect(top.zoom).toBe(1);
+    const center = setAlignY(duo, 'center');
+    expect(center.offsetY).toBeCloseTo((freeH - contentH) / 2, 6);
+    const backBottom = setAlignY(center, 'bottom');
+    expect(backBottom.offsetY).toBeCloseTo(freeH - contentH, 6);
+
+    // Non-zero top inset is respected cleanly (`freeTop + freeHeight - contentHeight`).
+    const withTop = createViewport({
+      remote: { width: 1920, height: 1080 },
+      screen: { width: 820, height: 626 },
+      insets: { top: 10, right: 0, bottom: 134, left: 0 },
+      alignY: 'bottom',
+      mode: 'fit-screen',
+    });
+    expect(withTop.offsetY).toBeCloseTo(10 + (626 - 10 - 134) - contentH, 6);
+
+    // Zooming in beyond the free height unlocks normal pan bounds [min = freeBottom - h, max = freeTop].
+    const zoomed = zoomAt(duo, 2, { x: 410, y: 246 });
+    const bounds = offsetBounds(zoomed);
+    expect(bounds.y.max).toBe(0);
+    expect(bounds.y.min).toBeCloseTo(freeH - contentH * 2, 5);
+    const pannedTop = panBy(zoomed, 0, 10_000);
+    expect(pannedTop.offsetY).toBe(0);
+    const pannedBottom = panBy(zoomed, 0, -10_000);
+    expect(pannedBottom.offsetY).toBeCloseTo(freeH - contentH * 2, 5);
+
+    // Resetting returns to bottom-pinned framing.
+    const reset = resetToMode(pannedTop);
+    expect(reset.zoom).toBe(1);
+    expect(reset.offsetY).toBeCloseTo(freeH - contentH, 6);
+  });
+
   it('scales the entire desktop cleanly above the soft keyboard when fitAboveKeyboard is enabled (iPad)', () => {
     // iPad Air 13" landscape (1366×1024), 24px status bar, 174px bottom deck closed.
     const closed = createViewport({

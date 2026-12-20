@@ -24,8 +24,14 @@ export interface ToolbarProps {
   /** The user's row (`toolbarItems`), null = built-in. */
   readonly items: readonly string[] | null;
   readonly onOpenMore: () => void;
+  /** Whether the More sheet (or one of its sub-sheets) is currently open. */
+  readonly moreActive?: boolean;
   /** Small count on the More button (running transfers). */
   readonly moreBadge?: number;
+  /** Omit the trailing More button (e.g. when the Duo system rail provides More). */
+  readonly hideMore?: boolean;
+  /** Action ids omitted from the toolbar row (e.g. View when shown on the Duo system rail). */
+  readonly hiddenIds?: ReadonlySet<string> | undefined;
   /** Interaction anywhere in the toolbar (resets the auto-hide timer). */
   readonly onActivity: () => void;
 }
@@ -54,7 +60,11 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
   ) {
     ids.splice(ids.indexOf('pointer') + 1, 0, 'zoom-in', 'zoom-out');
   }
-  const row = ids.map((id) => actions[id]).filter((a) => a.available);
+  const hidden = props.hiddenIds;
+  const row = ids
+    .filter((id) => !hidden?.has(id))
+    .map((id) => actions[id])
+    .filter((a) => a.available);
 
   if (floating && !expanded) {
     return (
@@ -92,20 +102,25 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
           <ToolButton key={a.id} action={a} />
         ))}
       </div>
-      <ChromeButton
-        className="omg-tool omg-tool--more"
-        aria-label={badge > 0 ? t.moreActionsRunning(badge) : t.moreActions}
-        aria-haspopup="dialog"
-        onClick={props.onOpenMore}
-      >
-        <IconMore />
-        <span className="omg-tool__label">{t.more}</span>
-        {badge > 0 && (
-          <span className="omg-tool__badge" aria-hidden="true">
-            {badge}
-          </span>
-        )}
-      </ChromeButton>
+      {!props.hideMore && (
+        <ChromeButton
+          className={
+            props.moreActive ? 'omg-tool omg-tool--more omg-tool--on' : 'omg-tool omg-tool--more'
+          }
+          aria-label={badge > 0 ? t.moreActionsRunning(badge) : t.moreActions}
+          aria-pressed={props.moreActive ?? false}
+          aria-haspopup="dialog"
+          onClick={props.onOpenMore}
+        >
+          <IconMore />
+          <span className="omg-tool__label">{t.more}</span>
+          {badge > 0 && (
+            <span className="omg-tool__badge" aria-hidden="true">
+              {badge}
+            </span>
+          )}
+        </ChromeButton>
+      )}
       {floating && (
         <ChromeButton
           className="omg-tool omg-tool--collapse"

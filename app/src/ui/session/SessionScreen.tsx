@@ -84,7 +84,14 @@ import {
   type SessionLogLevel,
 } from './SessionController.ts';
 import { sessionStrings } from './sessionStrings.ts';
-import type { SessionActionContext } from './sessionActions.tsx';
+import {
+  DUO_RAIL_DEDUPED_IDS,
+  activeMenuRootOf,
+  isMenuNavActive,
+  toggleMenuNav,
+  type MenuNavState,
+  type SessionActionContext,
+} from './sessionActions.tsx';
 import { normalizeSessionSettings, type SessionSettings } from './settings.ts';
 import { isSignInFailure } from './status.ts';
 import { TextInputBar } from './TextInputBar.tsx';
@@ -242,8 +249,10 @@ const MAX_TYPED_CHARS = 4000;
 const TOOLBAR_AUTOHIDE_MS = 5000;
 /** Protocols rendered by guacd's terminal emulator. */
 const TERMINAL_PROTOCOLS = new Set(['ssh', 'telnet', 'kubernetes']);
+/** Bottom breather above the key deck divider on iPhone Duo inner-landscape (matches `.omg-safe-probe`). */
+const DUO_INNER_LANDSCAPE_BOTTOM_BREATHER_PX = 6;
 
-type Menu =
+type MenuId =
   | 'view'
   | 'combos'
   | 'keysets'
@@ -255,8 +264,9 @@ type Menu =
   | 'files'
   | 'clipboard'
   | 'info'
-  | 'share'
-  | null;
+  | 'share';
+
+type Menu = MenuId | null;
 
 /**
  * The window size now. The window, not `screen.*`: on a foldable the app moves between the
@@ -705,6 +715,9 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   // While the sign-in prompt is open its own field has the keyboard: the key bar and the
   // text bar (which would ride above the keyboard, under the prompt) stay away.
   const promptOpen = snap.credentials !== null;
+  // Non-dismissible modal prompts (sign-in credentials or incoming file consent) block menu toggles
+  // so Duo rail / toolbar taps cannot open a sheet behind the prompt.
+  const modalPromptOpen = promptOpen || transferSnap.prompts.length > 0;
   const textBarVisible = settings.textInputBar && (split || !promptOpen);
 
   // ---- Toolbar style: floating over the desktop, or docked (space reserved at an edge)
@@ -737,18 +750,31 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const dockBottom = toolbarStyle === 'dock-bottom';
   const tabletDeckShown = tabletRails && keyBarVisible && active;
   const dockDeckShown = (tabletRails || duoOuter) && keyBarVisible && active;
-  // Anchor flush to top on wide rectangular tablets (iPad 11"/13") and non-split Duo outer,
-  // while centering vertically on iPhone Duo's curved-corner internal screen so the desktop
-  // clears the top bezel curvature cleanly above the 2-row control deck. Scale cleanly above
-  // docked soft keyboards on tablets + Duo.
+  // Anchor flush to top on wide rectangular tablets (iPad 11"/13") and non-split Duo outer;
+  // pin flush to bottom (with a 6px breather above the key deck) on Duo inner-landscape so
+  // the expanded 16:9 desktop drops its top-left corner >31 pt clear of the curved OLED bezel;
+  // center vertically everywhere else. Scale cleanly above docked soft keyboards on tablets + Duo.
   useEffect(() => {
     controller.setDisplayAlignY(
-      (tabletRails && !duoInner) || (duoOuter && !split) ? 'top' : 'center',
+      duoPosture === 'inner-landscape'
+        ? 'bottom'
+        : (tabletRails && !duoInner) || (duoOuter && !split)
+          ? 'top'
+          : 'center',
     );
     controller.setFitAboveKeyboard(
       (!phone || duoOuter) && !split && settings.tabletKeyboardLayout === 'fit',
     );
-  }, [controller, tabletRails, duoInner, duoOuter, phone, split, settings.tabletKeyboardLayout]);
+  }, [
+    controller,
+    duoPosture,
+    tabletRails,
+    duoInner,
+    duoOuter,
+    phone,
+    split,
+    settings.tabletKeyboardLayout,
+  ]);
   // Re-read `.omg-safe-probe` whenever Duo posture or system rail changes so updated insets
   // apply immediately even without a window resize event.
   useEffect(() => {
@@ -870,8 +896,15 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const totalReserve = useMemo(() => addEdges(reserve, colReserve), [reserve, colReserve]);
   useEffect(() => {
     // Split layout: the stage ends above the trackpad, so a bottom dock covers only that.
-    controller.setReservedInsets(split ? { ...totalReserve, bottom: 0 } : totalReserve);
-  }, [controller, totalReserve, split]);
+    // Duo inner-landscape: add a 6px bottom breather above the key deck divider so the remote
+    // taskbar stays crisply separated when the desktop is bottom-aligned.
+    const next = split
+      ? { ...totalReserve, bottom: 0 }
+      : duoPosture === 'inner-landscape' && totalReserve.bottom > 0
+        ? { ...totalReserve, bottom: totalReserve.bottom + DUO_INNER_LANDSCAPE_BOTTOM_BREATHER_PX }
+        : totalReserve;
+    controller.setReservedInsets(next);
+  }, [controller, totalReserve, split, duoPosture]);
 
   // ---- Key bar height: part of the keyboard inset (the view pans above it; no rescale).
   // Docked at the bottom, the whole dock (key bar + toolbar) rides above the keyboard —
@@ -896,11 +929,12 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   // ---- Toolbar auto-hide
   const [toolbarExpanded, setToolbarExpanded] = useState(true);
   // The open sheet plus the sheets it was reached from, so a sub-sheet can go Back.
-  const [menuNav, setMenuNav] = useState<{ menu: Menu; trail: Menu[] }>({
+  const [menuNav, setMenuNav] = useState<MenuNavState<MenuId>>({
     menu: null,
     trail: [],
   });
-  const menu = menuNav.menu;
+  const menu: Menu = menuNav.menu;
+  const activeMenuRoot = activeMenuRootOf(menuNav);
   const setMenu = useCallback((next: Menu) => {
     setMenuNav((nav) => {
       if (next === null) return { menu: null, trail: [] };
@@ -911,6 +945,12 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       return { menu: next, trail: nav.menu === null ? [] : [...nav.trail, nav.menu] };
     });
   }, []);
+  const toggleMenu = useCallback(
+    (target: MenuId) => {
+      setMenuNav((nav) => toggleMenuNav(nav, target, modalPromptOpen));
+    },
+    [modalPromptOpen],
+  );
   const menuBack = useMemo(
     () =>
       menuNav.trail.length === 0
@@ -1224,6 +1264,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         : t.screen.pasteHint,
     pasteLongPress: settings.pasteLongPress,
     runningTransfers,
+    activeMenu: activeMenuRoot,
     onTogglePointerMode: togglePointerMode,
     onToggleKeyboard: () => {
       // Synchronous on purpose (iOS raises the keyboard only inside the tap).
@@ -1239,26 +1280,26 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       setMenu(null);
       typeClipboard();
     },
-    onView: () => setMenu('view'),
+    onView: () => toggleMenu('view'),
     onZoomReset: () => {
       controller.resetZoom();
       showToast(t.toasts.zoomReset);
     },
     onZoom: (f) => controller.zoomBy(f),
-    onCombos: () => setMenu('combos'),
-    onKeySets: () => setMenu('keypicker'),
+    onCombos: () => toggleMenu('combos'),
+    onKeySets: () => toggleMenu('keypicker'),
     onCtrlAltDel: () => {
       runComboText('Ctrl+Alt+Del');
       showToast(t.toasts.sentCombo('Ctrl+Alt+Del'));
       setMenu(null);
     },
-    onClipboard: () => setMenu('clipboard'),
-    onFiles: () => setMenu('files'),
+    onClipboard: () => toggleMenu('clipboard'),
+    onFiles: () => toggleMenu('files'),
     onToggleAudio: toggleAudio,
     onToggleMic: toggleMic,
     onToggleViewOnly: toggleViewOnly,
-    onOptions: () => setMenu('input'),
-    onInfo: () => setMenu('info'),
+    onOptions: () => toggleMenu('input'),
+    onInfo: () => toggleMenu('info'),
     onMinimize: () => {
       setMenu(null);
       nativeHideKeyboard();
@@ -1266,6 +1307,20 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     },
     onDisconnect: exit,
   };
+  // Inside MoreSheet, opening a sub-sheet pushes onto the navigation trail so Back returns to
+  // More and tapping More again closes the whole sub-sheet stack.
+  const moreActionContext: SessionActionContext = {
+    ...actionContext,
+    onView: () => setMenu('view'),
+    onCombos: () => setMenu('combos'),
+    onKeySets: () => setMenu('keypicker'),
+    onClipboard: () => setMenu('clipboard'),
+    onFiles: () => setMenu('files'),
+    onOptions: () => setMenu('input'),
+    onInfo: () => setMenu('info'),
+  };
+  const viewRailActive = isMenuNavActive(menuNav, 'view');
+  const moreRailActive = isMenuNavActive(menuNav, 'more');
 
   const toolbar = (
     <Toolbar
@@ -1280,8 +1335,11 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       immersive={settings.immersive}
       context={actionContext}
       items={settings.toolbarItems}
-      onOpenMore={() => setMenu('more')}
+      onOpenMore={() => toggleMenu('more')}
+      moreActive={moreRailActive}
       moreBadge={runningTransfers}
+      hideMore={duoRail !== 'none'}
+      {...(duoRail !== 'none' ? { hiddenIds: DUO_RAIL_DEDUPED_IDS } : {})}
       onActivity={bump}
     />
   );
@@ -1313,7 +1371,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       combos={library.combos}
       setName={keySetName(activeSet)}
       onNextSet={() => chooseSet(stepSet(sets, activeSet.id, 1).id, true)}
-      {...(settings.keySetLongPress ? { onPickSet: () => setMenu('keypicker') } : {})}
+      {...(settings.keySetLongPress ? { onPickSet: () => toggleMenu('keypicker') } : {})}
       {...(settings.keySetSwipe
         ? { onSwipeSet: (d: -1 | 1) => chooseSet(stepSet(sets, activeSet.id, d).id, true) }
         : {})}
@@ -1506,8 +1564,12 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                     <ChromeButton
                       className="omg-duo-rail__btn"
                       aria-label={t.toolbar.viewLabel}
+                      aria-pressed={viewRailActive}
+                      aria-haspopup="dialog"
+                      data-active={viewRailActive ? 'true' : 'false'}
                       title={t.toolbar.viewLabel}
-                      onClick={() => setMenu('view')}
+                      disabled={modalPromptOpen}
+                      onClick={() => toggleMenu('view')}
                     >
                       <IconView />
                       <span className="omg-duo-rail__label">{t.toolbar.view}</span>
@@ -1519,8 +1581,12 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                           ? t.toolbar.moreActionsRunning(runningTransfers)
                           : t.toolbar.moreActions
                       }
+                      aria-pressed={moreRailActive}
+                      aria-haspopup="dialog"
+                      data-active={moreRailActive ? 'true' : 'false'}
                       title={t.toolbar.moreActions}
-                      onClick={() => setMenu('more')}
+                      disabled={modalPromptOpen}
+                      onClick={() => toggleMenu('more')}
                     >
                       <span className="omg-duo-rail__icon-wrap">
                         <IconMenu />
@@ -1558,7 +1624,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
               <SheetBackContext.Provider value={menuBack}>
                 {menu === 'more' && (
                   <MoreSheet
-                    context={actionContext}
+                    context={moreActionContext}
                     pointerMode={effectiveMode}
                     audioActive={snap.audioStreams > 0}
                     hasFilesystem={transferSnap.filesystems.length > 0}

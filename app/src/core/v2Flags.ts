@@ -58,6 +58,23 @@ export interface V2PerformanceFlags {
    * layers) to eliminate full-screen GPU alpha-blending on every Metal/Skia repaint.
    */
   readonly opaquePrimaryLayer: boolean;
+  /**
+   * Opt-9 (v2.4): Direct-to-worker loopback binary WebSocket — binds `PinnedTls.openTcp({ loopback: true })`
+   * straight into `rfbWorker.ts` over an authenticated `127.0.0.1` RFC 6455 binary WebSocket
+   * (zero Base64, zero Capacitor JSON bridge crossings, automatic fallback to classic `ackTcp`).
+   */
+  readonly directWorkerLoopback: boolean;
+  /**
+   * Opt-10 (v2.4): `OffscreenCanvas` direct worker painting — transfers a dedicated display
+   * `<canvas>` into `rfbWorker.ts` so `fill`, `copy`, `raw`, and `TightJPEG` `ImageBitmap` rects
+   * paint directly on the worker thread with zero main-thread pixel blits.
+   */
+  readonly offscreenWorkerCanvas: boolean;
+  /**
+   * Opt-11 (v2.4): Flat-buffer, inlined, 10-bit Huffman + `copyWithin`/`fill` LZ77 `ZlibInflater`
+   * eliminating per-byte circular window dual-writes and per-symbol closure overhead.
+   */
+  readonly fastFlatZlib: boolean;
 }
 
 /** v1.2.1 baseline: every v2 optimization disabled. */
@@ -70,9 +87,12 @@ export const V1_BASELINE_FLAGS: V2PerformanceFlags = Object.freeze({
   nativeBridgeCoalescing: false,
   offMainThreadTileDecode: false,
   opaquePrimaryLayer: false,
+  directWorkerLoopback: false,
+  offscreenWorkerCanvas: false,
+  fastFlatZlib: false,
 });
 
-/** v2.1 candidate: all A/B-proven winners enabled (Opt-5 dropped per A/B data: 0.90x on V8). */
+/** v2.4 candidate: all A/B-proven winners enabled (Opt-5 dropped per A/B data: 0.90x on V8). */
 export const V2_CANDIDATE_FLAGS: V2PerformanceFlags = Object.freeze({
   fastWebSocketTunnel: true,
   fastBase64Decode: true,
@@ -82,6 +102,9 @@ export const V2_CANDIDATE_FLAGS: V2PerformanceFlags = Object.freeze({
   nativeBridgeCoalescing: true,
   offMainThreadTileDecode: true,
   opaquePrimaryLayer: true,
+  directWorkerLoopback: true,
+  offscreenWorkerCanvas: true,
+  fastFlatZlib: true,
 });
 
 let activeFlags: V2PerformanceFlags = V2_CANDIDATE_FLAGS;

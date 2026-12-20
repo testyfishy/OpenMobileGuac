@@ -45,11 +45,24 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
     let queue = DispatchQueue(label: "io.github.testyfishy.omg.pinnedtls")
     private var sockets: [String: PinnedSocket] = [:]
     private var tcpSockets: [String: DirectTcpTransport] = [:]
+    private var pendingTcpOpens: Set<String> = []
+    private var loopbackServer: LoopbackProxyServer?
     private var discoverySessions: [UUID: VncDiscoverySession] = [:]
     /// Long-lived REST sessions (keep-alive), keyed by trust mode, origin and pin set. Only
     /// touched on `queue`. A session validated under one pin set never serves another one,
     /// nor system trust.
     private var restSessions: [String: RestSession] = [:]
+
+    deinit {
+        let server = loopbackServer
+        let tcp = tcpSockets
+        let ws = sockets
+        queue.async {
+            for (_, sock) in tcp { sock.close() }
+            for (_, socket) in ws { socket.close(code: 1001, reason: "") }
+            server?.shutdown()
+        }
+    }
 
     // MARK: - inspect
 
@@ -273,7 +286,7 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
         sockets.removeValue(forKey: id)
     }
 
-    // MARK: - direct LAN TCP sockets (v2.1 Direct VNC)
+    // MARK: - direct LAN TCP sockets (v2.1 Direct VNC + Opt-9 Loopback WS Proxy)
 
     @objc func openTcp(_ call: CAPPluginCall) {
         guard let id = call.getString("id"), !id.isEmpty,
@@ -285,31 +298,116 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let timeoutSec = PinnedTlsPlugin.timeout(call, 12_000)
         let tlsCapable = call.getBool("tlsUpgradeCapable") ?? false
+        let wantLoopback = call.getBool("loopback") ?? false
         queue.async {
-            if self.tcpSockets[id] != nil {
+            if self.tcpSockets[id] != nil || self.pendingTcpOpens.contains(id) {
                 call.reject("Duplicate TCP socket id", Failure.badRequest)
                 return
             }
-            if tlsCapable {
-                let sock = DirectStreamTcpSocket(
+            if !wantLoopback {
+                self.startDirectTcp(
                     id: id,
-                    plugin: self,
                     host: host,
-                    port: portInt,
-                    timeout: timeoutSec
+                    portInt: portInt,
+                    port: port,
+                    timeoutSec: timeoutSec,
+                    tlsCapable: tlsCapable,
+                    deferReads: false
                 )
-                self.tcpSockets[id] = sock
-                sock.start()
-            } else {
-                let tcpOptions = NWProtocolTCP.Options()
-                tcpOptions.noDelay = true
-                let params = NWParameters(tls: nil, tcp: tcpOptions)
-                let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
-                let sock = DirectTcpSocket(id: id, plugin: self, connection: conn, timeout: timeoutSec)
-                self.tcpSockets[id] = sock
-                sock.start()
+                call.resolve()
+                return
             }
-            call.resolve()
+
+            self.pendingTcpOpens.insert(id)
+            let server = self.getOrCreateLoopbackServer()
+            server.ensureReady { [weak self] boundPort in
+                guard let self = self else {
+                    call.reject("Plugin deallocated", Failure.unreachable)
+                    return
+                }
+                guard self.pendingTcpOpens.remove(id) != nil else {
+                    call.reject("TCP socket closed during connect", Failure.unreachable)
+                    return
+                }
+                if self.tcpSockets[id] != nil {
+                    call.reject("Duplicate TCP socket id", Failure.badRequest)
+                    return
+                }
+                if let wsPort = boundPort, let token = LoopbackProxyServer.generateToken() {
+                    server.registerToken(token, forTcpId: id)
+                    self.startDirectTcp(
+                        id: id,
+                        host: host,
+                        portInt: portInt,
+                        port: port,
+                        timeoutSec: timeoutSec,
+                        tlsCapable: tlsCapable,
+                        deferReads: true
+                    )
+                    call.resolve([
+                        "wsUrl": "ws://127.0.0.1:\(wsPort)/rfb",
+                        "wsToken": token
+                    ])
+                } else {
+                    // Seamless fallback to classic Capacitor bridge when loopback listener is unavailable.
+                    self.startDirectTcp(
+                        id: id,
+                        host: host,
+                        portInt: portInt,
+                        port: port,
+                        timeoutSec: timeoutSec,
+                        tlsCapable: tlsCapable,
+                        deferReads: false
+                    )
+                    call.resolve([:])
+                }
+            }
+        }
+    }
+
+    /// Called strictly on `queue`.
+    private func getOrCreateLoopbackServer() -> LoopbackProxyServer {
+        if let existing = loopbackServer { return existing }
+        let created = LoopbackProxyServer(plugin: self, queue: queue)
+        loopbackServer = created
+        return created
+    }
+
+    /// Called strictly on `queue`.
+    private func startDirectTcp(
+        id: String,
+        host: String,
+        portInt: Int,
+        port: NWEndpoint.Port,
+        timeoutSec: TimeInterval,
+        tlsCapable: Bool,
+        deferReads: Bool
+    ) {
+        if tlsCapable {
+            let sock = DirectStreamTcpSocket(
+                id: id,
+                plugin: self,
+                host: host,
+                port: portInt,
+                timeout: timeoutSec,
+                deferReads: deferReads
+            )
+            tcpSockets[id] = sock
+            sock.start()
+        } else {
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
+            let sock = DirectTcpSocket(
+                id: id,
+                plugin: self,
+                connection: conn,
+                timeout: timeoutSec,
+                deferReads: deferReads
+            )
+            tcpSockets[id] = sock
+            sock.start()
         }
     }
 
@@ -357,6 +455,8 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
     @objc func closeTcp(_ call: CAPPluginCall) {
         let id = call.getString("id") ?? ""
         queue.async {
+            self.pendingTcpOpens.remove(id)
+            self.loopbackServer?.invalidateToken(forTcpId: id)
             self.tcpSockets[id]?.close()
             call.resolve()
         }
@@ -367,7 +467,19 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     func forgetTcp(_ id: String) {
+        pendingTcpOpens.remove(id)
+        loopbackServer?.invalidateToken(forTcpId: id)
         tcpSockets.removeValue(forKey: id)
+    }
+
+    /// Called strictly on `queue`.
+    func tcpSocket(forId id: String) -> DirectTcpTransport? {
+        tcpSockets[id]
+    }
+
+    /// Called strictly on `queue`.
+    func invalidateLoopbackToken(forTcpId id: String) {
+        loopbackServer?.invalidateToken(forTcpId: id)
     }
 
     // MARK: - Wake-on-LAN & LAN VNC Discovery (v2.3)
@@ -1017,11 +1129,27 @@ protocol DirectTcpTransport: AnyObject {
     func start()
     func ack()
     func send(_ data: Data, completion: @escaping (Bool) -> Void)
+    func sendRaw(_ data: Data, completion: @escaping (Bool) -> Void)
+    func reserveLoopback() -> Bool
+    @discardableResult
+    func commitLoopback(
+        onData: @escaping (Data, @escaping () -> Void) -> Void,
+        onClose: @escaping (String?) -> Void
+    ) -> Bool
+    func detachLoopbackOrClose()
+    func startBridgeReading()
     func upgradeToTls(allowSelfSigned: Bool) -> Bool
     func close()
 }
 
-/// Raw TCP socket with `TCP_NODELAY`, explicit connect timeout, and 4-chunk pipelined reads (v2.2.1).
+private enum DirectTcpReadMode {
+    case pending
+    case attaching
+    case bridge
+    case loopback
+}
+
+/// Raw TCP socket with `TCP_NODELAY`, explicit connect timeout, and 4-chunk pipelined reads (v2.2.1 + Opt-9 loopback).
 final class DirectTcpSocket: DirectTcpTransport {
     let id: String
     private weak var plugin: PinnedTlsPlugin?
@@ -1030,15 +1158,28 @@ final class DirectTcpSocket: DirectTcpTransport {
     private var connectTimer: DispatchWorkItem?
     private var closed = false
     private var isReady = false
+    private var readMode: DirectTcpReadMode
+    private var deliveredAnyLoopbackBytes = false
+    private var bridgeFallbackRequested = false
+    private var bufferedPendingChunks: [Data] = []
+    private var loopbackOnData: ((Data, @escaping () -> Void) -> Void)?
+    private var loopbackOnClose: ((String?) -> Void)?
     private var inFlightReads = 0
     private var readPending = false
     private static let maxInFlightReads = 4
 
-    init(id: String, plugin: PinnedTlsPlugin, connection: NWConnection, timeout: TimeInterval) {
+    init(
+        id: String,
+        plugin: PinnedTlsPlugin,
+        connection: NWConnection,
+        timeout: TimeInterval,
+        deferReads: Bool = false
+    ) {
         self.id = id
         self.plugin = plugin
         self.connection = connection
         self.timeout = timeout
+        self.readMode = deferReads ? .pending : .bridge
     }
 
     func start() {
@@ -1058,7 +1199,9 @@ final class DirectTcpSocket: DirectTcpTransport {
                 self.connectTimer?.cancel()
                 self.connectTimer = nil
                 self.plugin?.emitTcp(["id": self.id, "type": "open"])
-                self.readNext()
+                if self.readMode == .bridge || self.readMode == .loopback {
+                    self.readNext()
+                }
             case .failed(let err):
                 self.finish(error: err.localizedDescription)
             case .cancelled:
@@ -1070,19 +1213,125 @@ final class DirectTcpSocket: DirectTcpTransport {
         connection.start(queue: queue)
     }
 
+    func reserveLoopback() -> Bool {
+        guard !closed, readMode == .pending else { return false }
+        readMode = .attaching
+        return true
+    }
+
+    @discardableResult
+    func commitLoopback(
+        onData: @escaping (Data, @escaping () -> Void) -> Void,
+        onClose: @escaping (String?) -> Void
+    ) -> Bool {
+        guard !closed, readMode == .attaching else { return false }
+        readMode = .loopback
+        loopbackOnData = onData
+        loopbackOnClose = onClose
+        if !bufferedPendingChunks.isEmpty {
+            let buffered = bufferedPendingChunks
+            bufferedPendingChunks.removeAll()
+            for chunk in buffered {
+                deliveredAnyLoopbackBytes = true
+                inFlightReads += 1
+                loopbackOnData?(chunk) { [weak self] in
+                    guard let self = self, !self.closed else { return }
+                    if self.inFlightReads > 0 { self.inFlightReads -= 1 }
+                    self.readNext()
+                }
+            }
+        }
+        if isReady {
+            readNext()
+        }
+        return true
+    }
+
+    func detachLoopbackOrClose() {
+        guard !closed else { return }
+        if readMode == .attaching || (readMode == .loopback && !deliveredAnyLoopbackBytes) {
+            loopbackOnData = nil
+            loopbackOnClose = nil
+            if bridgeFallbackRequested {
+                readMode = .bridge
+                flushBufferedToBridge()
+                if isReady {
+                    readNext()
+                }
+            } else {
+                readMode = .pending
+            }
+            return
+        }
+        close()
+    }
+
+    func startBridgeReading() {
+        guard !closed else { return }
+        bridgeFallbackRequested = true
+        if readMode == .loopback && !deliveredAnyLoopbackBytes {
+            loopbackOnData = nil
+            let onClose = loopbackOnClose
+            loopbackOnClose = nil
+            readMode = .bridge
+            onClose?(nil)
+            flushBufferedToBridge()
+            if isReady {
+                readNext()
+            }
+            return
+        }
+        guard readMode == .pending else { return }
+        plugin?.invalidateLoopbackToken(forTcpId: id)
+        readMode = .bridge
+        flushBufferedToBridge()
+        if isReady {
+            readNext()
+        }
+    }
+
+    private func flushBufferedToBridge() {
+        guard !bufferedPendingChunks.isEmpty else { return }
+        let buffered = bufferedPendingChunks
+        bufferedPendingChunks.removeAll()
+        for chunk in buffered {
+            inFlightReads += 1
+            plugin?.emitTcp([
+                "id": id,
+                "type": "data",
+                "data": chunk.base64EncodedString()
+            ])
+        }
+    }
+
     private func readNext() {
-        if closed || readPending || inFlightReads >= DirectTcpSocket.maxInFlightReads { return }
+        if closed || (readMode != .bridge && readMode != .loopback) || readPending || inFlightReads >= DirectTcpSocket.maxInFlightReads {
+            return
+        }
         readPending = true
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
             guard let self = self, !self.closed else { return }
             self.readPending = false
             if let data = data, !data.isEmpty {
-                self.inFlightReads += 1
-                self.plugin?.emitTcp([
-                    "id": self.id,
-                    "type": "data",
-                    "data": data.base64EncodedString()
-                ])
+                switch self.readMode {
+                case .loopback:
+                    self.deliveredAnyLoopbackBytes = true
+                    self.inFlightReads += 1
+                    self.loopbackOnData?(data) { [weak self] in
+                        guard let self = self, !self.closed else { return }
+                        if self.inFlightReads > 0 { self.inFlightReads -= 1 }
+                        self.readNext()
+                    }
+                case .bridge:
+                    self.inFlightReads += 1
+                    self.plugin?.emitTcp([
+                        "id": self.id,
+                        "type": "data",
+                        "data": data.base64EncodedString()
+                    ])
+                case .pending, .attaching:
+                    self.bufferedPendingChunks.append(data)
+                }
             }
             if let error = error {
                 self.finish(error: error.localizedDescription)
@@ -1096,11 +1345,27 @@ final class DirectTcpSocket: DirectTcpTransport {
 
     func ack() {
         if closed { return }
+        if readMode == .pending || readMode == .attaching || (readMode == .loopback && !deliveredAnyLoopbackBytes) {
+            startBridgeReading()
+            return
+        }
+        guard readMode == .bridge else { return }
         if inFlightReads > 0 { inFlightReads -= 1 }
         readNext()
     }
 
     func send(_ data: Data, completion: @escaping (Bool) -> Void) {
+        if closed {
+            completion(false)
+            return
+        }
+        if readMode == .pending || readMode == .attaching || (readMode == .loopback && !deliveredAnyLoopbackBytes) {
+            startBridgeReading()
+        }
+        sendRaw(data, completion: completion)
+    }
+
+    func sendRaw(_ data: Data, completion: @escaping (Bool) -> Void) {
         if closed {
             completion(false)
             return
@@ -1124,8 +1389,13 @@ final class DirectTcpSocket: DirectTcpTransport {
         closed = true
         connectTimer?.cancel()
         connectTimer = nil
+        bufferedPendingChunks.removeAll()
         connection.stateUpdateHandler = nil
         connection.cancel()
+        loopbackOnData = nil
+        let onClose = loopbackOnClose
+        loopbackOnClose = nil
+        onClose?(error)
         var event: [String: Any] = ["id": id, "type": "close"]
         if let err = error { event["error"] = err }
         plugin?.emitTcp(event)
@@ -1134,8 +1404,9 @@ final class DirectTcpSocket: DirectTcpTransport {
 }
 
 /// STARTTLS-capable TCP socket (`URLSessionStreamTask`) used transparently when a VNC server requires VeNCrypt (19).
-/// Pre-TLS reads are strictly ACK-gated (1 chunk at a time, re-armed only after `ack()` or `upgradeToTls`) so
-/// `task.startSecureConnection()` NEVER deadlocks behind an uncompleted infinite `readData`.
+/// Pre-TLS reads are strictly ACK-gated in bridge mode (1 chunk at a time, re-armed only after `ack()` or `upgradeToTls`)
+/// and use a finite 250 ms pre-TLS timeout + deferred `pendingTlsUpgrade` flag in loopback mode so
+/// `task.startSecureConnection()` NEVER deadlocks behind an infinite `readData`.
 final class DirectStreamTcpSocket: NSObject, DirectTcpTransport, URLSessionDelegate, URLSessionStreamDelegate {
     let id: String
     private weak var plugin: PinnedTlsPlugin?
@@ -1145,21 +1416,44 @@ final class DirectStreamTcpSocket: NSObject, DirectTcpTransport, URLSessionDeleg
     private var session: URLSession?
     private var task: URLSessionStreamTask?
     private var connectTimer: DispatchWorkItem?
+    private var preTlsReadTimer: DispatchWorkItem?
     private var allowSelfSigned = true
     private var tlsUpgraded = false
+    private var pendingTlsUpgrade = false
     private var firstByteSeen = false
     private var closed = false
+    private var readMode: DirectTcpReadMode
+    private var deliveredAnyLoopbackBytes = false
+    private var bridgeFallbackRequested = false
+    private var bufferedPendingChunks: [Data] = []
+    private var loopbackOnData: ((Data, @escaping () -> Void) -> Void)?
+    private var loopbackOnClose: ((String?) -> Void)?
     private var inFlightReads = 0
     private var readPending = false
     private static let maxInFlightReads = 4
+    private static let preTlsReadTimeoutSec: TimeInterval = 0.25
+    private static let preTlsLoopbackRearmDelaySec: TimeInterval = 0.10
 
-    init(id: String, plugin: PinnedTlsPlugin, host: String, port: Int, timeout: TimeInterval) {
+    init(
+        id: String,
+        plugin: PinnedTlsPlugin,
+        host: String,
+        port: Int,
+        timeout: TimeInterval,
+        deferReads: Bool = false
+    ) {
         self.id = id
         self.plugin = plugin
         self.host = host
         self.port = port
         self.timeout = timeout
+        self.readMode = deferReads ? .pending : .bridge
         super.init()
+    }
+
+    private static func isTimeoutError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut
     }
 
     func start() {
@@ -1183,14 +1477,139 @@ final class DirectStreamTcpSocket: NSObject, DirectTcpTransport, URLSessionDeleg
         queue.asyncAfter(deadline: .now() + timeout, execute: timer)
 
         streamTask.resume()
+        if readMode == .bridge || readMode == .loopback {
+            readNext()
+        }
+    }
+
+    func reserveLoopback() -> Bool {
+        guard !closed, readMode == .pending else { return false }
+        readMode = .attaching
+        return true
+    }
+
+    @discardableResult
+    func commitLoopback(
+        onData: @escaping (Data, @escaping () -> Void) -> Void,
+        onClose: @escaping (String?) -> Void
+    ) -> Bool {
+        guard !closed, readMode == .attaching else { return false }
+        readMode = .loopback
+        loopbackOnData = onData
+        loopbackOnClose = onClose
+        if !bufferedPendingChunks.isEmpty {
+            let buffered = bufferedPendingChunks
+            bufferedPendingChunks.removeAll()
+            for chunk in buffered {
+                deliveredAnyLoopbackBytes = true
+                inFlightReads += 1
+                loopbackOnData?(chunk) { [weak self] in
+                    guard let self = self, !self.closed else { return }
+                    if self.inFlightReads > 0 { self.inFlightReads -= 1 }
+                    if self.tlsUpgraded {
+                        self.readNext()
+                    } else if self.readMode == .loopback {
+                        self.schedulePreTlsLoopbackRead()
+                    }
+                }
+            }
+        }
+        readNext()
+        return true
+    }
+
+    func detachLoopbackOrClose() {
+        guard !closed else { return }
+        if readMode == .attaching || (readMode == .loopback && !deliveredAnyLoopbackBytes) {
+            preTlsReadTimer?.cancel()
+            preTlsReadTimer = nil
+            loopbackOnData = nil
+            loopbackOnClose = nil
+            if bridgeFallbackRequested {
+                readMode = .bridge
+                flushBufferedToBridge()
+                readNext()
+            } else {
+                readMode = .pending
+            }
+            return
+        }
+        close()
+    }
+
+    func startBridgeReading() {
+        guard !closed else { return }
+        bridgeFallbackRequested = true
+        if readMode == .loopback && !deliveredAnyLoopbackBytes {
+            preTlsReadTimer?.cancel()
+            preTlsReadTimer = nil
+            loopbackOnData = nil
+            let onClose = loopbackOnClose
+            loopbackOnClose = nil
+            readMode = .bridge
+            onClose?(nil)
+            flushBufferedToBridge()
+            readNext()
+            return
+        }
+        guard readMode == .pending else { return }
+        plugin?.invalidateLoopbackToken(forTcpId: id)
+        readMode = .bridge
+        flushBufferedToBridge()
+        readNext()
+    }
+
+    private func flushBufferedToBridge() {
+        guard !bufferedPendingChunks.isEmpty else { return }
+        let buffered = bufferedPendingChunks
+        bufferedPendingChunks.removeAll()
+        for chunk in buffered {
+            inFlightReads += 1
+            plugin?.emitTcp([
+                "id": id,
+                "type": "data",
+                "data": chunk.base64EncodedString()
+            ])
+        }
+    }
+
+    private func schedulePreTlsLoopbackRead() {
+        guard !closed, !tlsUpgraded, !pendingTlsUpgrade, readMode == .loopback, let queue = plugin?.queue else { return }
+        preTlsReadTimer?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.closed, !self.tlsUpgraded, !self.pendingTlsUpgrade, self.readMode == .loopback else { return }
+            self.preTlsReadTimer = nil
+            self.inFlightReads = 0
+            self.readNext()
+        }
+        preTlsReadTimer = item
+        queue.asyncAfter(deadline: .now() + DirectStreamTcpSocket.preTlsLoopbackRearmDelaySec, execute: item)
+    }
+
+    private func performPendingTlsUpgrade() {
+        guard !closed, !tlsUpgraded, let task = task else { return }
+        preTlsReadTimer?.cancel()
+        preTlsReadTimer = nil
+        pendingTlsUpgrade = false
+        tlsUpgraded = true
+        task.startSecureConnection()
+        // Arm the post-TLS read loop now that STARTTLS has been enqueued cleanly.
+        inFlightReads = 0
         readNext()
     }
 
     private func readNext() {
         let limit = tlsUpgraded ? DirectStreamTcpSocket.maxInFlightReads : 1
-        guard !closed, !readPending, inFlightReads < limit, let task = task else { return }
+        guard !closed,
+              (readMode == .bridge || readMode == .loopback),
+              !readPending,
+              !pendingTlsUpgrade,
+              inFlightReads < limit,
+              let task = task else { return }
+        preTlsReadTimer?.cancel()
+        preTlsReadTimer = nil
         readPending = true
-        let readTimeout = firstByteSeen ? 0 : timeout
+        let readTimeout: TimeInterval = tlsUpgraded ? 0 : (firstByteSeen ? DirectStreamTcpSocket.preTlsReadTimeoutSec : timeout)
         task.readData(ofMinLength: 1, maxLength: 65_536, timeout: readTimeout) { [weak self] data, eof, error in
             guard let self = self, let queue = self.plugin?.queue else { return }
             queue.async {
@@ -1203,21 +1622,53 @@ final class DirectStreamTcpSocket: NSObject, DirectTcpTransport, URLSessionDeleg
                         self.connectTimer = nil
                         self.plugin?.emitTcp(["id": self.id, "type": "open"])
                     }
-                    self.inFlightReads += 1
-                    self.plugin?.emitTcp([
-                        "id": self.id,
-                        "type": "data",
-                        "data": data.base64EncodedString()
-                    ])
+                    switch self.readMode {
+                    case .loopback:
+                        self.deliveredAnyLoopbackBytes = true
+                        self.inFlightReads += 1
+                        self.loopbackOnData?(data) { [weak self] in
+                            guard let self = self, !self.closed else { return }
+                            if self.inFlightReads > 0 { self.inFlightReads -= 1 }
+                            if self.tlsUpgraded {
+                                self.readNext()
+                            }
+                        }
+                    case .bridge:
+                        self.inFlightReads += 1
+                        self.plugin?.emitTcp([
+                            "id": self.id,
+                            "type": "data",
+                            "data": data.base64EncodedString()
+                        ])
+                    case .pending, .attaching:
+                        self.bufferedPendingChunks.append(data)
+                    }
                 }
                 if let error = error {
+                    // Finite pre-TLS read timeout is non-fatal: check for pending TLS upgrade before re-arming.
+                    if !self.tlsUpgraded && self.firstByteSeen && DirectStreamTcpSocket.isTimeoutError(error) {
+                        if self.pendingTlsUpgrade {
+                            self.performPendingTlsUpgrade()
+                        } else if self.readMode == .loopback {
+                            self.schedulePreTlsLoopbackRead()
+                        } else if self.readMode == .bridge && self.inFlightReads == 0 {
+                            self.readNext()
+                        }
+                        return
+                    }
                     self.finish(error: error.localizedDescription)
                 } else if eof {
                     self.finish(error: nil)
+                } else if self.pendingTlsUpgrade {
+                    self.performPendingTlsUpgrade()
                 } else if self.tlsUpgraded {
                     // Only pipeline reads automatically AFTER TLS upgrade; pre-TLS waits for JS `ack()` or `upgradeToTls()`
                     // so `startSecureConnection()` is never blocked by a pending plaintext `readData`.
                     self.readNext()
+                } else if self.readMode == .loopback {
+                    // Leave a brief pre-TLS window before re-arming finite 250 ms reads so `upgradeToTls()`
+                    // executes immediately in the common case and never deadlocks even if delayed.
+                    self.schedulePreTlsLoopbackRead()
                 }
             }
         }
@@ -1225,28 +1676,57 @@ final class DirectStreamTcpSocket: NSObject, DirectTcpTransport, URLSessionDeleg
 
     func ack() {
         if closed { return }
+        if readMode == .pending || readMode == .attaching || (readMode == .loopback && !deliveredAnyLoopbackBytes) {
+            startBridgeReading()
+            return
+        }
+        guard readMode == .bridge else { return }
         if inFlightReads > 0 { inFlightReads -= 1 }
         readNext()
     }
 
     func send(_ data: Data, completion: @escaping (Bool) -> Void) {
-        guard !closed, let task = task else {
+        if closed {
+            completion(false)
+            return
+        }
+        if readMode == .pending || readMode == .attaching || (readMode == .loopback && !deliveredAnyLoopbackBytes) {
+            startBridgeReading()
+        }
+        sendRaw(data, completion: completion)
+    }
+
+    func sendRaw(_ data: Data, completion: @escaping (Bool) -> Void) {
+        guard !closed, let task = task, let queue = plugin?.queue else {
             completion(false)
             return
         }
         task.write(data, timeout: timeout) { error in
-            completion(error == nil)
+            queue.async {
+                completion(error == nil)
+            }
+        }
+        // In pre-TLS loopback mode, each client handshake write expects a server reply:
+        // arm the next single finite read immediately so normal VeNCrypt turns have zero delay.
+        if !tlsUpgraded && !pendingTlsUpgrade && readMode == .loopback {
+            preTlsReadTimer?.cancel()
+            preTlsReadTimer = nil
+            inFlightReads = 0
+            readNext()
         }
     }
 
     func upgradeToTls(allowSelfSigned: Bool) -> Bool {
-        guard !closed, let task = task else { return false }
+        guard !closed, task != nil else { return false }
         self.allowSelfSigned = allowSelfSigned
-        self.tlsUpgraded = true
-        task.startSecureConnection()
-        // Arm the post-TLS read loop now that STARTTLS has been enqueued cleanly.
-        self.inFlightReads = 0
-        self.readNext()
+        if tlsUpgraded { return true }
+        preTlsReadTimer?.cancel()
+        preTlsReadTimer = nil
+        if readPending {
+            pendingTlsUpgrade = true
+            return true
+        }
+        performPendingTlsUpgrade()
         return true
     }
 
@@ -1273,15 +1753,882 @@ final class DirectStreamTcpSocket: NSObject, DirectTcpTransport, URLSessionDeleg
         closed = true
         connectTimer?.cancel()
         connectTimer = nil
+        preTlsReadTimer?.cancel()
+        preTlsReadTimer = nil
+        pendingTlsUpgrade = false
+        bufferedPendingChunks.removeAll()
         task?.closeWrite()
         task?.closeRead()
         task = nil
         session?.invalidateAndCancel()
         session = nil
+        loopbackOnData = nil
+        let onClose = loopbackOnClose
+        loopbackOnClose = nil
+        onClose?(error)
         var event: [String: Any] = ["id": id, "type": "close"]
         if let err = error { event["error"] = err }
         plugin?.emitTcp(event)
         plugin?.forgetTcp(id)
+    }
+}
+
+// MARK: - Opt-9 Native Loopback Binary WebSocket Proxy (127.0.0.1 ephemeral port)
+
+/// Strictly loopback-only (`127.0.0.1:0`) raw TCP `NWListener` + per-connection RFC 6455 binary
+/// WebSocket server bridging `rfbWorker.ts` straight to a native `DirectTcpTransport` without
+/// Base64 encoding or Capacitor bridge crossings. Binding tokens per `NWConnection` during HTTP/1.1
+/// Upgrade eliminates cross-session subprotocol swaps and pre-ready orphan leaks.
+/// All state lives strictly on `PinnedTlsPlugin.queue`.
+private final class LoopbackProxyServer: @unchecked Sendable {
+    static let maxHandshakeBytes = 16 * 1024
+    static let maxFrameBytes = 16 * 1024 * 1024
+    static let handshakeTimeoutSec: TimeInterval = 5.0
+    static let wsGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    private static let subprotocolPrefix = "omg."
+    private static let tokenHexLength = 64
+    private static let listenerStartTimeoutSec: TimeInterval = 2.0
+
+    private enum ListenerState {
+        case idle
+        case starting
+        case ready
+        case failed
+    }
+
+    private weak var plugin: PinnedTlsPlugin?
+    private let queue: DispatchQueue
+    private var listener: NWListener?
+    private var state: ListenerState = .idle
+    private var boundPort: UInt16?
+    private var startTimer: DispatchWorkItem?
+    private var readyWaiters: [(UInt16?) -> Void] = []
+    /// Pending single-use tokens mapped by `tcpId` (checked with constant-time compare, never logged).
+    private var pendingTokens: [(tcpId: String, token: String)] = []
+    private var activeClients: [ObjectIdentifier: LoopbackWsClient] = [:]
+    private var isShutDown = false
+
+    init(plugin: PinnedTlsPlugin, queue: DispatchQueue) {
+        self.plugin = plugin
+        self.queue = queue
+    }
+
+    static func generateToken() -> String? {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard status == errSecSuccess else { return nil }
+        let hexDigits: [Character] = Array("0123456789abcdef")
+        var chars: [Character] = []
+        chars.reserveCapacity(64)
+        for b in bytes {
+            chars.append(hexDigits[Int(b >> 4)])
+            chars.append(hexDigits[Int(b & 0x0F)])
+        }
+        return String(chars)
+    }
+
+    static func truncateUtf8(_ text: String, maxBytes: Int) -> Data {
+        let utf8 = Array(text.utf8)
+        guard utf8.count > maxBytes else { return Data(utf8) }
+        var end = maxBytes
+        while end > 0 && (utf8[end] & 0xC0) == 0x80 {
+            end -= 1
+        }
+        return Data(utf8[0..<end])
+    }
+
+    private static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let lhs = Array(a.utf8)
+        let rhs = Array(b.utf8)
+        guard lhs.count == rhs.count, !lhs.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for idx in 0..<lhs.count {
+            diff |= lhs[idx] ^ rhs[idx]
+        }
+        return diff == 0
+    }
+
+    private static func isLoopbackEndpoint(_ endpoint: NWEndpoint) -> Bool {
+        if case .hostPort(let host, _) = endpoint {
+            switch host {
+            case .ipv4(let ipv4):
+                return ipv4 == .loopback || ipv4.rawValue.first == 127
+            case .name(let name, _):
+                return name == "127.0.0.1"
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    func ensureReady(completion: @escaping (UInt16?) -> Void) {
+        if isShutDown {
+            completion(nil)
+            return
+        }
+        if state == .ready, let port = boundPort {
+            completion(port)
+            return
+        }
+        readyWaiters.append(completion)
+        if state == .starting {
+            return
+        }
+        startListener()
+    }
+
+    private func startListener() {
+        state = .starting
+        boundPort = nil
+
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcpOptions)
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+
+        let newListener: NWListener
+        do {
+            newListener = try NWListener(using: params)
+        } catch {
+            failStartup()
+            return
+        }
+        listener = newListener
+
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self = self, self.state == .starting else { return }
+            self.failStartup()
+        }
+        startTimer = timer
+        queue.asyncAfter(deadline: .now() + LoopbackProxyServer.listenerStartTimeoutSec, execute: timer)
+
+        newListener.stateUpdateHandler = { [weak self, weak newListener] newState in
+            guard let self = self, let current = newListener, self.listener === current else { return }
+            switch newState {
+            case .ready:
+                self.startTimer?.cancel()
+                self.startTimer = nil
+                if let rawPort = current.port?.rawValue, rawPort > 0 {
+                    self.boundPort = rawPort
+                    self.state = .ready
+                    self.flushReadyWaiters(with: rawPort)
+                } else {
+                    self.failStartup()
+                }
+            case .waiting:
+                // Reset after iOS backgrounding/suspension so next `openTcp(loopback: true)` binds a fresh port.
+                self.startTimer?.cancel()
+                self.startTimer = nil
+                current.stateUpdateHandler = nil
+                current.newConnectionHandler = nil
+                current.cancel()
+                self.listener = nil
+                self.boundPort = nil
+                self.state = .idle
+                self.flushReadyWaiters(with: nil)
+            case .failed:
+                self.startTimer?.cancel()
+                self.startTimer = nil
+                current.stateUpdateHandler = nil
+                current.newConnectionHandler = nil
+                current.cancel()
+                self.listener = nil
+                self.boundPort = nil
+                self.state = .failed
+                self.flushReadyWaiters(with: nil)
+            case .cancelled:
+                self.startTimer?.cancel()
+                self.startTimer = nil
+                self.listener = nil
+                self.boundPort = nil
+                self.state = .idle
+                self.flushReadyWaiters(with: nil)
+            default:
+                break
+            }
+        }
+
+        newListener.newConnectionHandler = { [weak self] connection in
+            guard let self = self, !self.isShutDown else {
+                connection.cancel()
+                return
+            }
+            guard LoopbackProxyServer.isLoopbackEndpoint(connection.endpoint) else {
+                connection.cancel()
+                return
+            }
+            let client = LoopbackWsClient(connection: connection, server: self, queue: self.queue)
+            self.activeClients[ObjectIdentifier(client)] = client
+            client.start()
+        }
+
+        newListener.start(queue: queue)
+    }
+
+    private func failStartup() {
+        startTimer?.cancel()
+        startTimer = nil
+        listener?.stateUpdateHandler = nil
+        listener?.newConnectionHandler = nil
+        listener?.cancel()
+        listener = nil
+        boundPort = nil
+        state = .failed
+        flushReadyWaiters(with: nil)
+    }
+
+    private func flushReadyWaiters(with port: UInt16?) {
+        let waiters = readyWaiters
+        readyWaiters.removeAll()
+        for waiter in waiters {
+            waiter(port)
+        }
+    }
+
+    func registerToken(_ token: String, forTcpId tcpId: String) {
+        pendingTokens.removeAll { $0.tcpId == tcpId }
+        pendingTokens.append((tcpId: tcpId, token: token))
+    }
+
+    func invalidateToken(forTcpId tcpId: String) {
+        pendingTokens.removeAll { $0.tcpId == tcpId }
+    }
+
+    func consumeMatchingToken(_ subprotocols: [String]) -> (tcpId: String, selectedProtocol: String)? {
+        guard !pendingTokens.isEmpty else { return nil }
+        var matchedIndex: Int?
+        var matchedSubprotocol: String?
+
+        for raw in subprotocols {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix(LoopbackProxyServer.subprotocolPrefix) else { continue }
+            let candidate = String(trimmed.dropFirst(LoopbackProxyServer.subprotocolPrefix.count))
+            guard candidate.count == LoopbackProxyServer.tokenHexLength else { continue }
+            for idx in 0..<pendingTokens.count {
+                if LoopbackProxyServer.constantTimeEquals(candidate, pendingTokens[idx].token) && matchedIndex == nil {
+                    matchedIndex = idx
+                    matchedSubprotocol = LoopbackProxyServer.subprotocolPrefix + pendingTokens[idx].token
+                }
+            }
+        }
+
+        guard let idx = matchedIndex, let proto = matchedSubprotocol else { return nil }
+        // Single-use: consume token immediately upon first valid WebSocket upgrade.
+        let entry = pendingTokens.remove(at: idx)
+        return (tcpId: entry.tcpId, selectedProtocol: proto)
+    }
+
+    func tcpSocket(forId tcpId: String) -> DirectTcpTransport? {
+        plugin?.tcpSocket(forId: tcpId)
+    }
+
+    func removeClient(_ client: LoopbackWsClient) {
+        activeClients.removeValue(forKey: ObjectIdentifier(client))
+    }
+
+    func shutdown() {
+        isShutDown = true
+        startTimer?.cancel()
+        startTimer = nil
+        pendingTokens.removeAll()
+        flushReadyWaiters(with: nil)
+        listener?.stateUpdateHandler = nil
+        listener?.newConnectionHandler = nil
+        listener?.cancel()
+        listener = nil
+        boundPort = nil
+        state = .idle
+        let clients = Array(activeClients.values)
+        activeClients.removeAll()
+        for client in clients {
+            client.closeFromUpstream(error: nil)
+        }
+    }
+}
+
+/// One raw TCP `NWConnection` handling RFC 6455 HTTP/1.1 Upgrade and binary WebSocket framing
+/// directly on `PinnedTlsPlugin.queue`.
+private final class LoopbackWsClient: @unchecked Sendable {
+    private enum Phase {
+        case handshake
+        case sending101
+        case open
+        case closed
+    }
+
+    private let connection: NWConnection
+    private weak var server: LoopbackProxyServer?
+    private let queue: DispatchQueue
+    private weak var upstream: DirectTcpTransport?
+    private var phase: Phase = .handshake
+    private var handshakeTimer: DispatchWorkItem?
+    private var rxBuffer = Data()
+    private var rxOffset = 0
+    private var fragBuffer = Data()
+    private var inFragmented = false
+    private var draining = false
+
+    init(connection: NWConnection, server: LoopbackProxyServer, queue: DispatchQueue) {
+        self.connection = connection
+        self.server = server
+        self.queue = queue
+    }
+
+    func start() {
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self = self, self.phase == .handshake || self.phase == .sending101 else { return }
+            self.closeFromClient(closeCode: nil, reason: nil)
+        }
+        handshakeTimer = timer
+        queue.asyncAfter(deadline: .now() + LoopbackProxyServer.handshakeTimeoutSec, execute: timer)
+
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self = self, self.phase != .closed else { return }
+            switch state {
+            case .ready:
+                if self.phase == .handshake {
+                    self.receiveHandshakeChunk()
+                }
+            case .failed, .cancelled:
+                self.closeFromClient(closeCode: nil, reason: nil)
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+    }
+
+    private func receiveHandshakeChunk() {
+        guard phase == .handshake else { return }
+        let remaining = LoopbackProxyServer.maxHandshakeBytes - rxBuffer.count
+        guard remaining > 0 else {
+            sendHttpErrorAndClose(status: 400, reason: "Bad Request")
+            return
+        }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: min(remaining, 16_384)) { [weak self] data, _, isComplete, error in
+            guard let self = self, self.phase == .handshake else { return }
+            if error != nil {
+                self.closeFromClient(closeCode: nil, reason: nil)
+                return
+            }
+            if let data = data, !data.isEmpty {
+                self.rxBuffer.append(data)
+            }
+            if let headerEnd = LoopbackWsClient.findHeaderTerminator(in: self.rxBuffer) {
+                let headerData = Data(self.rxBuffer.prefix(headerEnd))
+                self.rxBuffer = Data(self.rxBuffer.dropFirst(headerEnd))
+                self.rxOffset = 0
+                self.handleHandshakeHeader(headerData)
+                return
+            }
+            if self.rxBuffer.count >= LoopbackProxyServer.maxHandshakeBytes {
+                self.sendHttpErrorAndClose(status: 400, reason: "Bad Request")
+                return
+            }
+            if isComplete {
+                self.closeFromClient(closeCode: nil, reason: nil)
+                return
+            }
+            self.receiveHandshakeChunk()
+        }
+    }
+
+    private static func findHeaderTerminator(in data: Data) -> Int? {
+        let count = data.count
+        guard count >= 4 else { return nil }
+        return data.withUnsafeBytes { rawBuf -> Int? in
+            guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            for i in 0...(count - 4) {
+                if ptr[i] == 0x0D && ptr[i + 1] == 0x0A && ptr[i + 2] == 0x0D && ptr[i + 3] == 0x0A {
+                    return i + 4
+                }
+            }
+            return nil
+        }
+    }
+
+    private func handleHandshakeHeader(_ headerData: Data) {
+        guard let headerText = String(data: headerData, encoding: .isoLatin1) else {
+            sendHttpErrorAndClose(status: 400, reason: "Bad Request")
+            return
+        }
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first, !requestLine.isEmpty else {
+            sendHttpErrorAndClose(status: 400, reason: "Bad Request")
+            return
+        }
+        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count >= 3, parts[0] == "GET", parts[1] == "/rfb" else {
+            sendHttpErrorAndClose(status: 404, reason: "Not Found")
+            return
+        }
+
+        var upgradeHeader = ""
+        var connectionHeader = ""
+        var wsVersion = ""
+        var wsKey = ""
+        var protocols: [String] = []
+
+        for idx in 1..<lines.count {
+            let line = lines[idx]
+            if line.isEmpty { break }
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            switch name {
+            case "upgrade":
+                upgradeHeader = value
+            case "connection":
+                connectionHeader = connectionHeader.isEmpty ? value : "\(connectionHeader), \(value)"
+            case "sec-websocket-version":
+                wsVersion = value
+            case "sec-websocket-key":
+                wsKey = value
+            case "sec-websocket-protocol":
+                for part in value.split(separator: ",") {
+                    let proto = part.trimmingCharacters(in: .whitespaces)
+                    if !proto.isEmpty { protocols.append(proto) }
+                }
+            default:
+                break
+            }
+        }
+
+        let hasUpgrade = upgradeHeader.lowercased() == "websocket"
+        let hasConnectionUpgrade = connectionHeader
+            .lowercased()
+            .split(separator: ",")
+            .contains { $0.trimmingCharacters(in: .whitespaces) == "upgrade" }
+        let validKey: Bool = {
+            guard wsKey.count == 24, let decoded = Data(base64Encoded: wsKey) else { return false }
+            return decoded.count == 16
+        }()
+        guard hasUpgrade, hasConnectionUpgrade, wsVersion == "13", validKey else {
+            sendHttpErrorAndClose(status: 400, reason: "Bad Request")
+            return
+        }
+
+        guard let server = server,
+              let matched = server.consumeMatchingToken(protocols) else {
+            sendHttpErrorAndClose(status: 403, reason: "Forbidden")
+            return
+        }
+
+        guard let upstreamSock = server.tcpSocket(forId: matched.tcpId),
+              upstreamSock.reserveLoopback() else {
+            sendHttpErrorAndClose(status: 410, reason: "Gone")
+            return
+        }
+        self.upstream = upstreamSock
+        self.phase = .sending101
+
+        let digest = Insecure.SHA1.hash(data: Data((wsKey + LoopbackProxyServer.wsGuid).utf8))
+        let acceptKey = Data(digest).base64EncodedString()
+        let responseText =
+            "HTTP/1.1 101 Switching Protocols\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Accept: \(acceptKey)\r\n" +
+            "Sec-WebSocket-Protocol: \(matched.selectedProtocol)\r\n\r\n"
+
+        connection.send(content: Data(responseText.utf8), completion: .contentProcessed { [weak self] error in
+            guard let self = self, self.phase == .sending101 else { return }
+            if error != nil {
+                self.closeFromClient(closeCode: nil, reason: nil)
+                return
+            }
+            self.handshakeTimer?.cancel()
+            self.handshakeTimer = nil
+            guard let sock = self.upstream else {
+                self.closeFromClient(closeCode: 1001, reason: "Upstream closed")
+                return
+            }
+            self.phase = .open
+            let committed = sock.commitLoopback(
+                onData: { [weak self] data, done in
+                    guard let self = self else {
+                        done()
+                        return
+                    }
+                    self.sendBinary(data, completion: done)
+                },
+                onClose: { [weak self] err in
+                    self?.closeFromUpstream(error: err)
+                }
+            )
+            guard committed else {
+                self.closeFromClient(closeCode: 1001, reason: "Upstream closed")
+                return
+            }
+            self.drainFrames()
+        })
+    }
+
+    private func sendHttpErrorAndClose(status: Int, reason: String) {
+        guard phase != .closed else { return }
+        phase = .closed
+        handshakeTimer?.cancel()
+        handshakeTimer = nil
+        upstream = nil
+        server?.removeClient(self)
+        connection.stateUpdateHandler = nil
+        let resp = "HTTP/1.1 \(status) \(reason)\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        let conn = connection
+        conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+        queue.asyncAfter(deadline: .now() + 0.25) {
+            conn.cancel()
+        }
+    }
+
+    func sendBinary(_ data: Data, completion: @escaping () -> Void) {
+        guard phase == .open, !data.isEmpty else {
+            completion()
+            return
+        }
+        let length = data.count
+        var frame = Data()
+        frame.reserveCapacity(10 + length)
+        frame.append(0x82) // FIN=1, opcode=0x2 (binary)
+        if length <= 125 {
+            frame.append(UInt8(length))
+        } else if length <= 65_535 {
+            frame.append(126)
+            frame.append(UInt8((length >> 8) & 0xFF))
+            frame.append(UInt8(length & 0xFF))
+        } else {
+            frame.append(127)
+            let len64 = UInt64(length)
+            for shift in stride(from: 56, through: 0, by: -8) {
+                frame.append(UInt8((len64 >> shift) & 0xFF))
+            }
+        }
+        frame.append(data)
+        connection.send(content: frame, completion: .contentProcessed { [weak self] error in
+            guard let self = self else {
+                completion()
+                return
+            }
+            if error != nil {
+                self.closeFromClient(closeCode: nil, reason: nil)
+            }
+            completion()
+        })
+    }
+
+    private func sendControlFrame(opcode: UInt8, payload: Data) {
+        guard phase == .open, payload.count <= 125 else { return }
+        var frame = Data()
+        frame.reserveCapacity(2 + payload.count)
+        frame.append(0x80 | (opcode & 0x0F))
+        frame.append(UInt8(payload.count))
+        if !payload.isEmpty {
+            frame.append(payload)
+        }
+        connection.send(content: frame, completion: .contentProcessed { _ in })
+    }
+
+    private static func makeCloseFrame(code: UInt16, reason: String?) -> Data {
+        let reasonBytes: Data
+        if let text = reason, !text.isEmpty {
+            let sanitized = Failure.sanitize(text, fallback: "Upstream TCP closed")
+            reasonBytes = LoopbackProxyServer.truncateUtf8(sanitized, maxBytes: 123)
+        } else {
+            reasonBytes = Data()
+        }
+        var frame = Data()
+        frame.reserveCapacity(4 + reasonBytes.count)
+        frame.append(0x88) // FIN=1, opcode=0x8 (close)
+        frame.append(UInt8(2 + reasonBytes.count))
+        frame.append(UInt8((code >> 8) & 0xFF))
+        frame.append(UInt8(code & 0xFF))
+        if !reasonBytes.isEmpty {
+            frame.append(reasonBytes)
+        }
+        return frame
+    }
+
+    private func receiveMoreFrameBytes() {
+        guard phase == .open else { return }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
+            guard let self = self, self.phase == .open else { return }
+            if error != nil {
+                self.closeFromClient(closeCode: nil, reason: nil)
+                return
+            }
+            if let data = data, !data.isEmpty {
+                self.rxBuffer.append(data)
+                self.drainFrames()
+                return
+            }
+            if isComplete {
+                self.closeFromClient(closeCode: nil, reason: nil)
+                return
+            }
+            self.receiveMoreFrameBytes()
+        }
+    }
+
+    private func compactRxBufferIfNeeded() {
+        if rxOffset == rxBuffer.count {
+            rxBuffer.removeAll(keepingCapacity: true)
+            rxOffset = 0
+        } else if rxOffset >= 4096 {
+            rxBuffer = Data(rxBuffer.dropFirst(rxOffset))
+            rxOffset = 0
+        }
+    }
+
+    private func drainFrames() {
+        guard phase == .open, !draining else { return }
+        draining = true
+
+        while phase == .open {
+            let available = rxBuffer.count - rxOffset
+            guard available >= 2 else {
+                draining = false
+                compactRxBufferIfNeeded()
+                receiveMoreFrameBytes()
+                return
+            }
+
+            let base = rxBuffer.startIndex
+            let b0 = rxBuffer[base + rxOffset]
+            let b1 = rxBuffer[base + rxOffset + 1]
+            let fin = (b0 & 0x80) != 0
+            let rsv = b0 & 0x70
+            let opcode = b0 & 0x0F
+            let masked = (b1 & 0x80) != 0
+            let len7 = Int(b1 & 0x7F)
+
+            if rsv != 0 || !masked {
+                draining = false
+                closeFromClient(closeCode: 1002, reason: "Protocol error")
+                return
+            }
+
+            var headerLen = 2
+            let payloadLen: UInt64
+            if len7 < 126 {
+                payloadLen = UInt64(len7)
+            } else if len7 == 126 {
+                guard available >= 4 else {
+                    draining = false
+                    compactRxBufferIfNeeded()
+                    receiveMoreFrameBytes()
+                    return
+                }
+                payloadLen = (UInt64(rxBuffer[base + rxOffset + 2]) << 8) | UInt64(rxBuffer[base + rxOffset + 3])
+                headerLen = 4
+            } else {
+                guard available >= 10 else {
+                    draining = false
+                    compactRxBufferIfNeeded()
+                    receiveMoreFrameBytes()
+                    return
+                }
+                var v: UInt64 = 0
+                for i in 0..<8 {
+                    v = (v << 8) | UInt64(rxBuffer[base + rxOffset + 2 + i])
+                }
+                if (v & 0x8000_0000_0000_0000) != 0 {
+                    draining = false
+                    closeFromClient(closeCode: 1002, reason: "Protocol error")
+                    return
+                }
+                payloadLen = v
+                headerLen = 10
+            }
+
+            if opcode >= 0x8 {
+                if !fin || payloadLen > 125 {
+                    draining = false
+                    closeFromClient(closeCode: 1002, reason: "Protocol error")
+                    return
+                }
+            } else {
+                switch opcode {
+                case 0x0:
+                    if !inFragmented {
+                        draining = false
+                        closeFromClient(closeCode: 1002, reason: "Unexpected continuation")
+                        return
+                    }
+                case 0x1, 0x2:
+                    if inFragmented {
+                        draining = false
+                        closeFromClient(closeCode: 1002, reason: "Expected continuation")
+                        return
+                    }
+                default:
+                    draining = false
+                    closeFromClient(closeCode: 1002, reason: "Unsupported opcode")
+                    return
+                }
+                if payloadLen > UInt64(LoopbackProxyServer.maxFrameBytes) ||
+                    UInt64(fragBuffer.count) + payloadLen > UInt64(LoopbackProxyServer.maxFrameBytes) {
+                    draining = false
+                    closeFromClient(closeCode: 1009, reason: "Message too big")
+                    return
+                }
+            }
+
+            let frameLen = headerLen + 4 + Int(payloadLen)
+            guard available >= frameLen else {
+                draining = false
+                compactRxBufferIfNeeded()
+                receiveMoreFrameBytes()
+                return
+            }
+
+            let maskOffset = rxOffset + headerLen
+            let mask0 = rxBuffer[base + maskOffset]
+            let mask1 = rxBuffer[base + maskOffset + 1]
+            let mask2 = rxBuffer[base + maskOffset + 2]
+            let mask3 = rxBuffer[base + maskOffset + 3]
+            let payloadStart = maskOffset + 4
+            let len = Int(payloadLen)
+
+            var payload = Data(count: len)
+            if len > 0 {
+                payload.withUnsafeMutableBytes { dstRaw in
+                    rxBuffer.withUnsafeBytes { srcRaw in
+                        guard let dst = dstRaw.bindMemory(to: UInt8.self).baseAddress,
+                              let src = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return }
+                        let masks: (UInt8, UInt8, UInt8, UInt8) = (mask0, mask1, mask2, mask3)
+                        for i in 0..<len {
+                            let m: UInt8
+                            switch i & 3 {
+                            case 0: m = masks.0
+                            case 1: m = masks.1
+                            case 2: m = masks.2
+                            default: m = masks.3
+                            }
+                            dst[i] = src[payloadStart + i] ^ m
+                        }
+                    }
+                }
+            }
+
+            rxOffset += frameLen
+            compactRxBufferIfNeeded()
+
+            if opcode >= 0x8 {
+                switch opcode {
+                case 0x8:
+                    draining = false
+                    closeFromClient(closeCode: 1000, reason: nil)
+                    return
+                case 0x9:
+                    sendControlFrame(opcode: 0xA, payload: payload)
+                case 0xA:
+                    break
+                default:
+                    draining = false
+                    closeFromClient(closeCode: 1002, reason: "Unsupported control opcode")
+                    return
+                }
+                continue
+            }
+
+            let outbound: Data?
+            if fin && !inFragmented {
+                outbound = payload.isEmpty ? nil : payload
+            } else {
+                if !payload.isEmpty {
+                    fragBuffer.append(payload)
+                }
+                if fin {
+                    let assembled = fragBuffer
+                    fragBuffer = Data()
+                    inFragmented = false
+                    outbound = assembled.isEmpty ? nil : assembled
+                } else {
+                    inFragmented = true
+                    outbound = nil
+                }
+            }
+
+            if let dataToSend = outbound {
+                guard let upstreamSock = upstream else {
+                    draining = false
+                    closeFromClient(closeCode: 1001, reason: "Upstream closed")
+                    return
+                }
+                // Release draining flag before handing off async send so completion can re-enter cleanly.
+                draining = false
+                upstreamSock.sendRaw(dataToSend) { [weak self] ok in
+                    guard let self = self, self.phase == .open else { return }
+                    if ok {
+                        self.drainFrames()
+                    } else {
+                        self.closeFromClient(closeCode: 1011, reason: "Upstream send failed")
+                    }
+                }
+                return
+            }
+        }
+        draining = false
+    }
+
+    /// Upstream TCP closed or errored: send WebSocket close frame and cancel without recursively closing upstream.
+    func closeFromUpstream(error: String?) {
+        guard phase != .closed else { return }
+        let wasOpen = (phase == .open)
+        phase = .closed
+        handshakeTimer?.cancel()
+        handshakeTimer = nil
+        upstream = nil
+        rxBuffer.removeAll(keepingCapacity: false)
+        fragBuffer.removeAll(keepingCapacity: false)
+        server?.removeClient(self)
+        connection.stateUpdateHandler = nil
+
+        if wasOpen {
+            let code: UInt16 = error == nil ? 1000 : 1011
+            let frame = LoopbackWsClient.makeCloseFrame(code: code, reason: error)
+            let conn = connection
+            conn.send(content: frame, completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+            queue.asyncAfter(deadline: .now() + 0.5) {
+                conn.cancel()
+            }
+        } else {
+            connection.cancel()
+        }
+    }
+
+    /// Local WS closed, errored, or violated framing: detach or tear down upstream TCP cleanly.
+    func closeFromClient(closeCode: UInt16?, reason: String?) {
+        guard phase != .closed else { return }
+        let wasOpen = (phase == .open)
+        phase = .closed
+        handshakeTimer?.cancel()
+        handshakeTimer = nil
+        rxBuffer.removeAll(keepingCapacity: false)
+        fragBuffer.removeAll(keepingCapacity: false)
+        server?.removeClient(self)
+        connection.stateUpdateHandler = nil
+        let targetUpstream = upstream
+        upstream = nil
+
+        if wasOpen, let code = closeCode {
+            let frame = LoopbackWsClient.makeCloseFrame(code: code, reason: reason)
+            let conn = connection
+            conn.send(content: frame, completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+            queue.asyncAfter(deadline: .now() + 0.25) {
+                conn.cancel()
+            }
+        } else {
+            connection.cancel()
+        }
+
+        targetUpstream?.detachLoopbackOrClose()
     }
 }
 

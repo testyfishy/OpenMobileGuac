@@ -43,6 +43,7 @@ export interface LayerLike {
   y?: number;
   children?: Record<string, unknown>;
   getCanvas?: () => HTMLCanvasElement;
+  getElement?: () => HTMLElement;
   drawImage?: (x: number, y: number, image: unknown) => void;
   setChannelMask?: (mask: number) => void;
   copy?: (
@@ -272,6 +273,16 @@ export function captureDisplayCanvas(display: DisplayLike): {
 } | null {
   if (display.getWidth() <= 0 || display.getHeight() <= 0) return null;
   const def = display.getDefaultLayer();
+  // Opt-10: when a worker owns an OffscreenCanvas overlay on layer 0, reading layer 0's fallback
+  // canvas would either return a blank surface or throw InvalidStateError on a transferred canvas.
+  const layerEl = typeof def.getElement === 'function' ? def.getElement() : null;
+  if (
+    layerEl &&
+    typeof layerEl.querySelector === 'function' &&
+    layerEl.querySelector('canvas[data-omg-offscreen="1"]') !== null
+  ) {
+    return null;
+  }
   const hasChildren = def.children !== undefined && Object.keys(def.children).length > 0;
   if (!hasChildren && typeof def.getCanvas === 'function') {
     const canvas = def.getCanvas();
@@ -279,9 +290,13 @@ export function captureDisplayCanvas(display: DisplayLike): {
       return { canvas, disposable: false };
     }
   }
-  const flat = display.flatten();
-  if (flat.width <= 0 || flat.height <= 0) return null;
-  return { canvas: flat, disposable: true };
+  try {
+    const flat = display.flatten();
+    if (flat.width <= 0 || flat.height <= 0) return null;
+    return { canvas: flat, disposable: true };
+  } catch {
+    return null;
+  }
 }
 
 export class SafeDisplayAdapter {
@@ -465,6 +480,27 @@ export class SafeDisplayAdapter {
   dispose(): void {
     this.disposed = true;
     this.cancelPending();
+  }
+
+  /**
+   * Opt-10 (v2.4): records damage rectangles painted externally on a worker `OffscreenCanvas`
+   * so `onFrameFlushed` receives accurate localized damage for `smartDamageFollow` & `PredictiveEcho`.
+   */
+  recordExternalDamage(
+    rects: readonly {
+      readonly x: number;
+      readonly y: number;
+      readonly width: number;
+      readonly height: number;
+    }[],
+  ): void {
+    if (this.disposed || rects.length === 0) return;
+    for (let i = 0; i < rects.length; i++) {
+      const r = rects[i];
+      if (r && r.width > 0 && r.height > 0) {
+        this.openDamage.push({ x: r.x, y: r.y, w: r.width, h: r.height });
+      }
+    }
   }
 
   /**
