@@ -482,7 +482,7 @@ private actor DictationController {
         let progress: Double
         let phase: String?
         if parakeetDownloading {
-            let snap = parakeetDownloadTracker?.snapshot() ?? (0.0, "listing")
+            let snap = parakeetDownloadTracker?.snapshot() ?? (progress: 0.0, phase: "listing")
             progress = snap.progress
             phase = snap.phase
         } else if downloaded {
@@ -1349,16 +1349,10 @@ private actor DictationController {
 
     private func activateAudioSession() throws {
         let session = AVAudioSession.sharedInstance()
-        let options: AVAudioSession.CategoryOptions
-        if #available(iOS 26.0, *) {
-            options = [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
-        } else {
-            options = [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
-        }
         try session.setCategory(
             .playAndRecord,
             mode: .measurement,
-            options: options
+            options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
         )
         try session.setActive(true)
         audioSessionActivated = true
