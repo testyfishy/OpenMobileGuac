@@ -1,6 +1,10 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { ServerProfile } from '../../core/models/ServerProfile.ts';
-import type { DirectVncBookmark } from '../../core/vnc/directVncUrl.ts';
+import {
+  DIRECT_VNC_SERVER_ID,
+  parseDirectVncTarget,
+  type DirectVncBookmark,
+} from '../../core/vnc/directVncUrl.ts';
 import { EmptyState } from '../components/Feedback.tsx';
 import { Icon } from '../components/Icon.tsx';
 import { IconButton, Screen } from '../components/Screen.tsx';
@@ -13,7 +17,12 @@ import { systemPrefersDark, watchSystemTheme } from '../theme/applyTheme.ts';
 import { resolveTheme } from '../theme/theme.ts';
 import { useSessions } from '../sessions/SessionsContext.ts';
 import { DirectVncDialog } from './DirectVncDialog.tsx';
-import { loadDirectVncBookmarks, removeDirectVncBookmark } from './directVncStore.ts';
+import {
+  loadDirectVncBookmarks,
+  loadDirectVncPassword,
+  registerDirectVncSession,
+  removeDirectVncBookmark,
+} from './directVncStore.ts';
 import { QuickConnect } from './QuickConnect.tsx';
 import { hostOf, isInsecureUrl, reorderMode } from './serverForm.ts';
 import { ShareLinkDialog } from './ShareLinkDialog.tsx';
@@ -36,9 +45,11 @@ export function ServersScreen() {
   const showDemo = demoVisible(settings.showDemo, profiles?.length);
   const [reordering, setReordering] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
-  const [directVncDraft, setDirectVncDraft] = useState<{ address: string; name: string } | null>(
-    null,
-  );
+  const [directVncDraft, setDirectVncDraft] = useState<{
+    address: string;
+    name: string;
+    hasSavedPassword?: boolean;
+  } | null>(null);
   const [directVncBookmarks, setDirectVncBookmarks] = useState<DirectVncBookmark[]>([]);
   const selected = selectedServerId(nav.state);
   const s = strings.servers;
@@ -205,20 +216,71 @@ export function ServersScreen() {
             <ServerRow
               id={b.id}
               name={b.name}
-              subtitle={b.address}
+              subtitle={b.hasSavedPassword ? `${b.address} · Saved password` : b.address}
               badge="Direct VNC"
               badgeKind="dev"
               icon="monitor"
               selected={false}
-              onOpen={() => setDirectVncDraft({ address: b.address, name: b.name })}
+              onOpen={() => {
+                const target = parseDirectVncTarget(b.address);
+                const canTcp =
+                  target !== null &&
+                  (target.scheme !== 'tcp' || Boolean(services.tls.nativePlugin?.openTcp));
+                if (b.hasSavedPassword && target && canTcp && !services.lock.isLocked()) {
+                  void loadDirectVncPassword(services.secure, target.url).then((pw) => {
+                    if (pw !== null) {
+                      registerDirectVncSession(target, pw);
+                      sessions.open(
+                        DIRECT_VNC_SERVER_ID,
+                        'Direct VNC',
+                        {
+                          dataSource: 'direct-vnc',
+                          identifier: target.url,
+                          type: 'c',
+                          name: b.name,
+                          protocol: 'vnc',
+                        },
+                        { confirmed: true },
+                      );
+                    } else {
+                      setDirectVncDraft({
+                        address: b.address,
+                        name: b.name,
+                        hasSavedPassword: b.hasSavedPassword,
+                      });
+                    }
+                  });
+                } else {
+                  setDirectVncDraft({
+                    address: b.address,
+                    name: b.name,
+                    hasSavedPassword: b.hasSavedPassword,
+                  });
+                }
+              }}
               trailing={
-                <IconButton
-                  icon="trash"
-                  label={`Remove ${b.name}`}
-                  onClick={() => {
-                    void removeDirectVncBookmark(services.kv, b.id).then(setDirectVncBookmarks);
-                  }}
-                />
+                <>
+                  <IconButton
+                    icon="edit"
+                    label={`Edit ${b.name}`}
+                    onClick={() =>
+                      setDirectVncDraft({
+                        address: b.address,
+                        name: b.name,
+                        hasSavedPassword: b.hasSavedPassword,
+                      })
+                    }
+                  />
+                  <IconButton
+                    icon="trash"
+                    label={`Remove ${b.name}`}
+                    onClick={() => {
+                      void removeDirectVncBookmark(services.kv, b.id, services.secure).then(
+                        setDirectVncBookmarks,
+                      );
+                    }}
+                  />
+                </>
               }
             />
           </li>
@@ -240,6 +302,7 @@ export function ServersScreen() {
         <DirectVncDialog
           initialAddress={directVncDraft.address}
           initialName={directVncDraft.name}
+          initialHasSavedPassword={directVncDraft.hasSavedPassword}
           onSaved={setDirectVncBookmarks}
           onClose={() => setDirectVncDraft(null)}
         />

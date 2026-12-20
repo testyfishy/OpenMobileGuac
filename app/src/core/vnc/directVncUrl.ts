@@ -21,6 +21,8 @@ export interface DirectVncBookmark {
   readonly id: string;
   readonly name: string;
   readonly address: string;
+  /** True when the user opted to store this bookmark's VNC password in Keychain/Keystore. */
+  readonly hasSavedPassword?: boolean;
 }
 
 export const DIRECT_VNC_SERVER_ID = '__direct_vnc__';

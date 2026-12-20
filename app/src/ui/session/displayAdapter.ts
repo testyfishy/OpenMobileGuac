@@ -180,6 +180,26 @@ type DirectOp =
       readonly g: number;
       readonly b: number;
       readonly a: number;
+    }
+  | {
+      readonly kind: 'blitRgba';
+      readonly layer: LayerLike;
+      readonly x: number;
+      readonly y: number;
+      readonly w: number;
+      readonly h: number;
+      readonly rgba: Uint8ClampedArray<ArrayBuffer>;
+    }
+  | {
+      readonly kind: 'fillRgb';
+      readonly layer: LayerLike;
+      readonly x: number;
+      readonly y: number;
+      readonly w: number;
+      readonly h: number;
+      readonly r: number;
+      readonly g: number;
+      readonly b: number;
     };
 
 const MASK_INVALIDATING_OPS = new Set(['push', 'pop', 'reset', 'resize', 'dispose']);
@@ -289,6 +309,7 @@ export class SafeDisplayAdapter {
   directLayerFlushes = 0;
   directImageDecodes = 0;
   workerTileDecodes = 0;
+  zeroCopyBlits = 0;
 
   private isDirectFlushEnabled(): boolean {
     return this.opts.directLayerFlush ?? getV2Flags().directLayerFlush;
@@ -324,7 +345,53 @@ export class SafeDisplayAdapter {
       case 'fillColor':
         this.origOps.get('fillColor')?.(op.layer, op.r, op.g, op.b, op.a);
         return;
+      case 'blitRgba':
+        this.execBlitRgba(op.layer, op.x, op.y, op.w, op.h, op.rgba);
+        return;
+      case 'fillRgb':
+        this.execFillRgb(op.layer, op.x, op.y, op.w, op.h, op.r, op.g, op.b);
+        return;
     }
+  }
+
+  private execBlitRgba(
+    layer: LayerLike,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    rgba: Uint8ClampedArray<ArrayBuffer>,
+  ): void {
+    const canvas = layer.getCanvas?.();
+    const ctx = canvas?.getContext('2d');
+    if (!ctx) return;
+    if (typeof ImageData === 'function') {
+      ctx.putImageData(new ImageData(rgba, w, h), x, y);
+    } else if (typeof ctx.createImageData === 'function') {
+      const img = ctx.createImageData(w, h);
+      img.data.set(rgba);
+      ctx.putImageData(img, x, y);
+    }
+  }
+
+  private execFillRgb(
+    layer: LayerLike,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    r: number,
+    g: number,
+    b: number,
+  ): void {
+    const canvas = layer.getCanvas?.();
+    const ctx = canvas?.getContext('2d');
+    if (!ctx) return;
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.fillRect(x, y, w, h);
+    ctx.restore();
   }
 
   private runDirectOpOnLayer(op: DirectOp): void {
@@ -346,6 +413,12 @@ export class SafeDisplayAdapter {
         return;
       case 'fillColor':
         op.layer.fillColor?.(op.r, op.g, op.b, op.a);
+        return;
+      case 'blitRgba':
+        this.execBlitRgba(op.layer, op.x, op.y, op.w, op.h, op.rgba);
+        return;
+      case 'fillRgb':
+        this.execFillRgb(op.layer, op.x, op.y, op.w, op.h, op.r, op.g, op.b);
         return;
     }
   }
@@ -386,6 +459,185 @@ export class SafeDisplayAdapter {
   dispose(): void {
     this.disposed = true;
     this.cancelPending();
+  }
+
+  /**
+   * Zero-copy Direct VNC RGBA blit (v2.2): skips BMP encoding, Base64, and Blob allocation,
+   * queuing a direct `putImageData` onto layer 0 in exact frame painter's order.
+   */
+  enqueueDirectRgba(
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    rgba: Uint8ClampedArray<ArrayBuffer>,
+  ): void {
+    if (this.disposed || width <= 0 || height <= 0) return;
+    const layer = this.display.getDefaultLayer();
+    this.zeroCopyBlits++;
+    this.openDamage.push({ x, y, w: width, h: height });
+    if (this.isDirectFlushEnabled() && this.openDirectOps !== null) {
+      this.openDirectOps.push({ kind: 'blitRgba', layer, x, y, w: width, h: height, rgba });
+    } else {
+      this.taintDirectOps();
+      this.openOps.push(() => this.execBlitRgba(layer, x, y, width, height, rgba));
+    }
+  }
+
+  /** Zero-copy Direct VNC solid fill (Tight FillCompression) onto layer 0. */
+  enqueueDirectFill(
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    r: number,
+    g: number,
+    b: number,
+  ): void {
+    if (this.disposed || width <= 0 || height <= 0) return;
+    const layer = this.display.getDefaultLayer();
+    this.zeroCopyBlits++;
+    this.openDamage.push({ x, y, w: width, h: height });
+    if (this.isDirectFlushEnabled() && this.openDirectOps !== null) {
+      this.openDirectOps.push({ kind: 'fillRgb', layer, x, y, w: width, h: height, r, g, b });
+    } else {
+      this.taintDirectOps();
+      this.openOps.push(() => this.execFillRgb(layer, x, y, width, height, r, g, b));
+    }
+  }
+
+  /** Zero-copy Direct VNC CopyRect onto layer 0. */
+  enqueueDirectCopy(
+    srcX: number,
+    srcY: number,
+    width: number,
+    height: number,
+    dstX: number,
+    dstY: number,
+  ): void {
+    if (this.disposed || width <= 0 || height <= 0) return;
+    const layer = this.display.getDefaultLayer();
+    this.zeroCopyBlits++;
+    this.openDamage.push({ x: dstX, y: dstY, w: width, h: height });
+    if (
+      this.isDirectFlushEnabled() &&
+      this.openDirectOps !== null &&
+      typeof layer.copy === 'function'
+    ) {
+      this.openDirectOps.push({
+        kind: 'copy',
+        src: layer,
+        sx: srcX,
+        sy: srcY,
+        sw: width,
+        sh: height,
+        dst: layer,
+        dx: dstX,
+        dy: dstY,
+      });
+    } else {
+      this.taintDirectOps();
+      this.openOps.push(() => {
+        if (typeof layer.copy === 'function') {
+          layer.copy(layer, srcX, srcY, width, height, dstX, dstY);
+        } else {
+          const canvas = layer.getCanvas?.();
+          const ctx = canvas?.getContext('2d');
+          if (canvas && ctx)
+            ctx.drawImage(canvas, srcX, srcY, width, height, dstX, dstY, width, height);
+        }
+      });
+    }
+  }
+
+  /**
+   * Zero-copy Direct VNC TightJPEG decode (v2.2): transfers raw JPEG bytes straight to the
+   * off-main-thread Web Worker (or `createImageBitmap` fallback) with zero Base64 overhead.
+   */
+  enqueueDirectJpeg(
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    jpeg: Uint8Array<ArrayBuffer>,
+  ): void {
+    if (this.disposed || width <= 0 || height <= 0 || jpeg.byteLength === 0) return;
+    const layer = this.display.getDefaultLayer();
+    this.zeroCopyBlits++;
+    this.openDamage.push({ x, y, w: width, h: height });
+
+    const slot: PendingDecode = {
+      settled: false,
+      wireComplete: true,
+      cancelled: false,
+      image: null,
+      closeImage: () => {
+        if (slot.image) {
+          const img = slot.image;
+          slot.image = null;
+          safeCloseResource(img);
+          this.closedResources++;
+        }
+      },
+    };
+    this.openDecodes.push(slot);
+    this.pushDrawSlotOp(layer, x, y, slot);
+
+    const workerPool = this.getTileDecodePool();
+    if (workerPool && workerPool.available) {
+      const job = workerPool.decodeBytes('image/jpeg', jpeg);
+      slot.cancel = job.cancel;
+      void job.promise
+        .then((bitmap) => {
+          if (slot.cancelled || this.disposed) {
+            safeCloseResource(bitmap);
+            this.closedResources++;
+            return;
+          }
+          slot.image = bitmap;
+          this.decodedFrames++;
+          this.workerTileDecodes++;
+        })
+        .catch((err) => {
+          if (slot.cancelled || this.disposed) return;
+          this.decodeErrors++;
+          this.opts.onDecodeError?.('image/jpeg', err);
+        })
+        .finally(() => {
+          slot.settled = true;
+          this.tryFlush();
+        });
+      return;
+    }
+
+    const createBitmap = this.getCreateImageBitmap();
+    if (createBitmap) {
+      const blob = new Blob([jpeg], { type: 'image/jpeg' });
+      void createBitmap(blob)
+        .then((bitmap) => {
+          if (slot.cancelled || this.disposed) {
+            safeCloseResource(bitmap);
+            this.closedResources++;
+            return;
+          }
+          slot.image = bitmap;
+          this.decodedFrames++;
+        })
+        .catch((err) => {
+          if (slot.cancelled || this.disposed) return;
+          this.decodeErrors++;
+          this.opts.onDecodeError?.('image/jpeg', err);
+        })
+        .finally(() => {
+          slot.settled = true;
+          this.tryFlush();
+        });
+      return;
+    }
+
+    // Environment without `createImageBitmap` (e.g., pure Node unit tests)
+    slot.settled = true;
+    this.tryFlush();
   }
 
   private install(): void {

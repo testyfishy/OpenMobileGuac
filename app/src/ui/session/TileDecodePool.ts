@@ -12,7 +12,7 @@ import type { TileWorkerRequest, TileWorkerResponse } from './tileDecodeWorker.t
 export interface TileWorkerLike {
   onmessage: ((ev: { readonly data: TileWorkerResponse }) => void) | null;
   onerror: ((ev: unknown) => void) | null;
-  postMessage(msg: TileWorkerRequest): void;
+  postMessage(msg: TileWorkerRequest, transfer?: Transferable[]): void;
   terminate(): void;
 }
 
@@ -63,6 +63,57 @@ export class TileDecodePool {
       this.pending.set(id, jobRef);
       try {
         this.worker?.postMessage({ type: 'decode', id, mimetype, chunks });
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err);
+      }
+    });
+
+    const cancel = () => {
+      if (!jobRef || jobRef.cancelled) return;
+      jobRef.cancelled = true;
+      this.cancelled++;
+      if (this.pending.delete(id)) {
+        try {
+          this.worker?.postMessage({ type: 'cancel', id });
+        } catch {
+          // ignore
+        }
+        jobRef.reject(new Error('Cancelled'));
+      }
+    };
+
+    return { promise, cancel };
+  }
+
+  /**
+   * Zero-copy binary decode (v2.2 Direct VNC TightJPEG): transfers raw JPEG/PNG/WebP bytes
+   * directly to the worker with zero Base64 overhead.
+   */
+  decodeBytes(
+    mimetype: string,
+    bytes: Uint8Array<ArrayBuffer>,
+  ): { readonly promise: Promise<CloseableImage>; readonly cancel: () => void } {
+    if (!this.worker || this.broken) {
+      return {
+        promise: Promise.reject(new Error('TileDecodePool unavailable')),
+        cancel: () => undefined,
+      };
+    }
+
+    const id = this.nextId++;
+    this.dispatched++;
+    let jobRef: PendingJob | null = null;
+    const buf =
+      bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+        ? bytes.buffer
+        : bytes.slice().buffer;
+
+    const promise = new Promise<CloseableImage>((resolve, reject) => {
+      jobRef = { resolve, reject, cancelled: false };
+      this.pending.set(id, jobRef);
+      try {
+        this.worker?.postMessage({ type: 'decodeBytes', id, mimetype, bytes: buf }, [buf]);
       } catch (err) {
         this.pending.delete(id);
         reject(err);

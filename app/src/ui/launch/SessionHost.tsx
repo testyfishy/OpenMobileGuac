@@ -44,7 +44,11 @@ import { classifyDeviceProfile, deviceProfileDefaults } from '../session/deviceP
 import { readNativeDuoScreen } from '../session/platform.ts';
 import { strings } from '../strings.ts';
 import { guacamoleProtocolDeps, sessionTransportFor } from '../tls/nativeTunnel.ts';
-import { getDirectVncSession } from '../servers/directVncStore.ts';
+import {
+  getDirectVncSession,
+  loadDirectVncPassword,
+  registerDirectVncSession,
+} from '../servers/directVncStore.ts';
 import { deviceTimezone, makeConnectDataBuilder } from './connectData.ts';
 import { installKeepAwake } from './keepAwake.ts';
 import { currentMediaSupport } from './mediaSupport.ts';
@@ -237,9 +241,12 @@ export default function SessionHost({
       const entry = getDirectVncSession(target.identifier);
       const parsed = entry?.target ?? parseDirectVncTarget(target.identifier);
       if (!parsed) throw new Error('Invalid Direct VNC address');
+      const q = settingsRef.current.quality;
+      const jpegQuality = q === 'best' ? 8 : q === 'auto' ? 7 : q === 'low' ? 4 : 6;
       return new DirectVncTunnel({
         target: parsed,
         password: entry?.password ?? '',
+        jpegQuality,
         nativePlugin: services.tls.nativePlugin,
         makeStatus: guacamoleProtocolDeps.makeStatus,
       });
@@ -250,12 +257,23 @@ export default function SessionHost({
     return sessionTransportFor(services.tls).createTunnel(auth);
   }, [isDemo, isDirectVnc, services.auth, services.tls, serverId, target.identifier]);
 
-  // AUDIT #3: no (re)connect sends the stored token while the app lock is up.
-  const connectGate = useCallback(
-    () =>
-      !isDemo && !isDirectVnc && services.lock.isLocked() ? services.lock.whenUnlocked() : null,
-    [isDemo, isDirectVnc, services.lock],
-  );
+  // AUDIT #3: no (re)connect sends the stored token while the app lock is up; for Direct VNC,
+  // also re-hydrate any Keychain-saved password into memory after unlock before opening TCP.
+  const connectGate = useCallback(() => {
+    if (isDemo) return null;
+    const waitUnlock = services.lock.isLocked() ? services.lock.whenUnlocked() : null;
+    if (isDirectVnc && !getDirectVncSession(target.identifier)) {
+      const parsed = parseDirectVncTarget(target.identifier);
+      if (parsed) {
+        return (waitUnlock ?? Promise.resolve()).then(async () => {
+          if (getDirectVncSession(target.identifier)) return;
+          const saved = await loadDirectVncPassword(services.secure, parsed.url);
+          if (saved !== null) registerDirectVncSession(parsed, saved);
+        });
+      }
+    }
+    return waitUnlock;
+  }, [isDemo, isDirectVnc, services.lock, services.secure, target.identifier]);
 
   const buildConnectData = useMemo(
     () =>

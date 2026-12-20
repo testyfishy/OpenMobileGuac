@@ -1,11 +1,13 @@
 /**
- * DirectVncTunnel (v2.1): Guacamole `TunnelLike` implementation speaking RFB 3.8 directly to
- * a LAN VNC server (via native TCP `PinnedTls.openTcp` with `TCP_NODELAY`, or WebSocket RFB
- * `ws://` / `wss://`), completely bypassing Apache Guacamole (`guacd`)!
+ * DirectVncTunnel (v2.2): Guacamole `TunnelLike` implementation speaking RFB 3.8 directly to
+ * a LAN/Tailscale VNC server (via native TCP `PinnedTls.openTcp` with `TCP_NODELAY`, or
+ * WebSocket RFB `ws://` / `wss://`), completely bypassing Apache Guacamole (`guacd`)!
  *
- * Because it implements `TunnelLike`, the entire OMG SessionController, SafeDisplayAdapter,
- * iPad Air 13" / iPhone Duo layouts, trackpad, keyboard, and Live Telemetry HUD work identically
- * with zero UI duplication.
+ * When a `DirectVncDisplaySink` is attached (wired automatically by `SessionController` to
+ * `SafeDisplayAdapter`), `Raw`/`ZRLE`/`Tight` RGBA rects blit zero-copy via `putImageData`,
+ * `Tight Fill` uses `fillRect`, `CopyRect` runs GPU-to-GPU, `TightJPEG` transfers raw JPEG
+ * bytes straight to the off-main-thread Web Worker (`createImageBitmap`), and `RichCursor`
+ * drives OMG's 120 Hz local cursor overlay with 0 ms pointer latency.
  */
 
 import type { PluginListenerHandle } from '@capacitor/core';
@@ -13,7 +15,7 @@ import { base64ToBytes, bytesToBase64 } from '../../session/transfer/savedFiles.
 import type { NativeTcpEvent, PinnedTlsPlugin } from '../tls/plugin.ts';
 import { TunnelState, type StatusLike, type TunnelLike } from '../transport/TunnelLike.ts';
 import type { DirectVncTarget } from './directVncUrl.ts';
-import { encodeBgraToBmp, RfbClient, type RfbRect } from './RfbProtocol.ts';
+import { encodeRgbaToBmp, RfbClient, type RfbRect } from './RfbProtocol.ts';
 
 const Code = {
   SUCCESS: 0x0000,
@@ -22,9 +24,54 @@ const Code = {
   CLIENT_UNAUTHORIZED: 0x0301,
 } as const;
 
+export interface DirectVncDisplaySink {
+  blitRgba(
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    rgba: Uint8ClampedArray<ArrayBuffer>,
+  ): void;
+  fillRect(
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    r: number,
+    g: number,
+    b: number,
+  ): void;
+  copyRect(
+    srcX: number,
+    srcY: number,
+    width: number,
+    height: number,
+    dstX: number,
+    dstY: number,
+  ): void;
+  drawJpeg(
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    jpeg: Uint8Array<ArrayBuffer>,
+  ): void;
+  setCursor(
+    hotspotX: number,
+    hotspotY: number,
+    width: number,
+    height: number,
+    rgba: Uint8ClampedArray<ArrayBuffer>,
+  ): void;
+}
+
 export interface DirectVncTunnelOptions {
   readonly target: DirectVncTarget;
   readonly password?: string;
+  /** Tight JPEG quality level 0..9 (default 6). */
+  readonly jpegQuality?: number;
+  /** Tight zlib compression level 0..9 (default 2). */
+  readonly compressionLevel?: number;
   readonly nativePlugin?: PinnedTlsPlugin;
   readonly makeStatus: (code: number, message?: string) => StatusLike;
   /** Injectable binary WebSocket factory for deterministic tests. */
@@ -44,6 +91,8 @@ export class DirectVncTunnel implements TunnelLike {
 
   private readonly target: DirectVncTarget;
   private readonly password: string;
+  private readonly jpegQuality: number | undefined;
+  private readonly compressionLevel: number | undefined;
   private readonly nativePlugin: PinnedTlsPlugin | undefined;
   private readonly makeStatus: (code: number, message?: string) => StatusLike;
   private readonly createWebSocket: ((url: string) => WebSocket) | undefined;
@@ -52,6 +101,7 @@ export class DirectVncTunnel implements TunnelLike {
   private ws: WebSocket | null = null;
   private tcpId: string | null = null;
   private tcpListener: PluginListenerHandle | null = null;
+  private displaySink: DirectVncDisplaySink | null = null;
   private nextStreamId = 1;
   private clipboardStreamId: string | null = null;
   private clipboardChunks: Uint8Array[] = [];
@@ -59,9 +109,42 @@ export class DirectVncTunnel implements TunnelLike {
   constructor(options: DirectVncTunnelOptions) {
     this.target = options.target;
     this.password = options.password ?? '';
+    this.jpegQuality = options.jpegQuality;
+    this.compressionLevel = options.compressionLevel;
     this.nativePlugin = options.nativePlugin;
     this.makeStatus = options.makeStatus;
     this.createWebSocket = options.createWebSocket;
+  }
+
+  /** Attach or detach the zero-copy canvas sink (wired by `SessionController`). */
+  attachDisplaySink(sink: DirectVncDisplaySink | null): void {
+    this.displaySink = sink;
+  }
+
+  /** Inspect live RFB encoding stats (for diagnostics & A/B benchmarks). */
+  getRfbStats(): {
+    readonly rawRects: number;
+    readonly copyRects: number;
+    readonly zrleRects: number;
+    readonly tightFillRects: number;
+    readonly tightJpegRects: number;
+    readonly tightBasicRects: number;
+    readonly cursorRects: number;
+    readonly continuousUpdates: boolean;
+    readonly zeroCopyActive: boolean;
+  } {
+    const r = this.rfb;
+    return {
+      rawRects: r?.rawRects ?? 0,
+      copyRects: r?.copyRects ?? 0,
+      zrleRects: r?.zrleRects ?? 0,
+      tightFillRects: r?.tightFillRects ?? 0,
+      tightJpegRects: r?.tightJpegRects ?? 0,
+      tightBasicRects: r?.tightBasicRects ?? 0,
+      cursorRects: r?.cursorRects ?? 0,
+      continuousUpdates: r?.continuousUpdatesActive ?? false,
+      zeroCopyActive: this.displaySink !== null,
+    };
   }
 
   isConnected(): boolean {
@@ -97,8 +180,10 @@ export class DirectVncTunnel implements TunnelLike {
         return;
       }
       case 'sync': {
-        // Closed-loop pacing: ask VNC server for the next incremental update right after presenting!
-        this.rfb.requestUpdate(true);
+        // Closed-loop pacing when server lacks ContinuousUpdates; otherwise server streams freely.
+        if (!this.rfb.continuousUpdatesActive) {
+          this.rfb.requestUpdate(true);
+        }
         return;
       }
       case 'size': {
@@ -118,7 +203,7 @@ export class DirectVncTunnel implements TunnelLike {
           try {
             this.clipboardChunks.push(base64ToBytes(String(elements[2] ?? '')));
           } catch {
-            // ignore bad base64
+            // ignore malformed clipboard chunk
           }
         }
         return;
@@ -128,22 +213,18 @@ export class DirectVncTunnel implements TunnelLike {
           this.clipboardStreamId !== null &&
           String(elements[1] ?? '') === this.clipboardStreamId
         ) {
+          this.clipboardStreamId = null;
           let total = 0;
           for (const c of this.clipboardChunks) total += c.byteLength;
-          const all = new Uint8Array(total);
-          let pos = 0;
+          const merged = new Uint8Array(total);
+          let off = 0;
           for (const c of this.clipboardChunks) {
-            all.set(c, pos);
-            pos += c.byteLength;
+            merged.set(c, off);
+            off += c.byteLength;
           }
-          this.clipboardStreamId = null;
           this.clipboardChunks = [];
-          this.rfb.sendClipboard(new TextDecoder('utf-8').decode(all));
+          this.rfb.sendClipboard(new TextDecoder('utf-8').decode(merged));
         }
-        return;
-      }
-      case 'disconnect': {
-        this.disconnect();
         return;
       }
       default:
@@ -159,6 +240,8 @@ export class DirectVncTunnel implements TunnelLike {
 
     const rfb = new RfbClient({
       password: this.password,
+      ...(this.jpegQuality !== undefined ? { jpegQuality: this.jpegQuality } : {}),
+      ...(this.compressionLevel !== undefined ? { compressionLevel: this.compressionLevel } : {}),
       callbacks: {
         sendBytes: (bytes) => this.writeRaw(bytes),
         onReady: ({ width, height, name }) => {
@@ -245,7 +328,7 @@ export class DirectVncTunnel implements TunnelLike {
           timeoutMs: 12_000,
         });
       })
-      .catch((err) => {
+      .catch((err: unknown) => {
         if (this.tcpId !== id) return;
         this.closeWithStatus(
           this.makeStatus(
@@ -311,11 +394,35 @@ export class DirectVncTunnel implements TunnelLike {
 
   private emitFrame(rects: readonly RfbRect[]): void {
     if (this.state === TunnelState.CLOSED) return;
+    const sink = this.displaySink;
+
     for (const r of rects) {
       if (r.kind === 'desktopSize') {
         this.oninstruction?.('size', ['0', String(r.width), String(r.height)]);
-      } else if (r.kind === 'copy') {
-        // Guacamole `copy`: srcLayer, srcX, srcY, w, h, mask (12 = SRC_OVER), dstLayer, dstX, dstY
+        continue;
+      }
+
+      if (r.kind === 'cursor') {
+        sink?.setCursor(r.hotspotX, r.hotspotY, r.width, r.height, r.rgba);
+        continue;
+      }
+
+      if (sink) {
+        // Zero-copy fast path directly into SafeDisplayAdapter!
+        if (r.kind === 'raw' && r.width > 0 && r.height > 0) {
+          sink.blitRgba(r.x, r.y, r.width, r.height, r.rgba);
+        } else if (r.kind === 'fill' && r.width > 0 && r.height > 0) {
+          sink.fillRect(r.x, r.y, r.width, r.height, r.r, r.g, r.b);
+        } else if (r.kind === 'copy' && r.width > 0 && r.height > 0) {
+          sink.copyRect(r.srcX, r.srcY, r.width, r.height, r.x, r.y);
+        } else if (r.kind === 'jpeg' && r.width > 0 && r.height > 0) {
+          sink.drawJpeg(r.x, r.y, r.width, r.height, r.jpeg);
+        }
+        continue;
+      }
+
+      // Fallback Guacamole instruction bridge when no direct display sink is attached.
+      if (r.kind === 'copy') {
         this.oninstruction?.('copy', [
           '0',
           String(r.srcX),
@@ -327,9 +434,23 @@ export class DirectVncTunnel implements TunnelLike {
           String(r.x),
           String(r.y),
         ]);
+      } else if (r.kind === 'fill' && r.width > 0 && r.height > 0) {
+        this.oninstruction?.('rect', [
+          '0',
+          String(r.x),
+          String(r.y),
+          String(r.width),
+          String(r.height),
+        ]);
+        this.oninstruction?.('cfill', ['12', '0', String(r.r), String(r.g), String(r.b), '255']);
+      } else if (r.kind === 'jpeg' && r.width > 0 && r.height > 0) {
+        const sid = String(this.nextStreamId++);
+        this.oninstruction?.('img', [sid, '12', '0', 'image/jpeg', String(r.x), String(r.y)]);
+        this.oninstruction?.('blob', [sid, bytesToBase64(r.jpeg)]);
+        this.oninstruction?.('end', [sid]);
       } else if (r.kind === 'raw' && r.width > 0 && r.height > 0) {
         const sid = String(this.nextStreamId++);
-        const bmp = encodeBgraToBmp(r.bgra, r.width, r.height);
+        const bmp = encodeRgbaToBmp(r.rgba, r.width, r.height);
         this.oninstruction?.('img', [sid, '12', '0', 'image/bmp', String(r.x), String(r.y)]);
         this.oninstruction?.('blob', [sid, bytesToBase64(bmp)]);
         this.oninstruction?.('end', [sid]);

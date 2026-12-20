@@ -27,6 +27,7 @@ import {
   type Quality,
 } from '../../session/viewport/remoteSize.ts';
 import { TunnelState, type TunnelLike } from '../../core/transport/TunnelLike.ts';
+import { DirectVncTunnel } from '../../core/vnc/DirectVncTunnel.ts';
 import {
   GestureRecognizer,
   type Gesture,
@@ -1350,6 +1351,7 @@ export class SessionController {
     display.scale(1);
     // Pillar 1 & 2 & 3: resource-safe decode wrapper (VideoFrame/ImageDecoder/ImageBitmap
     // close + deadlock immunity), localized damage tracking, and SyncGovernor ACK pacing.
+    if (tunnel instanceof DirectVncTunnel) tunnel.attachDisplaySink(null);
     this.displayAdapter?.dispose();
     this.displayAdapter = new SafeDisplayAdapter(display as unknown as DisplayLike, {
       earlySyncPipeline: true,
@@ -1404,6 +1406,36 @@ export class SessionController {
         this.log('warn', `Skipped malformed remote image tile (${mimetype})`);
       },
     });
+    if (tunnel instanceof DirectVncTunnel) {
+      const adapter = this.displayAdapter;
+      tunnel.attachDisplaySink({
+        blitRgba: (x, y, w, h, rgba) => adapter.enqueueDirectRgba(x, y, w, h, rgba),
+        fillRect: (x, y, w, h, r, g, b) => adapter.enqueueDirectFill(x, y, w, h, r, g, b),
+        copyRect: (sx, sy, w, h, dx, dy) => adapter.enqueueDirectCopy(sx, sy, w, h, dx, dy),
+        drawJpeg: (x, y, w, h, jpeg) => adapter.enqueueDirectJpeg(x, y, w, h, jpeg),
+        setCursor: (hx, hy, w, h, rgba) => {
+          if (!live()) return;
+          if (w <= 0 || h <= 0) {
+            this.setCursorImage(null, 0, 0);
+            return;
+          }
+          const c = document.createElement('canvas');
+          c.width = w;
+          c.height = h;
+          const ctx = c.getContext('2d');
+          if (ctx) {
+            if (typeof ImageData === 'function') {
+              ctx.putImageData(new ImageData(rgba, w, h), 0, 0);
+            } else {
+              const img = ctx.createImageData(w, h);
+              img.data.set(rgba);
+              ctx.putImageData(img, 0, 0);
+            }
+          }
+          this.setCursorImage(c, hx, hy);
+        },
+      });
+    }
     this.startGovernorWatchdog(live);
     // Frame statistics computed by the library from `sync` timing (Display.js
     // `notifyFlushed`), for the info sheet. Under Opt-4 (`zeroThrashHotPath`), keep
@@ -1486,6 +1518,7 @@ export class SessionController {
     client.onleave = null;
     this.mic.stop();
     this.setViewers(null);
+    if (tunnel instanceof DirectVncTunnel) tunnel.attachDisplaySink(null);
     this.displayAdapter?.dispose();
     this.displayAdapter = null;
     this.clearSyncAckTimer();

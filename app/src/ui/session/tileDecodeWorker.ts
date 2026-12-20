@@ -16,6 +16,12 @@ export type TileWorkerRequest =
       readonly chunks: readonly string[];
     }
   | {
+      readonly type: 'decodeBytes';
+      readonly id: number;
+      readonly mimetype: string;
+      readonly bytes: ArrayBuffer;
+    }
+  | {
       readonly type: 'cancel';
       readonly id: number;
     };
@@ -71,18 +77,23 @@ function initTileWorker(scope: WorkerGlobalLike): void {
       return;
     }
 
-    const { id, mimetype, chunks } = msg;
+    const { id, mimetype } = msg;
     if (cancelledIds.delete(id)) return;
 
     void (async () => {
       try {
-        const parts: Uint8Array<ArrayBuffer>[] = [];
-        for (let i = 0; i < chunks.length; i++) {
-          const b64 = chunks[i];
-          if (b64 && b64.length > 0) parts.push(decodeBase64InWorker(b64));
+        let blob: Blob;
+        if (msg.type === 'decodeBytes') {
+          blob = new Blob([msg.bytes], { type: mimetype });
+        } else {
+          const parts: Uint8Array<ArrayBuffer>[] = [];
+          for (let i = 0; i < msg.chunks.length; i++) {
+            const b64 = msg.chunks[i];
+            if (b64 && b64.length > 0) parts.push(decodeBase64InWorker(b64));
+          }
+          if (cancelledIds.delete(id)) return;
+          blob = new Blob(parts, { type: mimetype });
         }
-        if (cancelledIds.delete(id)) return;
-        const blob = new Blob(parts, { type: mimetype });
         const bitmap = await createImageBitmap(blob);
         if (cancelledIds.delete(id)) {
           bitmap.close();

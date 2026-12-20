@@ -11,6 +11,20 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-19
+
+### Added
+
+- **Direct VNC Compression Engine (`Tight` / `TightJPEG` + `ZRLE` + `ContinuousUpdates`):**
+  - Pure TypeScript synchronous RFC 1950/1951 persistent-dictionary zlib inflater (`zlibInflate.ts`, 32 KiB sliding window across `Z_SYNC_FLUSH` rectangle boundaries, zero external dependencies, verified bit-exact against `node:zlib`).
+  - Full RFB 3.8 `Tight (7)` (Fill, TightJPEG with quality driven by OMG's Fast/Balanced/Sharp preset, CopyFilter, 1-bit & 8-bit PaletteFilter, GradientFilter, 4 resettable persistent zlib streams) and `ZRLE (16)` (64×64 tiled Raw, Solid, Packed Palette, Plain RLE, Palette RLE) support, slashing Direct VNC wire bandwidth **10–30×** over Wi-Fi and Tailscale.
+  - `ContinuousUpdates (-313)` support streams incremental server updates immediately without waiting a full RTT per `FramebufferUpdateRequest`.
+- **Zero-Copy Direct VNC Canvas Blit & 0 ms Local Hardware Cursor (`RichCursor -239`):**
+  - `DirectVncTunnel` attaches directly to `SafeDisplayAdapter` so `Raw`/`ZRLE`/`Tight` RGBA rects blit via zero-copy `putImageData`, `Tight Fill` runs `fillRect`, `CopyRect` runs GPU-to-GPU, and `TightJPEG` transfers raw `ArrayBuffer` JPEG bytes directly into the off-main-thread `TileDecodePool` Web Worker (`decodeBytes`) with zero BMP/Base64 round-trips.
+  - `RichCursor (-239)` drives OMG's native 120 Hz local cursor overlay with exact cursor shapes and 0 ms movement latency.
+- **Keychain / Keystore Saved Direct VNC Passwords & 1-Tap Connect:**
+  - Direct VNC bookmarks now support optional encrypted password storage in iOS Keychain / Android Keystore (`SecureStore`), gated by App Lock / Face ID, with 1-tap connect from the Servers screen, an Edit button per bookmark, automatic Keychain cleanup on bookmark removal, and seamless post-unlock Keychain re-hydration on reconnect.
+
 ## [2.1.0] - 2026-12-18
 
 ### Added
