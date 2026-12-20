@@ -12,6 +12,9 @@
 import { Capacitor } from '@capacitor/core';
 import {
   CRISP_TEXT_MODES,
+  DICTATION_COMMIT_MODES,
+  DICTATION_DELIVERY_MODES,
+  DICTATION_ENGINES,
   INPUT_RANGES,
   LEGACY_SESSION_KEYS,
   RECEIVED_FILES_MODES,
@@ -19,6 +22,9 @@ import {
   TABLET_KEYBOARD_LAYOUTS,
   TAP_DISMISS_MODES,
   type CrispTextMode,
+  type DictationCommitSetting,
+  type DictationDeliverySetting,
+  type DictationEngineSetting,
   type ReceivedFilesMode,
   type RemoteFilesPolicy,
   type TabletKeyboardLayout,
@@ -478,6 +484,39 @@ export const SETTING_DESCRIPTORS: readonly SettingDescriptor[] = [
     hint: () => S().options.keySetHint,
     summary: (s, ctx) => ctx.keySetName(s.keySet),
   },
+  {
+    key: 'dictationEngine',
+    section: 'keyboard',
+    control: 'choice',
+    options: DICTATION_ENGINES,
+    label: () => S().options.dictationEngine,
+    hint: () => S().options.dictationEngineHint,
+    optionLabel: (v) => S().options.dictationEngines[v as DictationEngineSetting] ?? v,
+  },
+  {
+    key: 'dictationCommitMode',
+    section: 'keyboard',
+    control: 'choice',
+    options: DICTATION_COMMIT_MODES,
+    label: () => S().options.dictationCommitMode,
+    hint: () => S().options.dictationCommitModeHint,
+    optionLabel: (v) => S().options.dictationCommitModes[v as DictationCommitSetting] ?? v,
+  },
+  {
+    key: 'dictationDelivery',
+    section: 'keyboard',
+    control: 'choice',
+    options: DICTATION_DELIVERY_MODES,
+    label: () => S().options.dictationDelivery,
+    hint: () => S().options.dictationDeliveryHint,
+    optionLabel: (v) => S().options.dictationDeliveries[v as DictationDeliverySetting] ?? v,
+  },
+  sw(
+    'dictationAutoEnter',
+    'keyboard',
+    () => S().options.dictationAutoEnter,
+    () => S().options.dictationAutoEnterHint,
+  ),
 
   // ---- Display
   {

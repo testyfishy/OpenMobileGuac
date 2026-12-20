@@ -49,7 +49,9 @@
 	<key>NSFaceIDUsageDescription</key>
 	<string>OpenMobileGuac uses Face ID, when you turn on the app lock, to unlock the app and your saved server credentials.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>OpenMobileGuac sends your microphone to a remote computer only while you turn on “Send microphone” in a session, for example for calls or dictation on that computer.</string>
+	<string>OpenMobileGuac uses your microphone for remote desktop microphone forwarding (only while “Send microphone” is on) and for optional on-device voice dictation into your remote desktop.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>OpenMobileGuac uses on-device speech recognition for optional local voice dictation into your remote desktop. Speech is processed locally on your device.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>OpenMobileGuac connects to the remote desktop servers you add, which are often on your local or private network.</string>
 	<key>NSBonjourServices</key>

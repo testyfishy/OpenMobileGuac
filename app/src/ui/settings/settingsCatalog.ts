@@ -247,6 +247,16 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
           'ibeamTypePill',
         ],
       },
+      {
+        id: 'dictation',
+        title: () => sessionStrings.dictation.title,
+        items: [
+          'dictationEngine',
+          'dictationCommitMode',
+          'dictationDelivery',
+          'dictationAutoEnter',
+        ],
+      },
       { id: 'advanced', title: () => P().advanced, items: ['commandKey'], advanced: true },
     ],
   },

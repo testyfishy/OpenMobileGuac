@@ -225,7 +225,24 @@ export interface SessionSettings {
   telemetryHud?: boolean;
   /** Opt-12: Native-resolution WebGL Catmull-Rom + AMD FidelityFX CAS crisp text sharpening. */
   crispText?: CrispTextMode;
+
+  // ---- On-device live voice dictation (v3.0)
+  /** Speech engine preference (`auto` picks platform default; `parakeet` picks Hex CoreML on iOS). */
+  dictationEngine?: DictationEngineSetting;
+  /** `clause`: auto-paste each clause with full-paragraph context; `stop`: send all on mic off. */
+  dictationCommitMode?: DictationCommitSetting;
+  /** `paste`: remote clipboard + Ctrl+V / Ctrl+Shift+V; `type`: direct keystrokes. */
+  dictationDelivery?: DictationDeliverySetting;
+  /** Send Enter automatically after the final clause is delivered on mic stop / manual Send. */
+  dictationAutoEnter?: boolean;
 }
+
+export type DictationEngineSetting = 'auto' | 'apple' | 'parakeet';
+export const DICTATION_ENGINES: readonly DictationEngineSetting[] = ['auto', 'apple', 'parakeet'];
+export type DictationCommitSetting = 'clause' | 'stop';
+export const DICTATION_COMMIT_MODES: readonly DictationCommitSetting[] = ['clause', 'stop'];
+export type DictationDeliverySetting = 'paste' | 'type';
+export const DICTATION_DELIVERY_MODES: readonly DictationDeliverySetting[] = ['paste', 'type'];
 
 export type CrispTextMode = 'off' | 'subtle' | 'crisp';
 export const CRISP_TEXT_MODES: readonly CrispTextMode[] = ['off', 'subtle', 'crisp'];
@@ -321,6 +338,10 @@ export const DEFAULT_SESSION_SETTINGS: ResolvedSessionSettings = {
   precisionLoupe: false,
   telemetryHud: false,
   crispText: 'crisp',
+  dictationEngine: 'auto',
+  dictationCommitMode: 'clause',
+  dictationDelivery: 'paste',
+  dictationAutoEnter: false,
 };
 
 export const MIN_POINTER_SPEED = 0.25;
@@ -475,6 +496,18 @@ export function normalizeSessionSettings(
     precisionLoupe: bool(raw['precisionLoupe'], d.precisionLoupe),
     telemetryHud: bool(raw['telemetryHud'], d.telemetryHud),
     crispText: oneOf(raw['crispText'], CRISP_TEXT_MODES, d.crispText),
+    dictationEngine: oneOf(raw['dictationEngine'], DICTATION_ENGINES, d.dictationEngine),
+    dictationCommitMode: oneOf(
+      raw['dictationCommitMode'],
+      DICTATION_COMMIT_MODES,
+      d.dictationCommitMode,
+    ),
+    dictationDelivery: oneOf(
+      raw['dictationDelivery'],
+      DICTATION_DELIVERY_MODES,
+      d.dictationDelivery,
+    ),
+    dictationAutoEnter: bool(raw['dictationAutoEnter'], d.dictationAutoEnter),
   };
 }
 
@@ -546,6 +579,10 @@ export const INPUT_SETTING_KEYS = [
   'precisionLoupe',
   'telemetryHud',
   'crispText',
+  'dictationEngine',
+  'dictationCommitMode',
+  'dictationDelivery',
+  'dictationAutoEnter',
 ] as const satisfies readonly (keyof SessionSettings)[];
 
 /**

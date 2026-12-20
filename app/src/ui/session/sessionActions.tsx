@@ -27,9 +27,11 @@ import {
 import { sessionStrings } from './sessionStrings.ts';
 import type { ToolbarAction } from './toolbarItems.ts';
 
+export type SessionActionId = ToolbarAction | 'dictate';
+
 /** One session action as the toolbar, the More sheet and the toolbar editor show it. */
 export interface SessionAction {
-  readonly id: ToolbarAction;
+  readonly id: SessionActionId;
   readonly icon: ReactNode;
   /** Short label under the toolbar icon. */
   readonly label: string;
@@ -37,6 +39,8 @@ export interface SessionAction {
   readonly name: string;
   /** On/off state (keyboard up, extra keys shown, trackpad mode, muted). */
   readonly pressed?: boolean;
+  /** Live active indicator (e.g. voice dictation actively listening). */
+  readonly live?: boolean;
   /** Not offered for this connection (e.g. Ctrl+Alt+Del in a terminal). */
   readonly available: boolean;
   readonly badge?: number;
@@ -52,6 +56,10 @@ export interface SessionActionContext {
   readonly pointerMode: PointerMode;
   readonly keyboardActive: boolean;
   readonly keyBarVisible: boolean;
+  /** v3.0: Live dictation deck open or actively listening. */
+  readonly dictationOpen?: boolean;
+  readonly dictationListening?: boolean;
+  readonly dictationAvailable?: boolean;
   readonly audioMuted: boolean;
   /** AUD-2: "Send microphone" is on (`micLive`: audio is actually being sent). */
   readonly micOn?: boolean;
@@ -70,6 +78,7 @@ export interface SessionActionContext {
   readonly onTogglePointerMode: () => void;
   readonly onToggleKeyboard: () => void;
   readonly onToggleKeyBar: () => void;
+  readonly onToggleDictation?: () => void;
   readonly onPaste: () => void;
   readonly onTypeClipboard: () => void;
   readonly onView: () => void;
@@ -90,7 +99,7 @@ export interface SessionActionContext {
   readonly onDisconnect: () => void;
 }
 
-export type SessionActions = Readonly<Record<ToolbarAction, SessionAction>>;
+export type SessionActions = Readonly<Record<SessionActionId, SessionAction>>;
 
 /** Navigation stack for session sheets/menus (`trail[0]` is the root menu that opened a sub-sheet). */
 export interface MenuNavState<M extends string> {
@@ -142,7 +151,7 @@ export function buildSessionActions(c: SessionActionContext): SessionActions {
       ? t.modeMultiTouch
       : t.modeTouch;
   const a = (
-    id: ToolbarAction,
+    id: SessionActionId,
     icon: ReactNode,
     onRun: () => void,
     extra: Partial<SessionAction> = {},
@@ -173,6 +182,12 @@ export function buildSessionActions(c: SessionActionContext): SessionActions {
     'extra-keys': a('extra-keys', <IconKeys />, c.onToggleKeyBar, {
       name: c.keyBarVisible ? t.extraKeysOn : t.extraKeysOff,
       pressed: c.keyBarVisible,
+    }),
+    dictate: a('dictate', <IconMic off={false} />, c.onToggleDictation ?? (() => undefined), {
+      name: c.dictationListening ? t.dictateStop : c.dictationOpen ? t.dictateClose : t.dictateOpen,
+      pressed: c.dictationOpen === true || c.dictationListening === true,
+      live: c.dictationListening === true,
+      available: c.dictationAvailable !== false,
     }),
     paste: a(
       'paste',

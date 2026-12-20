@@ -216,11 +216,15 @@ export const sessionStringsEn = {
     soundOff: 'Sound off. Unmute',
     extraKeysOn: 'Extra keys shown. Hide them',
     extraKeysOff: 'Show extra keys',
+    dictateOpen: 'Show live dictation',
+    dictateClose: 'Hide live dictation',
+    dictateStop: 'Live dictation listening. Open or stop',
     /** Short labels under the toolbar icons. */
     short: {
       pointer: 'Pointer',
       keyboard: 'Keyboard',
       'extra-keys': 'Keys',
+      dictate: 'Dictate',
       paste: 'Send',
       view: 'View',
       'zoom-reset': 'Reset',
@@ -245,6 +249,7 @@ export const sessionStringsEn = {
       pointer: 'Pointer mode',
       keyboard: 'Show or hide the keyboard',
       'extra-keys': 'Extra keys',
+      dictate: 'Live voice dictation',
       paste: 'Send device clipboard',
       view: 'View mode and zoom',
       'zoom-reset': 'Reset zoom',
@@ -467,6 +472,31 @@ export const sessionStringsEn = {
     commandKeyHint:
       'Auto maps ⌘C/⌘V/⌘Z to Control on iPad and Mac keyboards for Windows and Linux hosts. Override to force Control or Windows key.',
     commandKeyOptions: { auto: 'Auto (Ctrl on iPad)', super: 'Windows key', ctrl: 'Control' },
+    dictationEngine: 'Dictation engine',
+    dictationEngineHint:
+      'Auto picks Apple on iPhone/iPad, Android on Android, or Web Speech in a browser. Parakeet (Hex) runs FluidAudio Parakeet TDT v3 locally on the Apple Neural Engine.',
+    dictationEngines: {
+      auto: 'Auto',
+      apple: 'Apple',
+      parakeet: 'Parakeet (Hex)',
+    },
+    dictationCommitMode: 'Dictation send timing',
+    dictationCommitModeHint:
+      'Clause by clause automatically pastes each completed clause while keeping full-paragraph context. On stop holds the full paragraph until you stop the mic.',
+    dictationCommitModes: {
+      clause: 'Clause by clause',
+      stop: 'On stop',
+    },
+    dictationDelivery: 'Dictation delivery',
+    dictationDeliveryHint:
+      'Smart paste puts each clause on the remote clipboard and presses Ctrl+V (or Ctrl+Shift+V in terminals). Type sends keystrokes for fields that block paste.',
+    dictationDeliveries: {
+      paste: 'Smart paste',
+      type: 'Type keystrokes',
+    },
+    dictationAutoEnter: 'Press Enter when dictation stops',
+    dictationAutoEnterHint:
+      'Automatically sends Enter after the final clause is delivered on mic stop or manual Send.',
   },
 
   gestures: {
@@ -1167,6 +1197,40 @@ export const sessionStringsEn = {
     denied: 'Microphone access was refused. You can allow it in the system settings.',
     unavailable: 'The microphone cannot be used here (no audio input in this WebView).',
     notConnected: 'Connect first, then turn on the microphone.',
+  },
+
+  dictation: {
+    title: 'Live dictation',
+    deckLabel: 'Live dictation deck',
+    startMic: 'Start live dictation',
+    stopMic: 'Stop live dictation',
+    micShort: 'Dictate',
+    listeningShort: 'Stop',
+    idleHint: 'Tap mic — speaks directly into host (no keyboard)',
+    listeningHint: 'Listening… speak naturally',
+    finalizingHint: 'Finishing…',
+    unsupportedHint: 'On-device dictation is unavailable here',
+    viewOnlyHint: 'Turn off View only to dictate into the remote',
+    notConnectedHint: 'Connect to dictate into the remote',
+    sendNow: 'Send pending dictation',
+    clear: 'Clear transcript',
+    expandDeck: 'Open dictation controls',
+    engineApple: 'Apple',
+    engineParakeet: 'Parakeet (Hex)',
+    engineAndroid: 'Android',
+    engineWeb: 'Web',
+    downloadParakeet: (mb: number) => `Download Parakeet (~${mb} MB)`,
+    downloadingParakeet: (pct: number) => `Downloading ${pct}%`,
+    compilingParakeet: 'Compiling CoreML…',
+    deleteParakeet: 'Delete downloaded Parakeet model',
+    modeClause: 'Clause',
+    modeStop: 'On stop',
+    deliveryPaste: 'Paste',
+    deliveryType: 'Type',
+    autoEnterShort: '↵ Auto',
+    autoEnterLabel: 'Auto-press Enter when stopping dictation',
+    permissionDenied: 'Microphone or speech permission was denied. Enable it in system Settings.',
+    parakeetNotDownloaded: 'Download the Parakeet model first, or switch to Apple.',
   },
 };
 

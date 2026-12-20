@@ -33,6 +33,12 @@ import type { PointerMode } from '../../session/pointer/PointerModel.ts';
 import { ClipboardSheet } from './ClipboardSheet.tsx';
 import { ComboMenu } from './ComboMenu.tsx';
 import { CredentialSheet } from './CredentialSheet.tsx';
+import {
+  DictationController,
+  toggleBottomDeck,
+  type BottomKeyBarMode,
+} from './DictationController.ts';
+import { DictationDeck } from './DictationDeck.tsx';
 import type { RememberPolicy } from '../../session/credentials/rememberedParams.ts';
 import { FilesSheet } from './FilesSheet.tsx';
 import { ChromeButton } from './ChromeButton.tsx';
@@ -299,7 +305,6 @@ function readCutout(probe: HTMLElement | null): CutoutSide {
 function sameEdges(a: Edges, b: Edges): boolean {
   return a.top === b.top && a.right === b.right && a.bottom === b.bottom && a.left === b.left;
 }
-type KeyBarMode = 'auto' | 'shown' | 'hidden';
 
 /** Default split: the display gets this share of the height. */
 const SPLIT_DISPLAY_SHARE = 0.58;
@@ -379,6 +384,58 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     controller.transfers.getSnapshot,
   );
   const runningTransfers = transferSnap.transfers.filter((t) => !isFinished(t)).length;
+
+  const terminalRef = useRef(terminal);
+  useEffect(() => {
+    terminalRef.current = terminal;
+  }, [terminal]);
+
+  const [dictation] = useState(
+    () =>
+      new DictationController({
+        engineChoice: settings.dictationEngine,
+        commitMode: settings.dictationCommitMode,
+        deliveryMode: settings.dictationDelivery,
+        autoEnter: settings.dictationAutoEnter,
+      }),
+  );
+  const dictSnap = useSyncExternalStore(dictation.subscribe, dictation.getSnapshot);
+
+  useEffect(() => {
+    dictation.setHost({
+      isConnected: () => controller.isConnected(),
+      isViewOnly: () => latestSettings.current.viewOnly,
+      isTerminal: () => terminalRef.current,
+      sendClipboard: (text) => controller.sendClipboard(text),
+      pressShortcut: (combo) => {
+        const c = parseCombo(combo);
+        if (c.ok) controller.runCombo(c.combo);
+      },
+      typeText: (text) => controller.typeText(text),
+      pressEnter: () => controller.pressKey('Enter'),
+      onClipboardSent: (text) =>
+        clipDispatch({ type: 'add', text, direction: 'to-remote', at: Date.now() }),
+      onNotify: (text) => setToast({ id: Date.now(), text }),
+    });
+  }, [dictation, controller]);
+
+  useEffect(() => {
+    void dictation.refreshStatus();
+    return () => dictation.dispose();
+  }, [dictation]);
+
+  useEffect(() => {
+    dictation.setEngine(settings.dictationEngine);
+    dictation.setCommitMode(settings.dictationCommitMode);
+    dictation.setDeliveryMode(settings.dictationDelivery);
+    dictation.setAutoEnter(settings.dictationAutoEnter);
+  }, [
+    dictation,
+    settings.dictationEngine,
+    settings.dictationCommitMode,
+    settings.dictationDelivery,
+    settings.dictationAutoEnter,
+  ]);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -550,6 +607,11 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   // ---- Clipboard send on connect (CLP-1, opt-in, default off: iOS may show a paste prompt)
   const connectedNow = snap.phase.kind === 'connected';
   const sessionEnded = snap.phase.kind === 'disconnected' || snap.phase.kind === 'error';
+  useEffect(() => {
+    if (!active || !connectedNow || settings.viewOnly) {
+      void dictation.stop();
+    }
+  }, [dictation, active, connectedNow, settings.viewOnly]);
   // S5: wipe in-memory clipboard history and auto-sent tracker once a session ends.
   useEffect(() => {
     if (!sessionEnded) return;
@@ -711,8 +773,16 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     return () => controller.setTrackpadSurface(null);
   }, [controller, split]);
 
-  // ---- Key bar & tablet/Duo deck state
-  const [keyBarMode, setKeyBarMode] = useState<KeyBarMode>('auto');
+  // ---- Key bar & tablet/Duo deck state (Keys ↔ Dictate mutually exclusive in bottom deck slot)
+  const [deckState, setDeckState] = useState<{
+    readonly keyBarMode: BottomKeyBarMode;
+    readonly dictationDeckOpen: boolean;
+  }>({ keyBarMode: 'auto', dictationDeckOpen: false });
+  const keyBarMode = deckState.keyBarMode;
+  const dictationDeckOpen = deckState.dictationDeckOpen;
+  const setKeyBarMode = (mode: BottomKeyBarMode) => {
+    setDeckState((s) => ({ ...s, keyBarMode: mode }));
+  };
   const [tabletFnOn, setTabletFnOn] = useState(false);
   // While the sign-in prompt is open its own field has the keyboard: the key bar and the
   // text bar (which would ride above the keyboard, under the prompt) stay away.
@@ -738,9 +808,11 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   // - Non-Duo split foldables: keep the bar beneath the trackpad.
   const autoKeyBar = tabletRails ? !softKeyboardVisible && !snap.hardwareKeyboard : keyboardActive;
   const splitFixedBar = split && !duoInnerPortrait && !duoOuter;
+  const dictationDeckVisible = dictationDeckOpen && !promptOpen && active;
   const keyBarVisible =
-    splitFixedBar ||
-    (!promptOpen && (keyBarMode === 'shown' || (keyBarMode === 'auto' && autoKeyBar)));
+    !dictationDeckVisible &&
+    (splitFixedBar ||
+      (!promptOpen && (keyBarMode === 'shown' || (keyBarMode === 'auto' && autoKeyBar))));
   const toolbarStyle = effectiveToolbarStyle(
     settings.toolbarStyle,
     landscape,
@@ -751,7 +823,8 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const docked = toolbarStyle !== 'floating';
   const dockBottom = toolbarStyle === 'dock-bottom';
   const tabletDeckShown = tabletRails && keyBarVisible && active;
-  const dockDeckShown = (tabletRails || duoOuter) && keyBarVisible && active;
+  const dockDeckShown =
+    (((tabletRails || duoOuter) && keyBarVisible) || dictationDeckVisible) && active;
   // Anchor flush to top on wide rectangular tablets (iPad 11"/13") and non-split Duo outer;
   // pin flush to bottom (with a 6px breather above the key deck) on Duo inner-landscape so
   // the expanded 16:9 desktop drops its top-left corner >31 pt clear of the curved OLED bezel;
@@ -919,7 +992,16 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     ro.observe(el);
     report();
     return () => ro.disconnect();
-  }, [controller, keyBarVisible, textBarVisible, split, active, dockBottom, keyColumn]);
+  }, [
+    controller,
+    keyBarVisible,
+    dictationDeckVisible,
+    textBarVisible,
+    split,
+    active,
+    dockBottom,
+    keyColumn,
+  ]);
 
   // ---- Immersive (DSP-7)
   useEffect(() => {
@@ -1246,10 +1328,21 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     onSettingsChange({ viewOnly: on });
     showToast(on ? t.toasts.viewOnlyOn : t.toasts.viewOnlyOff);
   };
+  const toggleDuoRailMic = () => {
+    if (modalPromptOpen || settings.viewOnly || !connected) return;
+    if (dictSnap.listening) {
+      void dictation.stop();
+    } else {
+      void dictation.start();
+    }
+  };
   const actionContext: SessionActionContext = {
     pointerMode: effectiveMode,
     keyboardActive,
     keyBarVisible,
+    dictationOpen: dictationDeckOpen,
+    dictationListening: dictSnap.listening,
+    dictationAvailable: true,
     audioMuted: settings.audio !== 'on',
     micOn: settings.microphone,
     micLive: snap.microphone === 'live',
@@ -1273,7 +1366,13 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       if (menu !== null) setMenu(null);
       toggleKeyboard();
     },
-    onToggleKeyBar: () => setKeyBarMode(keyBarVisible ? 'hidden' : 'shown'),
+    onToggleKeyBar: () => {
+      setDeckState((s) => toggleBottomDeck(s, 'keys', keyBarVisible));
+    },
+    onToggleDictation: () => {
+      if (menu !== null) setMenu(null);
+      setDeckState((s) => toggleBottomDeck(s, 'dictate', keyBarVisible));
+    },
     onPaste: () => {
       setMenu(null);
       paste();
@@ -1386,6 +1485,49 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
       {...(keyColumn ? { column: keyColumn } : {})}
     />
   );
+  const dictationDeck = dictationDeckVisible && (
+    <DictationDeck
+      snapshot={dictSnap}
+      connected={connected}
+      viewOnly={settings.viewOnly}
+      onToggleMic={() => {
+        if (dictSnap.listening) void dictation.stop();
+        else void dictation.start();
+      }}
+      onSendNow={() => {
+        dictation.sendNow();
+      }}
+      onClear={() => dictation.clear()}
+      onEngineChange={(engine) => {
+        dictation.setEngine(engine);
+        onSettingsChange({ dictationEngine: engine });
+      }}
+      onCommitModeChange={(mode) => {
+        dictation.setCommitMode(mode);
+        onSettingsChange({ dictationCommitMode: mode });
+      }}
+      onDeliveryChange={(mode) => {
+        dictation.setDeliveryMode(mode);
+        onSettingsChange({ dictationDelivery: mode });
+      }}
+      onAutoEnterChange={(enabled) => {
+        dictation.setAutoEnter(enabled);
+        onSettingsChange({ dictationAutoEnter: enabled });
+      }}
+      onDownloadParakeet={() => {
+        void dictation.downloadParakeet().then((downloaded) => {
+          if (downloaded) onSettingsChange({ dictationEngine: 'parakeet' });
+        });
+      }}
+      onDeleteParakeet={() => {
+        void dictation.deleteParakeet().then((deleted) => {
+          if (deleted && settings.dictationEngine === 'parakeet') {
+            onSettingsChange({ dictationEngine: 'apple' });
+          }
+        });
+      }}
+    />
+  );
   const keyBarSlot = (
     <div ref={keyBarRef} className="omg-keybar-slot">
       {textBarVisible && (
@@ -1400,9 +1542,11 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
           }}
         />
       )}
-      {!keyColumn && keyBar}
+      {dictationDeckVisible ? dictationDeck : !keyColumn && keyBar}
     </div>
   );
+  const showLiveDictationPill =
+    (dictSnap.listening || dictSnap.state === 'finalizing') && !dictationDeckVisible;
 
   return (
     <SheetSwipeContext.Provider value={settings.sheetSwipeClose}>
@@ -1564,6 +1708,30 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                         <span className="omg-duo-rail__label">{t.common.back}</span>
                       </ChromeButton>
                     )}
+                    <ChromeButton
+                      className={
+                        dictSnap.listening
+                          ? 'omg-duo-rail__btn omg-duo-rail__btn--dictate omg-duo-rail__btn--live'
+                          : 'omg-duo-rail__btn omg-duo-rail__btn--dictate'
+                      }
+                      data-action="duo-dictate"
+                      data-active={dictSnap.listening ? 'true' : 'false'}
+                      aria-label={dictSnap.listening ? t.dictation.stopMic : t.dictation.startMic}
+                      aria-pressed={dictSnap.listening}
+                      title={dictSnap.listening ? t.dictation.stopMic : t.dictation.startMic}
+                      disabled={modalPromptOpen || settings.viewOnly || !connected}
+                      onClick={toggleDuoRailMic}
+                    >
+                      <span className="omg-duo-rail__icon-wrap">
+                        <IconMic off={false} />
+                        {dictSnap.listening && (
+                          <span className="omg-duo-rail__live-dot" aria-hidden="true" />
+                        )}
+                      </span>
+                      <span className="omg-duo-rail__label">
+                        {dictSnap.listening ? t.dictation.listeningShort : t.dictation.micShort}
+                      </span>
+                    </ChromeButton>
                     <ChromeButton
                       className="omg-duo-rail__btn"
                       aria-label={t.toolbar.viewLabel}
@@ -1891,7 +2059,61 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                 />
               )}
 
-              {snap.dictationPreview.length > 0 ? (
+              {showLiveDictationPill ? (
+                <div
+                  className="omg-live-dictation-pill"
+                  role="status"
+                  aria-live="polite"
+                  aria-label={t.screen.dictationLabel}
+                >
+                  <ChromeButton
+                    className="omg-live-dictation-pill__body"
+                    data-action="live-pill-expand"
+                    aria-label={t.dictation.expandDeck}
+                    onClick={() => setDeckState({ keyBarMode: 'hidden', dictationDeckOpen: true })}
+                  >
+                    <span
+                      className="omg-dictation-pill__dot omg-dictation-pill__dot--pulse"
+                      aria-hidden="true"
+                    />
+                    <span className="omg-live-dictation-pill__text">
+                      {dictSnap.pendingStable || dictSnap.pendingVolatile ? (
+                        <>
+                          {dictSnap.pendingStable && (
+                            <span className="omg-live-dictation-pill__stable">
+                              {dictSnap.pendingStable}
+                            </span>
+                          )}
+                          {dictSnap.pendingVolatile && (
+                            <>
+                              {dictSnap.pendingStable && ' '}
+                              <span className="omg-live-dictation-pill__volatile">
+                                {dictSnap.pendingVolatile}
+                              </span>
+                            </>
+                          )}
+                        </>
+                      ) : dictSnap.committedText ? (
+                        <span className="omg-live-dictation-pill__committed">
+                          ✓ {dictSnap.committedText}
+                        </span>
+                      ) : (
+                        <span className="omg-live-dictation-pill__hint">
+                          {t.dictation.listeningHint}
+                        </span>
+                      )}
+                    </span>
+                  </ChromeButton>
+                  <ChromeButton
+                    className="omg-live-dictation-pill__stop"
+                    data-action="live-pill-stop"
+                    aria-label={t.dictation.stopMic}
+                    onClick={() => void dictation.stop()}
+                  >
+                    {t.dictation.listeningShort}
+                  </ChromeButton>
+                </div>
+              ) : snap.dictationPreview.length > 0 ? (
                 <div
                   className="omg-dictation-pill"
                   role="status"

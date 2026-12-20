@@ -89,4 +89,11 @@
          audio input. MODIFY_AUDIO_SETTINGS is requested with it by that same handler. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
+    <!-- Android 11+ (API 30+) package visibility for on-device / system SpeechRecognizer. -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
 </manifest>

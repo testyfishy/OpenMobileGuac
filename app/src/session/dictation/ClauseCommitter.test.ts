@@ -1,0 +1,236 @@
+import { describe, expect, it } from 'vitest';
+import { ClauseCommitter } from './ClauseCommitter.ts';
+
+describe('ClauseCommitter', () => {
+  it('commits confirmed clauses immediately on punctuation across a multi-paragraph stream with zero duplicates', () => {
+    const c = new ClauseCommitter({ mode: 'clause' });
+    const delivered: string[] = [];
+
+    const push = (confirmed: string, volatile: string, nowMs: number) => {
+      const fullText = [confirmed, volatile].filter(Boolean).join(' ');
+      const delta = c.update({ confirmed, volatile, fullText }, nowMs);
+      if (delta !== null) delivered.push(delta);
+    };
+
+    push('', 'We need to ship', 100);
+    expect(delivered).toEqual([]);
+
+    // Confirmed clause ending in comma commits immediately.
+    push('We need to ship the update,', 'and then verify', 200);
+    expect(delivered).toEqual(['We need to ship the update,']);
+
+    // Next confirmed sentence commits with leading single space.
+    push('We need to ship the update, and then verify the metrics.', 'After that', 500);
+    expect(delivered).toEqual(['We need to ship the update,', ' and then verify the metrics.']);
+
+    // Paragraph break (newline) followed by second paragraph.
+    push(
+      'We need to ship the update, and then verify the metrics.\n',
+      'Second paragraph starts here',
+      900,
+    );
+    expect(delivered).toEqual(['We need to ship the update,', ' and then verify the metrics.']);
+
+    // Confirmed second paragraph sentence preserves the paragraph newline without adding a stray space.
+    const d2 = c.update(
+      {
+        confirmed:
+          'We need to ship the update, and then verify the metrics.\nSecond paragraph starts here.',
+        volatile: 'Final words',
+        fullText:
+          'We need to ship the update, and then verify the metrics.\nSecond paragraph starts here. Final words',
+      },
+      1200,
+    );
+    expect(d2).toBe('\nSecond paragraph starts here.');
+    if (d2) delivered.push(d2);
+
+    // Flush trailing words on stop.
+    const tail = c.flushAll();
+    expect(tail).toBe(' Final words');
+    if (tail) delivered.push(tail);
+
+    expect(delivered.join('')).toBe(
+      'We need to ship the update, and then verify the metrics.\nSecond paragraph starts here. Final words',
+    );
+    expect(c.getSnapshot().clauseCount).toBe(4);
+    // Repeated flushAll returns null (zero duplicates).
+    expect(c.flushAll()).toBeNull();
+  });
+
+  it('commits volatile clause boundaries only after stableHoldMs with a trailing word', () => {
+    const c = new ClauseCommitter({ mode: 'clause', stableHoldMs: 450, silenceCommitMs: 950 });
+
+    // Punctuation at end of volatile with NO trailing word does not start volatile candidate.
+    expect(
+      c.update(
+        {
+          confirmed: '',
+          volatile: "Let's deploy the update,",
+          fullText: "Let's deploy the update,",
+        },
+        1000,
+      ),
+    ).toBeNull();
+    expect(c.tick(1460)).toBeNull();
+
+    // Trailing word arrives -> arms stability window at t=1500.
+    expect(
+      c.update(
+        {
+          confirmed: '',
+          volatile: "Let's deploy the update, and",
+          fullText: "Let's deploy the update, and",
+        },
+        1500,
+      ),
+    ).toBeNull();
+
+    // Before 450ms -> still held.
+    expect(c.tick(1900)).toBeNull();
+
+    // At >= 450ms -> commits the stable clause while keeping "and" pending!
+    expect(c.tick(1950)).toBe("Let's deploy the update,");
+
+    const snap = c.getSnapshot();
+    expect(snap.committedText).toBe("Let's deploy the update,");
+    expect(snap.pendingVolatile).toBe('and');
+    expect(snap.clauseCount).toBe(1);
+  });
+
+  it('commits on natural silence pause via tick() when >= 2 words or punctuated', () => {
+    const c = new ClauseCommitter({ mode: 'clause', stableHoldMs: 450, silenceCommitMs: 950 });
+
+    // Single unpunctuated volatile word does NOT silence-commit alone.
+    expect(c.update({ confirmed: '', volatile: 'Hello', fullText: 'Hello' }, 1000)).toBeNull();
+    expect(c.tick(2500)).toBeNull();
+
+    // Two volatile words DO commit after 950ms silence.
+    expect(
+      c.update({ confirmed: '', volatile: 'Hello world', fullText: 'Hello world' }, 3000),
+    ).toBeNull();
+    expect(c.tick(3949)).toBeNull();
+    expect(c.tick(3950)).toBe('Hello world');
+
+    // Subsequent tick with no new speech returns null.
+    expect(c.tick(6000)).toBeNull();
+
+    // Single word WITH punctuation DOES commit after silence.
+    expect(
+      c.update(
+        { confirmed: '', volatile: 'Hello world Done.', fullText: 'Hello world Done.' },
+        7000,
+      ),
+    ).toBeNull();
+    expect(c.tick(7950)).toBe(' Done.');
+  });
+
+  it('aligns fuzzy word prefixes when recognizer retroactively changes capitalization, punctuation, or contractions', () => {
+    const c = new ClauseCommitter({ mode: 'clause', silenceCommitMs: 950 });
+
+    // Commit lowercase unpunctuated clause via silence.
+    c.update(
+      {
+        confirmed: '',
+        volatile: 'hello world i do not mind',
+        fullText: 'hello world i do not mind',
+      },
+      100,
+    );
+    expect(c.tick(1100)).toBe('hello world i do not mind');
+
+    // Recognizer retroactively capitalizes, adds comma/period, and contracts "do not" -> "don't".
+    const delta = c.update(
+      {
+        confirmed: "Hello, world. I don't mind. Next clause,",
+        volatile: 'keep going',
+        fullText: "Hello, world. I don't mind. Next clause, keep going",
+      },
+      1500,
+    );
+
+    expect(delta).toBe(' Next clause,');
+    expect(c.getSnapshot().committedText).toBe('hello world i do not mind Next clause,');
+    expect(c.getSnapshot().pendingVolatile).toBe('keep going');
+  });
+
+  it('never splits inside decimals, numbers, timestamps, or common abbreviations', () => {
+    const c = new ClauseCommitter({ mode: 'clause' });
+
+    expect(
+      c.update(
+        {
+          confirmed: 'Pi is 3.14 and costs 1,000 at 12:30 with Dr. Smith e.g. today',
+          volatile: '',
+          fullText: 'Pi is 3.14 and costs 1,000 at 12:30 with Dr. Smith e.g. today',
+        },
+        100,
+      ),
+    ).toBeNull();
+
+    // Sentence period AFTER a decimal number DOES split cleanly.
+    const delta = c.update(
+      {
+        confirmed: 'Pi is approximately 3.14.',
+        volatile: 'Next',
+        fullText: 'Pi is approximately 3.14. Next',
+      },
+      200,
+    );
+    expect(delta).toBe('Pi is approximately 3.14.');
+  });
+
+  it('holds full paragraph in on-stop mode until flushAll() is called', () => {
+    const c = new ClauseCommitter({ mode: 'stop' });
+
+    expect(
+      c.update(
+        {
+          confirmed: 'First sentence. Second sentence,',
+          volatile: 'still talking',
+          fullText: 'First sentence. Second sentence, still talking',
+        },
+        100,
+      ),
+    ).toBeNull();
+    expect(c.tick(5000)).toBeNull();
+
+    const snap = c.getSnapshot();
+    expect(snap.committedText).toBe('');
+    expect(snap.pendingStable).toBe('First sentence. Second sentence,');
+    expect(snap.pendingVolatile).toBe('still talking');
+    expect(snap.clauseCount).toBe(0);
+
+    expect(c.flushAll('First sentence. Second sentence, all done.')).toBe(
+      'First sentence. Second sentence, all done.',
+    );
+    expect(c.getSnapshot().committedText).toBe('First sentence. Second sentence, all done.');
+    expect(c.flushAll('First sentence. Second sentence, all done.')).toBeNull();
+  });
+
+  it('normalizes spacing cleanly for attaching punctuation and newlines', () => {
+    const c = new ClauseCommitter({ mode: 'clause' });
+
+    // First chunk ends with newline -> next chunk should NOT get an extra leading space.
+    expect(
+      c.update(
+        { confirmed: 'Line one\n', volatile: 'Line two', fullText: 'Line one\nLine two' },
+        100,
+      ),
+    ).toBe('Line one\n');
+
+    expect(
+      c.update(
+        { confirmed: 'Line one\nLine two.', volatile: '', fullText: 'Line one\nLine two.' },
+        200,
+      ),
+    ).toBe('Line two.');
+
+    // Reset and verify attaching leading punctuation never gets an extra space.
+    c.reset();
+    c.update({ confirmed: 'Hello', volatile: '', fullText: 'Hello' }, 100);
+    expect(c.tick(1100)).toBe('Hello');
+    expect(c.flushAll('Hello , world!')).toBe(', world!');
+    expect(c.getSnapshot().committedText).toBe('Hello, world!');
+  });
+});

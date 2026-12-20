@@ -194,6 +194,98 @@ a {
   padding: var(--safe-top) var(--safe-right) var(--safe-bottom) 0;
 }
 
+.shell-safe-probe {
+  position: fixed;
+  visibility: hidden;
+  pointer-events: none;
+  inset: 0;
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+    env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+}
+
+/* ---- iPhone Duo unfolded shell rail (v3.0.0) ------------------------------------------- */
+
+.shell[data-duo-shell-rail='right'] {
+  --omg-shell-duo-rail-w: max(3.625rem, var(--safe-right));
+}
+
+.shell[data-duo-shell-rail='left'] {
+  --omg-shell-duo-rail-w: max(3.625rem, var(--safe-left));
+}
+
+/* Reserve the asymmetric safe-area column exclusively for DuoShellRail so the detail pane
+   (including top-right Refresh/Sign out/Info controls) never overlaps the rail or sits under
+   Apple's clock & battery/signal cluster, and side safe-area width is never double-counted. */
+.shell[data-duo-shell-rail='right'] .pane-list .screen,
+.shell[data-duo-shell-rail='right'] .pane-detail .screen,
+.shell[data-duo-shell-rail='right'] .pane-placeholder {
+  padding-right: 0;
+}
+
+.shell[data-duo-shell-rail='left'] .pane-list .screen,
+.shell[data-duo-shell-rail='left'] .pane-detail .screen,
+.shell[data-duo-shell-rail='left'] .pane-placeholder {
+  padding-left: 0;
+}
+
+.duo-shell-rail {
+  flex: 0 0 var(--omg-shell-duo-rail-w, 3.625rem);
+  width: var(--omg-shell-duo-rail-w, 3.625rem);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  /* Matches .omg-duo-rail's 210px vertical clearance below Apple's top-right status cluster. */
+  padding: calc(var(--safe-top) + 210px) 0.375rem calc(var(--safe-bottom) + 0.875rem);
+  background: var(--omg-bg);
+  color: var(--omg-text);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+
+.duo-shell-rail::-webkit-scrollbar {
+  display: none;
+}
+
+.duo-shell-rail--right {
+  border-left: 1px solid var(--omg-border);
+}
+
+.duo-shell-rail--left {
+  border-right: 1px solid var(--omg-border);
+}
+
+.duo-shell-rail__group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.625rem;
+  width: 100%;
+}
+
+.duo-shell-rail__btn {
+  width: var(--omg-touch);
+  height: var(--omg-touch);
+  min-width: var(--omg-touch);
+  min-height: var(--omg-touch);
+  border-radius: var(--omg-radius);
+  background: var(--omg-surface);
+  border: 1px solid var(--omg-border);
+  color: var(--omg-text);
+}
+
+.duo-shell-rail__btn:hover:not(:disabled) {
+  background: var(--omg-surface-2);
+}
+
+.duo-shell-rail__btn[aria-pressed='true'] {
+  background: var(--omg-selected);
+  border-color: var(--omg-accent);
+  color: var(--omg-accent);
+}
+
 .session-loading {
   position: fixed;
   inset: 0;
@@ -1113,6 +1205,14 @@ a {
   border-top: 1px solid var(--omg-border);
 }
 
+body:has(.shell[data-duo-shell-rail='right']) .sessions-indicator-dock {
+  inset-inline-end: max(3.625rem, var(--safe-right));
+}
+
+body:has(.shell[data-duo-shell-rail='left']) .sessions-indicator-dock {
+  inset-inline-start: max(3.625rem, var(--safe-left));
+}
+
 .sessions-indicator {
   width: min(100%, 34rem);
   display: flex;
@@ -1684,7 +1784,8 @@ a {
 }
 
 /* Room for the docked "N sessions open" bottom bar. */
-body:has(.sessions-indicator) .screen-body {
+body:has(.sessions-indicator) .screen-body,
+body:has(.sessions-indicator) .duo-shell-rail {
   padding-bottom: calc(5.5rem + var(--safe-bottom));
 }
 

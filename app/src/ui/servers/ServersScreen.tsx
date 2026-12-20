@@ -34,7 +34,11 @@ import { DEMO_SERVER_ID, useSavedProfiles, useShareProfiles } from './useServers
  * Server list (SRV-1): Demo, the dev server (dev builds), share-link sessions opened in this
  * run (CON-6, memory only), then saved servers in user order.
  */
-export function ServersScreen() {
+export function ServersScreen({
+  hideGlobalActions = false,
+}: {
+  readonly hideGlobalActions?: boolean;
+} = {}) {
   const nav = useNav();
   const services = useServices();
   const { profiles, reload } = useSavedProfiles();
@@ -42,7 +46,7 @@ export function ServersScreen() {
   const sessions = useSessions();
   const { settings, update } = useAppSettings();
   // Follows the system while open (theme "System" at sunset), so the icon and label match.
-  const systemDark = useSyncExternalStore(watchSystemTheme, systemPrefersDark);
+  const systemDark = useSyncExternalStore(watchSystemTheme, systemPrefersDark, () => false);
   const dark = resolveTheme(settings.theme, systemDark) === 'dark';
   const showDemo = demoVisible(settings.showDemo, profiles?.length);
   const [reordering, setReordering] = useState(false);
@@ -149,23 +153,31 @@ export function ServersScreen() {
               onClick={() => setReordering((r) => !r)}
             />
           ) : null}
-          <IconButton
-            icon="monitor"
-            label="Direct VNC (LAN)"
-            onClick={() => setDirectVncDraft({ address: '', name: '' })}
-          />
-          <IconButton icon="link" label={s.openShareLink} onClick={() => setShareOpen(true)} />
-          <IconButton
-            icon={dark ? 'sun' : 'moon'}
-            label={dark ? strings.common.lightMode : strings.common.darkMode}
-            onClick={() => update({ ...settings, theme: dark ? 'light' : 'dark' })}
-          />
-          <IconButton
-            icon="gear"
-            label={strings.common.settings}
-            onClick={() => nav.open({ name: 'settings' })}
-          />
-          <IconButton icon="plus" label={s.add} onClick={() => nav.open({ name: 'server-edit' })} />
+          {!hideGlobalActions ? (
+            <>
+              <IconButton
+                icon="monitor"
+                label="Direct VNC (LAN)"
+                onClick={() => setDirectVncDraft({ address: '', name: '' })}
+              />
+              <IconButton icon="link" label={s.openShareLink} onClick={() => setShareOpen(true)} />
+              <IconButton
+                icon={dark ? 'sun' : 'moon'}
+                label={dark ? strings.common.lightMode : strings.common.darkMode}
+                onClick={() => update({ ...settings, theme: dark ? 'light' : 'dark' })}
+              />
+              <IconButton
+                icon="gear"
+                label={strings.common.settings}
+                onClick={() => nav.open({ name: 'settings' })}
+              />
+              <IconButton
+                icon="plus"
+                label={s.add}
+                onClick={() => nav.open({ name: 'server-edit' })}
+              />
+            </>
+          ) : null}
         </>
       }
     >

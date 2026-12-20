@@ -268,6 +268,7 @@ export function MoreSheet(p: MoreSheetProps) {
         />
         {sw(a.keyboard, t.keyboard, t.keyboardHint)}
         {sw(a['extra-keys'], t.extraKeys, t.extraKeysHint)}
+        {sw(a.dictate, sessionStrings.dictation.title, sessionStrings.dictation.idleHint)}
         <Row
           icon={a.pointer.icon}
           label={t.pointerMode}

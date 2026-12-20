@@ -5,6 +5,7 @@ import {
   buildSessionActions,
   type SessionAction,
   type SessionActionContext,
+  type SessionActionId,
 } from './sessionActions.tsx';
 import { scrollHint } from './scrollHint.ts';
 import { sessionStrings } from './sessionStrings.ts';
@@ -51,7 +52,15 @@ export const Toolbar = forwardRef<HTMLDivElement, ToolbarProps>(function Toolbar
   const floating = style === 'floating';
   const badge = props.moreBadge ?? 0;
   const actions = buildSessionActions(props.context);
-  const ids = resolveToolbarItems(props.items);
+  const ids: SessionActionId[] = resolveToolbarItems(props.items);
+  // Built-in default toolbar includes live voice Dictate right after Keys.
+  if (props.items === null && !ids.includes('dictate')) {
+    const keysIdx = ids.indexOf('extra-keys');
+    if (keysIdx >= 0) ids.splice(keysIdx + 1, 0, 'dictate');
+    else ids.push('dictate');
+  } else if (props.items?.includes('dictate') && !ids.includes('dictate')) {
+    ids.push('dictate');
+  }
   // Touch pass-through sends pinches to the remote: offer zoom buttons unless already there.
   if (
     props.context.pointerMode === 'touch' &&
@@ -149,6 +158,7 @@ function ToolButton({ action: a }: { action: SessionAction }) {
   const cls = [
     'omg-tool',
     a.pressed ? 'omg-tool--on' : '',
+    a.live ? 'omg-tool--live' : '',
     a.danger ? 'omg-tool--danger' : '',
     confirm ? 'omg-tool--confirm' : '',
   ]
@@ -202,7 +212,10 @@ function ToolButton({ action: a }: { action: SessionAction }) {
         a.onRun();
       }}
     >
-      {a.icon}
+      <span className="omg-tool__icon">
+        {a.icon}
+        {a.live && <span className="omg-tool__live-dot" aria-hidden="true" />}
+      </span>
       <span className="omg-tool__label">{label}</span>
       {(a.badge ?? 0) > 0 && (
         <span className="omg-tool__badge" aria-hidden="true">

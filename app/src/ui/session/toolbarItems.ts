@@ -8,6 +8,7 @@ export const TOOLBAR_ACTIONS = [
   'pointer',
   'keyboard',
   'extra-keys',
+  'dictate',
   'paste',
   'view',
   'zoom-reset',

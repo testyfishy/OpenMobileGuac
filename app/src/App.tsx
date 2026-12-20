@@ -34,6 +34,7 @@ import {
   useServices,
 } from './ui/services/context.ts';
 import { onAppUrlOpen } from './ui/services/native.ts';
+import { DuoShellRailHost, useDuoShellRailSide } from './ui/servers/DuoShellRail.tsx';
 import { ServerEditScreen } from './ui/servers/ServerEditScreen.tsx';
 import { ServersScreen } from './ui/servers/ServersScreen.tsx';
 import { SessionLayer } from './ui/sessions/SessionLayer.tsx';
@@ -158,10 +159,10 @@ function NavWithSessions({ native, children }: { native: boolean; children: Reac
   );
 }
 
-function renderRoute(route: Route) {
+function renderRoute(route: Route, hideGlobalActions: boolean) {
   switch (route.name) {
     case 'servers':
-      return <ServersScreen />;
+      return <ServersScreen hideGlobalActions={hideGlobalActions} />;
     case 'server-edit':
       return <ServerEditScreen serverId={route.serverId} />;
     case 'connections':
@@ -191,7 +192,11 @@ function Shell() {
   const { state } = useNav();
   const sessions = useSessions();
   const wide = useWide();
+  const safeProbeRef = useRef<HTMLDivElement>(null);
+  const duoRailSide = useDuoShellRailSide(safeProbeRef);
+  const duoRailActive = duoRailSide !== 'none';
   const stack = state.stack;
+  const topRoute = stack[stack.length - 1]?.route;
   const inSession = sessions.state.activeId !== null;
   const className = [
     'shell',
@@ -202,7 +207,14 @@ function Shell() {
     .join(' ');
   return (
     <>
-      <div className={className} inert={inSession} aria-hidden={inSession}>
+      <div
+        className={className}
+        data-duo-shell-rail={duoRailSide}
+        inert={inSession}
+        aria-hidden={inSession}
+      >
+        <div ref={safeProbeRef} className="shell-safe-probe" aria-hidden="true" />
+        {duoRailSide === 'left' ? <DuoShellRailHost side="left" topRoute={topRoute} /> : null}
         {stack.map((entry, i) => {
           const isRoot = i === 0;
           const isTop = i === stack.length - 1;
@@ -210,7 +222,7 @@ function Shell() {
           const pane = isRoot ? 'pane-list' : 'pane-detail';
           return (
             <div key={entry.key} className={`pane ${pane}`} hidden={!visible}>
-              {renderRoute(entry.route)}
+              {renderRoute(entry.route, duoRailActive)}
             </div>
           );
         })}
@@ -219,6 +231,7 @@ function Shell() {
             <EmptyState icon="server" title={strings.servers.selectPrompt} />
           </div>
         ) : null}
+        {duoRailSide === 'right' ? <DuoShellRailHost side="right" topRoute={topRoute} /> : null}
       </div>
       <SessionLayer />
       <DeepLinks />
