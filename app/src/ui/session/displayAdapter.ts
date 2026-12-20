@@ -346,9 +346,12 @@ export class SafeDisplayAdapter {
         this.origOps.get('fillColor')?.(op.layer, op.r, op.g, op.b, op.a);
         return;
       case 'blitRgba':
+        // Flush any queued Display tasks (e.g. `resize` / `drawImage`) first to preserve exact painter's order.
+        this.origFlush();
         this.execBlitRgba(op.layer, op.x, op.y, op.w, op.h, op.rgba);
         return;
       case 'fillRgb':
+        this.origFlush();
         this.execFillRgb(op.layer, op.x, op.y, op.w, op.h, op.r, op.g, op.b);
         return;
     }
@@ -415,9 +418,12 @@ export class SafeDisplayAdapter {
         op.layer.fillColor?.(op.r, op.g, op.b, op.a);
         return;
       case 'blitRgba':
+        // Flush any queued Display tasks (e.g. `resize` / `drawImage`) first to preserve exact painter's order.
+        this.origFlush();
         this.execBlitRgba(op.layer, op.x, op.y, op.w, op.h, op.rgba);
         return;
       case 'fillRgb':
+        this.origFlush();
         this.execFillRgb(op.layer, op.x, op.y, op.w, op.h, op.r, op.g, op.b);
         return;
     }
@@ -480,7 +486,10 @@ export class SafeDisplayAdapter {
       this.openDirectOps.push({ kind: 'blitRgba', layer, x, y, w: width, h: height, rgba });
     } else {
       this.taintDirectOps();
-      this.openOps.push(() => this.execBlitRgba(layer, x, y, width, height, rgba));
+      this.openOps.push(() => {
+        this.origFlush();
+        this.execBlitRgba(layer, x, y, width, height, rgba);
+      });
     }
   }
 
@@ -502,7 +511,10 @@ export class SafeDisplayAdapter {
       this.openDirectOps.push({ kind: 'fillRgb', layer, x, y, w: width, h: height, r, g, b });
     } else {
       this.taintDirectOps();
-      this.openOps.push(() => this.execFillRgb(layer, x, y, width, height, r, g, b));
+      this.openOps.push(() => {
+        this.origFlush();
+        this.execFillRgb(layer, x, y, width, height, r, g, b);
+      });
     }
   }
 
@@ -538,6 +550,7 @@ export class SafeDisplayAdapter {
     } else {
       this.taintDirectOps();
       this.openOps.push(() => {
+        this.origFlush();
         if (typeof layer.copy === 'function') {
           layer.copy(layer, srcX, srcY, width, height, dstX, dstY);
         } else {
@@ -548,6 +561,47 @@ export class SafeDisplayAdapter {
         }
       });
     }
+  }
+
+  /**
+   * Zero-copy Direct VNC pre-decoded ImageBitmap blit (v2.3 RFB Worker): queues an already
+   * decoded `ImageBitmap` from `rfbWorker.ts` in exact painter's order and guarantees
+   * `bitmap.close()` in `finally` (or immediately if disposed) so zero GPU textures leak.
+   */
+  enqueueDirectBitmap(
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    bitmap: CloseableImage,
+  ): void {
+    if (this.disposed || width <= 0 || height <= 0) {
+      safeCloseResource(bitmap);
+      this.closedResources++;
+      return;
+    }
+    const layer = this.display.getDefaultLayer();
+    this.zeroCopyBlits++;
+    this.decodedFrames++;
+    this.workerTileDecodes++;
+    this.openDamage.push({ x, y, w: width, h: height });
+
+    const slot: PendingDecode = {
+      settled: true,
+      wireComplete: true,
+      cancelled: false,
+      image: bitmap,
+      closeImage: () => {
+        if (slot.image) {
+          const img = slot.image;
+          slot.image = null;
+          safeCloseResource(img);
+          this.closedResources++;
+        }
+      },
+    };
+    this.openDecodes.push(slot);
+    this.pushDrawSlotOp(layer, x, y, slot);
   }
 
   /**
@@ -1504,6 +1558,16 @@ export class SafeDisplayAdapter {
           for (const op of head.directOps) this.runDirectOpOnLayer(op);
           this.directLayerFlushes++;
           deliverFlush();
+        } else if (
+          this.isDirectFlushEnabled() &&
+          head.directOps !== null &&
+          head.ops.length === 0 &&
+          statsActive
+        ) {
+          // Preserve exact direct painter's order even while InfoSheet polls `statisticWindow`.
+          for (const op of head.directOps) this.runDirectOpOnLayer(op);
+          this.directLayerFlushes++;
+          this.origFlush(deliverFlush, ts, lf);
         } else {
           if (head.directOps !== null) {
             for (const op of head.directOps) this.runDirectOpViaDisplay(op);

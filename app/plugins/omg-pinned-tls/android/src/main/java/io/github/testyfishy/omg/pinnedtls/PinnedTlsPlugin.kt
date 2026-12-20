@@ -1,12 +1,19 @@
 package io.github.testyfishy.omg.pinnedtls
 
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.util.Base64
+import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -18,6 +25,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
@@ -53,9 +61,12 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
         val port: Int,
     ) {
         val writeLock = Any()
+        // Dedicated single-threaded FIFO writer guarantees strict RFB wire frame ordering.
+        val writer: ExecutorService = Executors.newSingleThreadExecutor()
         // 4-chunk pipelined read window (256 KB) eliminates serial stop-and-wait bridge stalls.
         val readWindow = Semaphore(4)
         @Volatile var pendingTls: TlsUpgradeRequest? = null
+        @Volatile var connected = false
         @Volatile var closed = false
     }
 
@@ -253,15 +264,26 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
             return
         }
         val timeout = timeoutOf(call, 12_000).toInt()
+        val sock = Socket()
+        val conn = DirectTcpConn(sock, port)
+        // Register BEFORE connect() so closeTcp() during connect immediately aborts without leaking.
+        if (tcpSockets.putIfAbsent(id, conn) != null) {
+            try { sock.close() } catch (_: Exception) {}
+            call.reject("Duplicate TCP socket id", Failure.BAD_REQUEST)
+            return
+        }
         io.execute {
-            val sock = Socket()
             try {
                 sock.tcpNoDelay = true
                 sock.connect(InetSocketAddress(host, port), timeout)
+                if (conn.closed) {
+                    try { sock.close() } catch (_: Exception) {}
+                    call.reject("TCP socket closed during connect", Failure.UNREACHABLE)
+                    return@execute
+                }
                 // Short read timeout allows single-thread in-place VeNCrypt TLS upgrade without races.
                 sock.soTimeout = 200
-                val conn = DirectTcpConn(sock, port)
-                tcpSockets[id] = conn
+                conn.connected = true
                 call.resolve()
                 notifyListeners("tcp", JSObject().put("id", id).put("type", "open"))
                 var input = sock.getInputStream()
@@ -285,13 +307,15 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
                             } else {
                                 SSLSocketFactory.getDefault() as SSLSocketFactory
                             }
-                            val ssl = factory.createSocket(conn.socket, req.host, conn.port, true) as SSLSocket
-                            ssl.tcpNoDelay = true
-                            ssl.soTimeout = 12_000
-                            ssl.startHandshake()
-                            ssl.soTimeout = 0
-                            synchronized(conn.writeLock) {
-                                conn.socket = ssl
+                            // Hold writeLock across startHandshake() so no plaintext sendTcp races TLS records.
+                            val ssl = synchronized(conn.writeLock) {
+                                val upgraded = factory.createSocket(conn.socket, req.host, conn.port, true) as SSLSocket
+                                upgraded.tcpNoDelay = true
+                                upgraded.soTimeout = 12_000
+                                upgraded.startHandshake()
+                                upgraded.soTimeout = 0
+                                conn.socket = upgraded
+                                upgraded
                             }
                             input = ssl.inputStream
                         } catch (e: Exception) {
@@ -321,7 +345,10 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
                 closeTcpInternal(id, null)
             } catch (e: Exception) {
                 try { sock.close() } catch (_: Exception) {}
-                if (!tcpSockets.containsKey(id)) {
+                if (!conn.connected) {
+                    tcpSockets.remove(id, conn)
+                    conn.closed = true
+                    conn.writer.shutdownNow()
                     call.reject(Failure.sanitize(e.message, "TCP connect failed"), Failure.UNREACHABLE)
                 } else {
                     closeTcpInternal(id, Failure.sanitize(e.message, "TCP read failed"))
@@ -349,17 +376,25 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
             call.reject("Invalid Base64", Failure.BAD_REQUEST)
             return
         }
-        io.execute {
-            try {
-                synchronized(conn.writeLock) {
-                    val out = conn.socket.getOutputStream()
-                    out.write(bytes)
-                    out.flush()
+        try {
+            conn.writer.execute {
+                if (conn.closed) {
+                    call.reject("TCP socket is closed", Failure.UNREACHABLE)
+                    return@execute
                 }
-                call.resolve()
-            } catch (e: IOException) {
-                call.reject(Failure.sanitize(e.message, "TCP send failed"), Failure.UNREACHABLE)
+                try {
+                    synchronized(conn.writeLock) {
+                        val out = conn.socket.getOutputStream()
+                        out.write(bytes)
+                        out.flush()
+                    }
+                    call.resolve()
+                } catch (e: IOException) {
+                    call.reject(Failure.sanitize(e.message, "TCP send failed"), Failure.UNREACHABLE)
+                }
             }
+        } catch (_: Exception) {
+            call.reject("TCP socket is closed", Failure.UNREACHABLE)
         }
     }
 
@@ -406,6 +441,7 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
         val conn = tcpSockets.remove(id) ?: return
         conn.closed = true
         conn.readWindow.release(4)
+        conn.writer.shutdownNow()
         conn.pendingTls?.let {
             it.error = error ?: "Socket closed"
             it.latch.countDown()
@@ -414,6 +450,202 @@ class PinnedTlsPlugin : Plugin(), SocketEvents {
         val ev = JSObject().put("id", id).put("type", "close")
         if (error != null) ev.put("error", error)
         notifyListeners("tcp", ev)
+    }
+
+    // ---- Wake-on-LAN & LAN VNC Discovery (v2.3) -----------------------------------------
+
+    @PluginMethod
+    fun sendWol(call: PluginCall) {
+        val rawMac = call.getString("mac") ?: ""
+        val macBytes = parseMacAddress(rawMac)
+        if (macBytes == null) {
+            call.reject("Invalid MAC address", Failure.BAD_REQUEST)
+            return
+        }
+        val broadcast = call.getString("broadcast")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "255.255.255.255"
+        val port = call.getInt("port") ?: 9
+        if (port !in 1..65535) {
+            call.reject("Invalid UDP port", Failure.BAD_REQUEST)
+            return
+        }
+
+        val packet = ByteArray(102)
+        for (i in 0 until 6) packet[i] = 0xFF.toByte()
+        for (i in 0 until 16) {
+            System.arraycopy(macBytes, 0, packet, 6 + i * 6, 6)
+        }
+
+        io.execute {
+            try {
+                val address = InetAddress.getByName(broadcast)
+                DatagramSocket().use { socket ->
+                    socket.broadcast = true
+                    val datagram = DatagramPacket(packet, packet.size, address, port)
+                    socket.send(datagram)
+                }
+                call.resolve()
+            } catch (e: Exception) {
+                call.reject(
+                    Failure.sanitize(e.message, "Wake-on-LAN send failed"),
+                    Failure.UNREACHABLE,
+                )
+            }
+        }
+    }
+
+    @PluginMethod
+    fun discoverVncHosts(call: PluginCall) {
+        val timeoutMs = (call.getInt("timeoutMs") ?: 2_000).coerceIn(500, 4_000).toLong()
+        val nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
+        if (nsd == null) {
+            call.resolve(JSObject().put("hosts", JSArray()))
+            return
+        }
+
+        io.execute {
+            val hosts = ConcurrentHashMap<String, Triple<String, String, Int>>()
+            val seenNames = ConcurrentHashMap.newKeySet<String>()
+            val resolveExecutor = Executors.newSingleThreadExecutor()
+            val stopped = AtomicBoolean(false)
+            val active = AtomicBoolean(false)
+            val failedLatch = CountDownLatch(1)
+
+            val discoveryListener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(serviceType: String) {
+                    if (stopped.get()) {
+                        try { nsd.stopServiceDiscovery(this) } catch (_: Exception) {}
+                    } else {
+                        active.set(true)
+                    }
+                }
+
+                override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                    if (stopped.get()) return
+                    if (serviceInfo.serviceType?.contains("_rfb._tcp") != true) return
+                    val serviceName = serviceInfo.serviceName?.trim().orEmpty()
+                    if (serviceName.isEmpty() || !seenNames.add(serviceName)) return
+                    try {
+                        resolveExecutor.execute {
+                            if (!stopped.get()) resolveNsdService(nsd, serviceInfo, hosts)
+                        }
+                    } catch (_: Exception) {
+                        // executor already shutting down
+                    }
+                }
+
+                override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+
+                override fun onDiscoveryStopped(serviceType: String) {
+                    active.set(false)
+                }
+
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    active.set(false)
+                    failedLatch.countDown()
+                }
+
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    active.set(false)
+                }
+            }
+
+            try {
+                nsd.discoverServices("_rfb._tcp.", NsdManager.PROTOCOL_DNS_SD, discoveryListener)
+                failedLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
+                // Return any hosts resolved prior to failure.
+            } finally {
+                stopped.set(true)
+                if (active.compareAndSet(true, false)) {
+                    try {
+                        nsd.stopServiceDiscovery(discoveryListener)
+                    } catch (_: Exception) {}
+                }
+                resolveExecutor.shutdown()
+                try {
+                    resolveExecutor.awaitTermination(400, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+                resolveExecutor.shutdownNow()
+            }
+
+            val arr = JSArray()
+            for (name in hosts.keys.sorted()) {
+                val entry = hosts[name] ?: continue
+                arr.put(
+                    JSObject()
+                        .put("name", entry.first)
+                        .put("host", entry.second)
+                        .put("port", entry.third),
+                )
+            }
+            call.resolve(JSObject().put("hosts", arr))
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveNsdService(
+        nsd: NsdManager,
+        serviceInfo: NsdServiceInfo,
+        hosts: ConcurrentHashMap<String, Triple<String, String, Int>>,
+    ) {
+        val done = CountDownLatch(1)
+        try {
+            nsd.resolveService(
+                serviceInfo,
+                object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                        done.countDown()
+                    }
+
+                    override fun onServiceResolved(info: NsdServiceInfo) {
+                        val name = info.serviceName?.trim().orEmpty()
+                        val rawHost = info.host?.hostAddress?.trim().orEmpty()
+                        // Strip IPv6 scope zone IDs (e.g. "fe80::1%wlan0") so URLs stay valid.
+                        val host = rawHost.substringBefore('%')
+                        val port = if (info.port in 1..65535) info.port else 5900
+                        if (name.isNotEmpty() && host.isNotEmpty()) {
+                            hosts.putIfAbsent(name, Triple(name, host, port))
+                        }
+                        done.countDown()
+                    }
+                },
+            )
+            done.await(800, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+            // Ignore single-service resolve failure.
+        }
+    }
+
+    private fun parseMacAddress(raw: String): ByteArray? {
+        val trimmed = raw.trim()
+        val hex = when (trimmed.length) {
+            12 -> trimmed
+            17 -> {
+                val sep = trimmed[2]
+                if (sep != ':' && sep != '-') return null
+                val sb = StringBuilder(12)
+                for (i in 0 until 17) {
+                    if (i % 3 == 2) {
+                        if (trimmed[i] != sep) return null
+                    } else {
+                        sb.append(trimmed[i])
+                    }
+                }
+                sb.toString()
+            }
+            else -> return null
+        }
+        val out = ByteArray(6)
+        for (i in 0 until 6) {
+            val hi = Character.digit(hex[i * 2], 16)
+            val lo = Character.digit(hex[i * 2 + 1], 16)
+            if (hi < 0 || lo < 0) return null
+            out[i] = ((hi shl 4) or lo).toByte()
+        }
+        return out
     }
 
     override fun handleOnDestroy() {

@@ -376,6 +376,6 @@ describe('v2.2.1 VeNCrypt (19) TLS Upgrade, Fence, DesktopName & UTF-8 ExtendedC
 
     expect(ktPinnedTlsPluginSrc).toContain('Semaphore(4)');
     expect(ktPinnedTlsPluginSrc).toContain('fun upgradeTcpTls(');
-    expect(ktPinnedTlsPluginSrc).toContain('ssl.startHandshake()');
+    expect(ktPinnedTlsPluginSrc).toContain('.startHandshake()');
   });
 });

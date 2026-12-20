@@ -228,12 +228,11 @@ export function aes128EcbEncrypt(key: Uint8Array, plaintext: Uint8Array): Uint8A
 }
 
 function randomBytes(length: number): Uint8Array<ArrayBuffer> {
-  const out = new Uint8Array(length);
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    crypto.getRandomValues(out);
-  } else {
-    for (let i = 0; i < length; i++) out[i] = (Math.random() * 256) & 0xff;
+  if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+    throw new Error('Cryptographically secure random generator is unavailable');
   }
+  const out = new Uint8Array(length);
+  crypto.getRandomValues(out);
   return out;
 }
 
@@ -253,15 +252,31 @@ export function computeArdResponse(params: {
   if (keyLen < 16 || keyLen > 512 || params.serverPub.byteLength !== keyLen) {
     throw new Error(`Invalid ARD Diffie-Hellman key length ${keyLen}`);
   }
-  const privBytes = params.privateKeyBytes ?? randomBytes(keyLen);
-  if (privBytes[0] === 0) privBytes[0] = 1; // ensure non-zero private exponent
   const g = BigInt(params.generator);
   const p = bytesToBigInt(params.prime);
   const pubServer = bytesToBigInt(params.serverPub);
+  if (p <= 2n) {
+    throw new Error('Invalid ARD Diffie-Hellman prime modulus');
+  }
+  if (g < 2n || g >= p) {
+    throw new Error('Invalid ARD Diffie-Hellman generator');
+  }
+  if (pubServer <= 1n || pubServer >= p - 1n) {
+    throw new Error('Rejected degenerate ARD server public key');
+  }
+
+  const privBytes = params.privateKeyBytes
+    ? new Uint8Array(params.privateKeyBytes)
+    : randomBytes(keyLen);
+  if (privBytes[0] === 0) privBytes[0] = 1; // ensure non-zero private exponent
   const priv = bytesToBigInt(privBytes);
 
   const clientPub = bigIntToBytes(modPow(g, priv, p), keyLen);
-  const shared = bigIntToBytes(modPow(pubServer, priv, p), keyLen);
+  const sharedInt = modPow(pubServer, priv, p);
+  if (sharedInt <= 1n) {
+    throw new Error('Rejected degenerate ARD shared secret');
+  }
+  const shared = bigIntToBytes(sharedInt, keyLen);
   const aesKey = md5(shared);
 
   // Build 128-byte credential payload: [64-byte username (NUL + random pad) | 64-byte password]

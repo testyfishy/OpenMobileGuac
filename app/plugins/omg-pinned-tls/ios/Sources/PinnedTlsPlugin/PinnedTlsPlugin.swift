@@ -1,4 +1,6 @@
 import Foundation
+import Darwin
+import dnssd
 import Capacitor
 import CryptoKit
 import Network
@@ -34,13 +36,16 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "sendTcp", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "ackTcp", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "upgradeTcpTls", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "closeTcp", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "closeTcp", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "sendWol", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "discoverVncHosts", returnType: CAPPluginReturnPromise)
     ]
 
     /// All socket state lives on this serial queue (also every URLSession's delegate queue).
     let queue = DispatchQueue(label: "io.github.testyfishy.omg.pinnedtls")
     private var sockets: [String: PinnedSocket] = [:]
     private var tcpSockets: [String: DirectTcpTransport] = [:]
+    private var discoverySessions: [UUID: VncDiscoverySession] = [:]
     /// Long-lived REST sessions (keep-alive), keyed by trust mode, origin and pin set. Only
     /// touched on `queue`. A session validated under one pin set never serves another one,
     /// nor system trust.
@@ -363,6 +368,187 @@ public class PinnedTlsPlugin: CAPPlugin, CAPBridgedPlugin {
 
     func forgetTcp(_ id: String) {
         tcpSockets.removeValue(forKey: id)
+    }
+
+    // MARK: - Wake-on-LAN & LAN VNC Discovery (v2.3)
+
+    @objc func sendWol(_ call: CAPPluginCall) {
+        guard let rawMac = call.getString("mac"),
+              let macBytes = PinnedTlsPlugin.parseMacAddress(rawMac) else {
+            call.reject("Invalid MAC address", Failure.badRequest)
+            return
+        }
+        let customBroadcast: String?
+        if let trimmed = call.getString("broadcast")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            customBroadcast = trimmed
+        } else {
+            customBroadcast = nil
+        }
+        let portInt = call.getInt("port") ?? 9
+        guard portInt >= 1, portInt <= 65535 else {
+            call.reject("Invalid UDP port", Failure.badRequest)
+            return
+        }
+
+        var packet = [UInt8](repeating: 0xff, count: 6)
+        packet.reserveCapacity(102)
+        for _ in 0..<16 {
+            packet.append(contentsOf: macBytes)
+        }
+
+        queue.async {
+            // Enumerate active IPv4 LAN broadcast addresses when no custom broadcast is specified
+            // so Wake-on-LAN still reaches Wi-Fi/Ethernet interfaces while VPN/Tailscale is active.
+            var targets: [in_addr] = []
+            if let custom = customBroadcast {
+                var a = in_addr()
+                guard Darwin.inet_pton(AF_INET, custom, &a) == 1 else {
+                    call.reject("Invalid broadcast IPv4 address", Failure.badRequest)
+                    return
+                }
+                targets.append(a)
+            } else {
+                targets = PinnedTlsPlugin.lanBroadcastAddresses()
+                var fallback = in_addr()
+                if Darwin.inet_pton(AF_INET, "255.255.255.255", &fallback) == 1 {
+                    targets.append(fallback)
+                }
+            }
+
+            let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard fd >= 0 else {
+                let err = errno
+                call.reject("Failed to create UDP socket (errno \(err))", Failure.unreachable)
+                return
+            }
+            defer { Darwin.close(fd) }
+
+            var broadcastEnable: Int32 = 1
+            let optStatus = Darwin.setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_BROADCAST,
+                &broadcastEnable,
+                socklen_t(MemoryLayout<Int32>.size)
+            )
+            guard optStatus == 0 else {
+                let err = errno
+                call.reject("Failed to enable SO_BROADCAST (errno \(err))", Failure.unreachable)
+                return
+            }
+
+            var sentAny = false
+            var lastErr: Int32 = 0
+            for targetAddr in targets {
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = UInt16(portInt).bigEndian
+                addr.sin_addr = targetAddr
+
+                let sent = packet.withUnsafeBytes { buf -> ssize_t in
+                    guard let base = buf.baseAddress else { return -1 }
+                    return withUnsafePointer(to: &addr) { addrPtr in
+                        addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockAddrPtr in
+                            Darwin.sendto(
+                                fd,
+                                base,
+                                buf.count,
+                                0,
+                                sockAddrPtr,
+                                socklen_t(MemoryLayout<sockaddr_in>.size)
+                            )
+                        }
+                    }
+                }
+                if sent == packet.count {
+                    sentAny = true
+                } else {
+                    lastErr = errno
+                }
+            }
+
+            if sentAny {
+                call.resolve()
+            } else {
+                call.reject("Wake-on-LAN send failed (errno \(lastErr))", Failure.unreachable)
+            }
+        }
+    }
+
+    private static func lanBroadcastAddresses() -> [in_addr] {
+        var result: [in_addr] = []
+        var seen: Set<UInt32> = []
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard Darwin.getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return result }
+        defer { Darwin.freeifaddrs(first) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isBroadcast = (flags & IFF_BROADCAST) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && isBroadcast && !isLoopback,
+               let dst = current.pointee.ifa_dstaddr,
+               dst.pointee.sa_family == sa_family_t(AF_INET) {
+                let sin = dst.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                if sin.sin_addr.s_addr != 0 && seen.insert(sin.sin_addr.s_addr).inserted {
+                    result.append(sin.sin_addr)
+                }
+            }
+            ptr = current.pointee.ifa_next
+        }
+        return result
+    }
+
+    @objc func discoverVncHosts(_ call: CAPPluginCall) {
+        let timeoutMs = min(max(call.getInt("timeoutMs") ?? 2_000, 500), 4_000)
+        queue.async {
+            let sid = UUID()
+            let session = VncDiscoverySession(queue: self.queue, timeoutMs: timeoutMs, call: call) { [weak self] in
+                self?.discoverySessions.removeValue(forKey: sid)
+            }
+            self.discoverySessions[sid] = session
+            session.start()
+        }
+    }
+
+    private static func parseMacAddress(_ raw: String) -> [UInt8]? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hex: String
+        if trimmed.count == 12 {
+            hex = trimmed
+        } else if trimmed.count == 17 {
+            let chars = Array(trimmed)
+            let sep = chars[2]
+            guard sep == ":" || sep == "-" else { return nil }
+            var stripped = ""
+            stripped.reserveCapacity(12)
+            for idx in 0..<17 {
+                if idx % 3 == 2 {
+                    guard chars[idx] == sep else { return nil }
+                } else {
+                    stripped.append(chars[idx])
+                }
+            }
+            hex = stripped
+        } else {
+            return nil
+        }
+
+        guard hex.count == 12, hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(6)
+        var i = hex.startIndex
+        for _ in 0..<6 {
+            let next = hex.index(i, offsetBy: 2)
+            guard let byte = UInt8(hex[i..<next], radix: 16) else { return nil }
+            bytes.append(byte)
+            i = next
+        }
+        return bytes
     }
 
     // MARK: - helpers
@@ -948,6 +1134,8 @@ final class DirectTcpSocket: DirectTcpTransport {
 }
 
 /// STARTTLS-capable TCP socket (`URLSessionStreamTask`) used transparently when a VNC server requires VeNCrypt (19).
+/// Pre-TLS reads are strictly ACK-gated (1 chunk at a time, re-armed only after `ack()` or `upgradeToTls`) so
+/// `task.startSecureConnection()` NEVER deadlocks behind an uncompleted infinite `readData`.
 final class DirectStreamTcpSocket: NSObject, DirectTcpTransport, URLSessionDelegate, URLSessionStreamDelegate {
     let id: String
     private weak var plugin: PinnedTlsPlugin?
@@ -956,7 +1144,10 @@ final class DirectStreamTcpSocket: NSObject, DirectTcpTransport, URLSessionDeleg
     private let timeout: TimeInterval
     private var session: URLSession?
     private var task: URLSessionStreamTask?
+    private var connectTimer: DispatchWorkItem?
     private var allowSelfSigned = true
+    private var tlsUpgraded = false
+    private var firstByteSeen = false
     private var closed = false
     private var inFlightReads = 0
     private var readPending = false
@@ -983,20 +1174,35 @@ final class DirectStreamTcpSocket: NSObject, DirectTcpTransport, URLSessionDeleg
         let streamTask = sess.streamTask(withHostName: host, port: port)
         self.session = sess
         self.task = streamTask
+
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.closed, !self.firstByteSeen else { return }
+            self.finish(error: "TCP connect timed out")
+        }
+        connectTimer = timer
+        queue.asyncAfter(deadline: .now() + timeout, execute: timer)
+
         streamTask.resume()
-        plugin?.emitTcp(["id": id, "type": "open"])
         readNext()
     }
 
     private func readNext() {
-        guard !closed, !readPending, inFlightReads < DirectStreamTcpSocket.maxInFlightReads, let task = task else { return }
+        let limit = tlsUpgraded ? DirectStreamTcpSocket.maxInFlightReads : 1
+        guard !closed, !readPending, inFlightReads < limit, let task = task else { return }
         readPending = true
-        task.readData(ofMinLength: 1, maxLength: 65_536, timeout: 0) { [weak self] data, eof, error in
+        let readTimeout = firstByteSeen ? 0 : timeout
+        task.readData(ofMinLength: 1, maxLength: 65_536, timeout: readTimeout) { [weak self] data, eof, error in
             guard let self = self, let queue = self.plugin?.queue else { return }
             queue.async {
                 guard !self.closed else { return }
                 self.readPending = false
                 if let data = data, !data.isEmpty {
+                    if !self.firstByteSeen {
+                        self.firstByteSeen = true
+                        self.connectTimer?.cancel()
+                        self.connectTimer = nil
+                        self.plugin?.emitTcp(["id": self.id, "type": "open"])
+                    }
                     self.inFlightReads += 1
                     self.plugin?.emitTcp([
                         "id": self.id,
@@ -1008,7 +1214,9 @@ final class DirectStreamTcpSocket: NSObject, DirectTcpTransport, URLSessionDeleg
                     self.finish(error: error.localizedDescription)
                 } else if eof {
                     self.finish(error: nil)
-                } else {
+                } else if self.tlsUpgraded {
+                    // Only pipeline reads automatically AFTER TLS upgrade; pre-TLS waits for JS `ack()` or `upgradeToTls()`
+                    // so `startSecureConnection()` is never blocked by a pending plaintext `readData`.
                     self.readNext()
                 }
             }
@@ -1034,7 +1242,11 @@ final class DirectStreamTcpSocket: NSObject, DirectTcpTransport, URLSessionDeleg
     func upgradeToTls(allowSelfSigned: Bool) -> Bool {
         guard !closed, let task = task else { return false }
         self.allowSelfSigned = allowSelfSigned
+        self.tlsUpgraded = true
         task.startSecureConnection()
+        // Arm the post-TLS read loop now that STARTTLS has been enqueued cleanly.
+        self.inFlightReads = 0
+        self.readNext()
         return true
     }
 
@@ -1059,6 +1271,8 @@ final class DirectStreamTcpSocket: NSObject, DirectTcpTransport, URLSessionDeleg
     private func finish(error: String?) {
         if closed { return }
         closed = true
+        connectTimer?.cancel()
+        connectTimer = nil
         task?.closeWrite()
         task?.closeRead()
         task = nil
@@ -1068,5 +1282,141 @@ final class DirectStreamTcpSocket: NSObject, DirectTcpTransport, URLSessionDeleg
         if let err = error { event["error"] = err }
         plugin?.emitTcp(event)
         plugin?.forgetTcp(id)
+    }
+}
+
+/// Callback box for `DNSServiceResolve` (runs strictly on `PinnedTlsPlugin.queue`).
+private final class DnsResolveBox {
+    let displayName: String
+    weak var session: VncDiscoverySession?
+    var sdRef: DNSServiceRef?
+
+    init(displayName: String, session: VncDiscoverySession) {
+        self.displayName = displayName
+        self.session = session
+    }
+
+    func deallocate() {
+        if let ref = sdRef {
+            sdRef = nil
+            DNSServiceRefDeallocate(ref)
+        }
+    }
+}
+
+private let vncDnsResolveCallback: DNSServiceResolveReply = {
+    _, _, _, errorCode, _, hosttarget, portBigEndian, _, _, context in
+    guard let context = context else { return }
+    let box = Unmanaged<DnsResolveBox>.fromOpaque(context).takeUnretainedValue()
+    defer { box.deallocate() }
+    guard errorCode == kDNSServiceErr_NoError, let hosttarget = hosttarget else { return }
+    var host = String(cString: hosttarget).trimmingCharacters(in: .whitespacesAndNewlines)
+    if host.hasSuffix(".") { host.removeLast() }
+    let port = Int(UInt16(bigEndian: portBigEndian))
+    guard !host.isEmpty, port >= 1, port <= 65535 else { return }
+    box.session?.recordResolved(name: box.displayName, host: host, port: port)
+}
+
+/// Single-shot Bonjour (`_rfb._tcp`) browser + `DNSServiceResolve` target/port resolver running
+/// strictly on `PinnedTlsPlugin.queue` (v2.3). Resolves actual mDNS hostnames and SRV ports
+/// (e.g. `my-mac.local:5901`) without any deprecated `NetService` APIs.
+private final class VncDiscoverySession: @unchecked Sendable {
+    private let browser: NWBrowser
+    private let queue: DispatchQueue
+    private let timeoutMs: Int
+    private let call: CAPPluginCall
+    private let onComplete: () -> Void
+    private var seenNames: Set<String> = []
+    private var resolveBoxes: [DnsResolveBox] = []
+    private var discovered: [String: (name: String, host: String, port: Int)] = [:]
+    private var timeoutWorkItem: DispatchWorkItem?
+    private var finished = false
+
+    init(queue: DispatchQueue, timeoutMs: Int, call: CAPPluginCall, onComplete: @escaping () -> Void) {
+        self.queue = queue
+        self.timeoutMs = timeoutMs
+        self.call = call
+        self.onComplete = onComplete
+        self.browser = NWBrowser(
+            for: .bonjour(type: "_rfb._tcp", domain: nil),
+            using: .tcp
+        )
+    }
+
+    func start() {
+        let timer = DispatchWorkItem { [weak self] in
+            self?.finish()
+        }
+        timeoutWorkItem = timer
+
+        browser.browseResultsChangedHandler = { [weak self] results, _ in
+            guard let self = self, !self.finished else { return }
+            for result in results {
+                if case let .service(name: name, type: type, domain: domain, interface: _) = result.endpoint {
+                    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, self.seenNames.insert(trimmed).inserted else { continue }
+                    self.startResolve(name: trimmed, type: type, domain: domain)
+                }
+            }
+        }
+
+        browser.stateUpdateHandler = { [weak self] state in
+            if case .failed(_) = state {
+                self?.finish()
+            }
+        }
+
+        browser.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + .milliseconds(timeoutMs), execute: timer)
+    }
+
+    private func startResolve(name: String, type: String, domain: String) {
+        let box = DnsResolveBox(displayName: name, session: self)
+        let ctx = Unmanaged.passUnretained(box).toOpaque()
+        var ref: DNSServiceRef?
+        let err = DNSServiceResolve(
+            &ref,
+            0,
+            0,
+            name,
+            type,
+            domain,
+            vncDnsResolveCallback,
+            ctx
+        )
+        guard err == kDNSServiceErr_NoError, let serviceRef = ref else { return }
+        box.sdRef = serviceRef
+        DNSServiceSetDispatchQueue(serviceRef, queue)
+        resolveBoxes.append(box)
+    }
+
+    func recordResolved(name: String, host: String, port: Int) {
+        guard !finished else { return }
+        discovered[name] = (name: name, host: host, port: port)
+    }
+
+    private func finish() {
+        guard !finished else { return }
+        finished = true
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        browser.browseResultsChangedHandler = nil
+        browser.stateUpdateHandler = nil
+        browser.cancel()
+        for box in resolveBoxes {
+            box.deallocate()
+        }
+        resolveBoxes.removeAll()
+
+        let hosts: [[String: Any]] = discovered.keys.sorted().compactMap { key in
+            guard let entry = discovered[key] else { return nil }
+            return [
+                "name": entry.name,
+                "host": entry.host,
+                "port": entry.port
+            ]
+        }
+        call.resolve(["hosts": hosts])
+        onComplete()
     }
 }

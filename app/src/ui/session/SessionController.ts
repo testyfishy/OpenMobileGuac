@@ -1413,6 +1413,7 @@ export class SessionController {
         fillRect: (x, y, w, h, r, g, b) => adapter.enqueueDirectFill(x, y, w, h, r, g, b),
         copyRect: (sx, sy, w, h, dx, dy) => adapter.enqueueDirectCopy(sx, sy, w, h, dx, dy),
         drawJpeg: (x, y, w, h, jpeg) => adapter.enqueueDirectJpeg(x, y, w, h, jpeg),
+        drawBitmap: (x, y, w, h, bitmap) => adapter.enqueueDirectBitmap(x, y, w, h, bitmap),
         setCursor: (hx, hy, w, h, rgba) => {
           if (!live()) return;
           if (w <= 0 || h <= 0) {

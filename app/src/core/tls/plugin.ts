@@ -101,6 +101,12 @@ export type NativeTcpEvent =
   | { readonly id: string; readonly type: 'data'; readonly data: string }
   | { readonly id: string; readonly type: 'close'; readonly error?: string };
 
+export interface DiscoveredVncHost {
+  readonly name: string;
+  readonly host: string;
+  readonly port: number;
+}
+
 export interface PinnedTlsPlugin {
   /**
    * Connects to the URL's host and port, completes as much of a TLS handshake as needed to
@@ -133,6 +139,12 @@ export interface PinnedTlsPlugin {
   ackTcp?(options: { id: string }): Promise<void>;
   upgradeTcpTls?(options: { id: string; host: string; allowSelfSigned?: boolean }): Promise<void>;
   closeTcp?(options: { id: string }): Promise<void>;
+  /** v2.3 Wake-on-LAN: broadcasts a 102-byte UDP magic packet on the local network. */
+  sendWol?(options: { mac: string; broadcast?: string; port?: number }): Promise<void>;
+  /** v2.3 LAN VNC Discovery: browses local `_rfb._tcp` services via Bonjour/NSD. */
+  discoverVncHosts?(options?: {
+    timeoutMs?: number;
+  }): Promise<{ readonly hosts: readonly DiscoveredVncHost[] }>;
   addListener(
     eventName: 'socket',
     listener: (event: NativeSocketEvent) => void,

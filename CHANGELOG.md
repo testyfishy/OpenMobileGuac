@@ -11,6 +11,25 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-19
+
+### Added (Direct VNC Pro Engine & LAN Tooling)
+
+- **Off-Main-Thread RFB Web Worker (`rfbWorker.ts` + `RfbWorkerClient.ts`):** Moves RFB 3.8 binary framing, persistent RFC 1950/1951 `ZlibInflater`, `ZRLE`, `Tight`, and `TightJPEG` `createImageBitmap` decoding completely off the UI thread with zero-copy `Transferable` frame delivery, end-to-end TCP backpressure (`chunkAck`), leak-free `ImageBitmap.close()` lifecycle, and automatic in-thread fallback if a WebView blocks module workers.
+- **Dynamic Mid-Session TightJPEG Quality Adaptation (`adaptiveQuality.ts`):** Uses monotonic timing, EWMA RTT, and per-frame damage motion detection to drop TightJPEG quality (`SetEncodings` `-32..-23`) during rapid dragging/scrolling or high RTT and restore crisp text quality 450 ms after motion settles.
+- **`QEMU Extended Key Event (-258)` Hardware Scancodes (`rfbScancodes.ts`):** Sends XT hardware scancodes for unambiguous control/navigation/modifier keys (and explicit physical `KeyboardEvent.code` keys) while keeping mobile soft-keyboard shifted characters (`!`, `A`, `@`) on classic RFB `KeyEvent` for 100% layout fidelity.
+- **LAN Auto-Discovery (`_rfb._tcp`), Wake-on-LAN (`wolPacket.ts`), and Direct VNC Live Thumbnails:**
+  - Native Bonjour/mDNS LAN discovery (`NWBrowser` + `DNSServiceResolve` + `NSBonjourServices` in `Info.plist` on iOS; serialized `NsdManager` on Android) with 1-tap host picker inside the Direct VNC dialog.
+  - Native Wake-on-LAN UDP magic packet broadcast (active LAN interface directed broadcast via `getifaddrs` on iOS so WoL works even with Tailscale/VPN active; `DatagramSocket` broadcast on Android) with optional MAC address & Wake button per bookmark.
+  - Live last-frame thumbnails for Direct VNC bookmarks stored in `ProfileStore`'s non-backed-up thumbnail cache (AUDIT #12 compliant, MIME/size-capped, purged by Clear Thumbnails).
+
+### Security & Stability Hardening (Antagonistic Audit Fixes)
+
+- Fixed iOS `DirectStreamTcpSocket` STARTTLS deadlock by ACK-gating pre-TLS reads before `startSecureConnection()`.
+- Fixed Android `sendTcp` strict FIFO wire ordering via per-socket single-threaded writer, `writeLock` around `ssl.startHandshake()`, and pre-connect socket registration to prevent cancel-during-connect leaks.
+- Fixed `SafeDisplayAdapter` painter's order on `DesktopSize` resize & InfoSheet active stats frames by flushing queued display tasks before direct canvas blits.
+- Hardened ARD Diffie-Hellman auth against degenerate MITM parameters (`p <= 2`, `serverPub <= 1` or `>= p - 1`, `shared <= 1`), preferred VeNCrypt TLS / ARD over plaintext VNC Auth, rejected oversized desktop names cleanly, and fixed App Lock reconnect username preservation & Keychain edit/eviction cleanup.
+
 ## [2.2.1] - 2026-12-19
 
 ### Fixed & Added (Direct VNC Hardening & Universal Compatibility)

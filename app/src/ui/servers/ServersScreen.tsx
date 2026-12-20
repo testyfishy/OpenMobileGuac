@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ServerProfile } from '../../core/models/ServerProfile.ts';
 import {
   DIRECT_VNC_SERVER_ID,
@@ -22,6 +22,8 @@ import {
   loadDirectVncPassword,
   registerDirectVncSession,
   removeDirectVncBookmark,
+  subscribeDirectVncBookmarks,
+  subscribeDirectVncThumbnails,
 } from './directVncStore.ts';
 import { QuickConnect } from './QuickConnect.tsx';
 import { hostOf, isInsecureUrl, reorderMode } from './serverForm.ts';
@@ -46,24 +48,78 @@ export function ServersScreen() {
   const [reordering, setReordering] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [directVncDraft, setDirectVncDraft] = useState<{
+    id?: string;
     address: string;
     name: string;
     username?: string;
+    macAddress?: string;
     hasSavedPassword?: boolean;
   } | null>(null);
   const [directVncBookmarks, setDirectVncBookmarks] = useState<DirectVncBookmark[]>([]);
+  const [directVncThumbs, setDirectVncThumbs] = useState<Readonly<Record<string, string>>>({});
+  const [wolStatus, setWolStatus] = useState<string | null>(null);
+  const wolTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showWolStatus = (msg: string) => {
+    setWolStatus(msg);
+    if (wolTimerRef.current !== null) clearTimeout(wolTimerRef.current);
+    wolTimerRef.current = setTimeout(() => {
+      wolTimerRef.current = null;
+      setWolStatus(null);
+    }, 4000);
+  };
+
+  useEffect(
+    () => () => {
+      if (wolTimerRef.current !== null) clearTimeout(wolTimerRef.current);
+    },
+    [],
+  );
   const selected = selectedServerId(nav.state);
   const s = strings.servers;
 
   useEffect(() => {
     let live = true;
-    void loadDirectVncBookmarks(services.kv).then((list) => {
-      if (live) setDirectVncBookmarks(list);
+    const loadThumbs = async (list: readonly DirectVncBookmark[]) => {
+      const entries = await Promise.all(
+        list.map(async (b) => {
+          const t = await services.profiles
+            .getThumbnail(DIRECT_VNC_SERVER_ID, {
+              dataSource: 'direct-vnc',
+              identifier: b.address,
+              type: 'c',
+            })
+            .catch(() => undefined);
+          return [b.address, t?.dataUrl] as const;
+        }),
+      );
+      if (!live) return;
+      const map: Record<string, string> = {};
+      for (const [addr, url] of entries) {
+        if (url) map[addr] = url;
+      }
+      setDirectVncThumbs(map);
+    };
+    const refresh = () => {
+      void loadDirectVncBookmarks(services.kv).then((list) => {
+        if (!live) return;
+        setDirectVncBookmarks(list);
+        void loadThumbs(list);
+      });
+    };
+    refresh();
+    const unsubBookmarks = subscribeDirectVncBookmarks((list) => {
+      if (!live) return;
+      setDirectVncBookmarks(list);
+      void loadThumbs(list);
     });
+    const unsubThumbs = subscribeDirectVncThumbnails(() => refresh());
     return () => {
       live = false;
+      unsubBookmarks();
+      unsubThumbs();
     };
-  }, [services.kv]);
+  }, [services.kv, services.profiles]);
 
   const move = async (p: ServerProfile, delta: number) => {
     if (!profiles) return;
@@ -217,10 +273,17 @@ export function ServersScreen() {
             <ServerRow
               id={b.id}
               name={b.name}
-              subtitle={b.hasSavedPassword ? `${b.address} · Saved password` : b.address}
+              subtitle={
+                wolStatus && wolStatus.startsWith(`${b.id}:`)
+                  ? wolStatus.slice(b.id.length + 1)
+                  : b.hasSavedPassword
+                    ? `${b.address} · Saved password`
+                    : b.address
+              }
               badge="Direct VNC"
               badgeKind="dev"
               icon="monitor"
+              thumbnailUrl={directVncThumbs[b.address]}
               selected={false}
               onOpen={() => {
                 const target = parseDirectVncTarget(b.address);
@@ -245,32 +308,52 @@ export function ServersScreen() {
                       );
                     } else {
                       setDirectVncDraft({
+                        id: b.id,
                         address: b.address,
                         name: b.name,
                         username: b.username,
+                        macAddress: b.macAddress,
                         hasSavedPassword: b.hasSavedPassword,
                       });
                     }
                   });
                 } else {
                   setDirectVncDraft({
+                    id: b.id,
                     address: b.address,
                     name: b.name,
                     username: b.username,
+                    macAddress: b.macAddress,
                     hasSavedPassword: b.hasSavedPassword,
                   });
                 }
               }}
               trailing={
                 <>
+                  {b.macAddress && services.tls.nativePlugin?.sendWol ? (
+                    <IconButton
+                      icon="pulse"
+                      label={`Wake ${b.name} (WoL)`}
+                      onClick={() => {
+                        const mac = b.macAddress;
+                        if (!mac) return;
+                        void services.tls.nativePlugin
+                          ?.sendWol?.({ mac })
+                          .then(() => showWolStatus(`${b.id}:Wake-on-LAN packet sent (${mac})`))
+                          .catch(() => showWolStatus(`${b.id}:Wake-on-LAN failed`));
+                      }}
+                    />
+                  ) : null}
                   <IconButton
                     icon="edit"
                     label={`Edit ${b.name}`}
                     onClick={() =>
                       setDirectVncDraft({
+                        id: b.id,
                         address: b.address,
                         name: b.name,
                         username: b.username,
+                        macAddress: b.macAddress,
                         hasSavedPassword: b.hasSavedPassword,
                       })
                     }
@@ -304,9 +387,11 @@ export function ServersScreen() {
       {shareOpen ? <ShareLinkDialog onClose={() => setShareOpen(false)} /> : null}
       {directVncDraft ? (
         <DirectVncDialog
+          initialId={directVncDraft.id}
           initialAddress={directVncDraft.address}
           initialName={directVncDraft.name}
           initialUsername={directVncDraft.username}
+          initialMacAddress={directVncDraft.macAddress}
           initialHasSavedPassword={directVncDraft.hasSavedPassword}
           onSaved={setDirectVncBookmarks}
           onClose={() => setDirectVncDraft(null)}
@@ -324,6 +409,7 @@ function ServerRow({
   badgeLabel,
   badgeKind,
   icon,
+  thumbnailUrl,
   selected,
   onOpen,
   trailing,
@@ -335,6 +421,7 @@ function ServerRow({
   badgeLabel?: string;
   badgeKind: 'demo' | 'dev' | 'shared' | 'insecure';
   icon: 'play' | 'beaker' | 'server' | 'link' | 'monitor';
+  thumbnailUrl?: string;
   selected: boolean;
   onOpen: () => void;
   trailing?: React.ReactNode;
@@ -347,9 +434,13 @@ function ServerRow({
         onClick={onOpen}
         aria-current={selected ? 'true' : undefined}
       >
-        <span className={`row-icon row-icon-${badgeKind}`}>
-          <Icon name={icon} />
-        </span>
+        {thumbnailUrl ? (
+          <img className="row-thumb" src={thumbnailUrl} alt="" />
+        ) : (
+          <span className={`row-icon row-icon-${badgeKind}`}>
+            <Icon name={icon} />
+          </span>
+        )}
         <span className="row-text">
           <span className="row-title">
             {name}

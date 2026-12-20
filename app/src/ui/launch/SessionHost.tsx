@@ -5,6 +5,7 @@ import { streamDownloadUrl } from '../../session/transfer/savedFiles.ts';
 import { rememberUnlockOn } from '../../session/credentials/rememberedParams.ts';
 import type { ConnectionRef } from '../../core/storage/ProfileStore.ts';
 import type { TunnelLike } from '../../core/transport/TunnelLike.ts';
+import { adaptiveIdleQuality } from '../../core/vnc/adaptiveQuality.ts';
 import { DirectVncTunnel } from '../../core/vnc/DirectVncTunnel.ts';
 import { isDirectVncServerId, parseDirectVncTarget } from '../../core/vnc/directVncUrl.ts';
 import { Dialog } from '../components/Dialog.tsx';
@@ -46,7 +47,10 @@ import { strings } from '../strings.ts';
 import { guacamoleProtocolDeps, sessionTransportFor } from '../tls/nativeTunnel.ts';
 import {
   getDirectVncSession,
+  isSafeThumbnailDataUrl,
+  loadDirectVncBookmarks,
   loadDirectVncPassword,
+  notifyDirectVncThumbnailChanged,
   registerDirectVncSession,
 } from '../servers/directVncStore.ts';
 import { deviceTimezone, makeConnectDataBuilder } from './connectData.ts';
@@ -241,13 +245,14 @@ export default function SessionHost({
       const entry = getDirectVncSession(target.identifier);
       const parsed = entry?.target ?? parseDirectVncTarget(target.identifier);
       if (!parsed) throw new Error('Invalid Direct VNC address');
-      const q = settingsRef.current.quality;
-      const jpegQuality = q === 'best' ? 8 : q === 'auto' ? 7 : q === 'low' ? 4 : 6;
+      const q = settingsRef.current.quality ?? 'fast';
+      const jpegQuality = adaptiveIdleQuality(q);
       return new DirectVncTunnel({
         target: parsed,
         username: entry?.username ?? '',
         password: entry?.password ?? '',
         jpegQuality,
+        qualityPreset: q,
         nativePlugin: services.tls.nativePlugin,
         makeStatus: guacamoleProtocolDeps.makeStatus,
       });
@@ -268,13 +273,19 @@ export default function SessionHost({
       if (parsed) {
         return (waitUnlock ?? Promise.resolve()).then(async () => {
           if (getDirectVncSession(target.identifier)) return;
-          const saved = await loadDirectVncPassword(services.secure, parsed.url);
-          if (saved !== null) registerDirectVncSession(parsed, saved);
+          const [saved, bookmarks] = await Promise.all([
+            loadDirectVncPassword(services.secure, parsed.url),
+            loadDirectVncBookmarks(services.kv),
+          ]);
+          const bm = bookmarks.find((b) => b.address === parsed.url);
+          if (saved !== null || bm?.username) {
+            registerDirectVncSession(parsed, saved ?? '', bm?.username ?? '');
+          }
         });
       }
     }
     return waitUnlock;
-  }, [isDemo, isDirectVnc, services.lock, services.secure, target.identifier]);
+  }, [isDemo, isDirectVnc, services.kv, services.lock, services.secure, target.identifier]);
 
   const buildConnectData = useMemo(
     () =>
@@ -439,12 +450,15 @@ export default function SessionHost({
   const thumbnailsOn = app.thumbnails && !joined;
   const onThumbnail = useCallback(
     (dataUrl: string) => {
-      if (!thumbnailsOn || !dataUrl.startsWith('data:image/')) return;
+      if (!thumbnailsOn || !isSafeThumbnailDataUrl(dataUrl)) return;
       void services.profiles
         .setThumbnail(serverId, ref, { dataUrl, at: Date.now() })
+        .then(() => {
+          if (isDirectVnc) notifyDirectVncThumbnailChanged();
+        })
         .catch(() => undefined);
     },
-    [thumbnailsOn, services.profiles, serverId, ref],
+    [thumbnailsOn, isDirectVnc, services.profiles, serverId, ref],
   );
   // DIAG-1: the session's lifecycle log goes to the local diagnostics log.
   const onLog = useCallback(

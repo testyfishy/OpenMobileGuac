@@ -16,6 +16,11 @@
  */
 
 import { computeArdResponse } from './ardAuth.ts';
+import {
+  encodeQemuExtendedKeyEvent,
+  isUnambiguousNonCharKeysym,
+  keysymToRfbScancode,
+} from './rfbScancodes.ts';
 import { vncDesEncryptChallenge } from './vncDes.ts';
 import { deflateStoredZlib, ZlibInflater } from './zlibInflate.ts';
 
@@ -336,6 +341,7 @@ export function decodeZrleTiles(
             }
             bitsLeft -= bpp;
             const idx = (byte >>> bitsLeft) & mask;
+            if (idx >= palSize) throw new Error('ZRLE packed palette index out of range');
             const po = idx * 3;
             rgba[dst++] = palette[po] ?? 0;
             rgba[dst++] = palette[po + 1] ?? 0;
@@ -384,6 +390,7 @@ export function decodeZrleTiles(
           if (p >= end) throw new Error('Truncated ZRLE palette RLE index');
           const rawIdx = data[p++] ?? 0;
           const idx = rawIdx & 0x7f;
+          if (idx >= palSize) throw new Error('ZRLE palette RLE index out of range');
           let run = 1;
           if ((rawIdx & 0x80) !== 0) {
             for (;;) {
@@ -441,6 +448,8 @@ export class RfbClient {
   private continuousUpdatesSupported = false;
   private fenceSupported = false;
   private extendedClipboardSupported = false;
+  private extendedClipboardMaxBytes = 1024 * 1024;
+  private qemuExtendedKeySupported = false;
   private lastScreenId = 0;
 
   // Persistent zlib streams (1 for ZRLE, 4 for Tight)
@@ -500,6 +509,10 @@ export class RfbClient {
     return this.extendedClipboardSupported;
   }
 
+  get supportsQemuExtendedKey(): boolean {
+    return this.qemuExtendedKeySupported;
+  }
+
   get currentJpegQuality(): number {
     return this.jpegQuality;
   }
@@ -556,8 +569,24 @@ export class RfbClient {
     this.cb.sendBytes(msg);
   }
 
-  sendKeyEvent(keysym: number, pressed: boolean): void {
+  sendKeyEvent(keysym: number, pressed: boolean, scancode?: number | null): void {
     if (this.state !== 'running') return;
+    if (this.qemuExtendedKeySupported) {
+      // Only send a non-zero hardware scancode when caller provided a real physical scancode
+      // OR the keysym is an unambiguous non-character control/nav/modifier key. Character
+      // keysyms without a physical scancode use classic RFB KeyEvent so mobile soft keyboards
+      // (shifted `!`, `A`, `@`) and non-US layouts never mis-type on QEMU/TigerVNC!
+      const code =
+        scancode !== undefined && scancode !== null
+          ? scancode
+          : isUnambiguousNonCharKeysym(keysym)
+            ? keysymToRfbScancode(keysym)
+            : null;
+      if (code !== null) {
+        this.cb.sendBytes(encodeQemuExtendedKeyEvent(keysym, code, pressed));
+        return;
+      }
+    }
     const msg = new Uint8Array(8);
     const dv = new DataView(msg.buffer);
     msg[0] = 4; // KeyEvent
@@ -569,8 +598,11 @@ export class RfbClient {
   sendClipboard(text: string): void {
     if (this.state !== 'running') return;
     if (this.extendedClipboardSupported) {
-      // ExtendedClipboard (-320) PROVIDE | TEXT with UTF-8 + NUL wrapped in RFC 1950 zlib
-      const utf8 = new TextEncoder().encode(text);
+      // ExtendedClipboard (-320) PROVIDE | TEXT with UTF-8 + NUL wrapped in RFC 1950 zlib,
+      // capped to the server's advertised max text size so TigerVNC never drops the session.
+      const maxText = Math.max(0, this.extendedClipboardMaxBytes - 1);
+      const utf8Raw = new TextEncoder().encode(text);
+      const utf8 = utf8Raw.byteLength > maxText ? utf8Raw.subarray(0, maxText) : utf8Raw;
       const inner = new Uint8Array(4 + utf8.byteLength + 1);
       new DataView(inner.buffer).setUint32(0, utf8.byteLength + 1, false);
       inner.set(utf8, 4);
@@ -737,7 +769,16 @@ export class RfbClient {
           const hasVnc = types.includes(RFB_SECURITY.VNC_AUTH);
           const hasVeNCrypt = types.includes(RFB_SECURITY.VENCRYPT);
           const hasArd = types.includes(RFB_SECURITY.ARD);
-          if (hasNone && (!this.password || !hasVnc)) {
+          const hasAuthType = hasVnc || hasArd || (hasVeNCrypt && this.tlsUpgradeSupported);
+          // Security priority: VeNCrypt TLS (when supported) > macOS ARD (when username given)
+          // > VNC Auth (when password given or no None) > None > remaining fallbacks.
+          if (hasVeNCrypt && this.tlsUpgradeSupported) {
+            this.cb.sendBytes(new Uint8Array([RFB_SECURITY.VENCRYPT]));
+            this.state = 'vencryptVersion';
+          } else if (hasArd && this.username.length > 0) {
+            this.cb.sendBytes(new Uint8Array([RFB_SECURITY.ARD]));
+            this.state = 'ardParams';
+          } else if (hasNone && (!this.password || !hasAuthType)) {
             this.cb.sendBytes(new Uint8Array([RFB_SECURITY.NONE]));
             if (this.minorVersion >= 8) {
               this.state = 'securityResult';
@@ -748,12 +789,12 @@ export class RfbClient {
           } else if (hasVnc) {
             this.cb.sendBytes(new Uint8Array([RFB_SECURITY.VNC_AUTH]));
             this.state = 'vncChallenge';
-          } else if (hasVeNCrypt) {
-            this.cb.sendBytes(new Uint8Array([RFB_SECURITY.VENCRYPT]));
-            this.state = 'vencryptVersion';
           } else if (hasArd) {
             this.cb.sendBytes(new Uint8Array([RFB_SECURITY.ARD]));
             this.state = 'ardParams';
+          } else if (hasVeNCrypt) {
+            this.cb.sendBytes(new Uint8Array([RFB_SECURITY.VENCRYPT]));
+            this.state = 'vencryptVersion';
           } else {
             this.fail(`Server requires unsupported VNC security type(s): ${[...types].join(', ')}`);
             return;
@@ -838,10 +879,10 @@ export class RfbClient {
           const tlsOrder: number[] = this.tlsUpgradeSupported
             ? [
                 VENCRYPT_SUBTYPE.X509_VNC,
-                VENCRYPT_SUBTYPE.TLS_VNC,
                 VENCRYPT_SUBTYPE.X509_PLAIN,
-                VENCRYPT_SUBTYPE.TLS_PLAIN,
                 VENCRYPT_SUBTYPE.X509_NONE,
+                VENCRYPT_SUBTYPE.TLS_VNC,
+                VENCRYPT_SUBTYPE.TLS_PLAIN,
                 VENCRYPT_SUBTYPE.TLS_NONE,
                 VENCRYPT_SUBTYPE.PLAIN,
               ]
@@ -929,7 +970,12 @@ export class RfbClient {
           const dv = this.view();
           this.width = dv.getUint16(0, false);
           this.height = dv.getUint16(2, false);
-          this.pendingNameLen = Math.min(4096, dv.getUint32(20, false));
+          const rawNameLen = dv.getUint32(20, false);
+          if (rawNameLen > 4096) {
+            this.fail(`RFB ServerInit desktop name too large (${rawNameLen} bytes)`);
+            return;
+          }
+          this.pendingNameLen = rawNameLen;
           this.offset += 24;
           this.state = 'serverInitName';
           continue;
@@ -1021,6 +1067,7 @@ export class RfbClient {
       RFB_ENCODING.JPEG_QUALITY_BASE + this.jpegQuality,
       RFB_ENCODING.COMPRESS_LEVEL_BASE + this.compressionLevel,
       RFB_ENCODING.RICH_CURSOR,
+      RFB_ENCODING.QEMU_EXTENDED_KEY,
       RFB_ENCODING.DESKTOP_NAME,
       RFB_ENCODING.EXTENDED_DESKTOP_SIZE,
       RFB_ENCODING.DESKTOP_SIZE,
@@ -1042,6 +1089,14 @@ export class RfbClient {
   private handleExtendedClipboard(flags: number, payload: Uint8Array): void {
     if ((flags & EXT_CLIP.ACTION_CAPS) !== 0) {
       this.extendedClipboardSupported = true;
+      if ((flags & EXT_CLIP.FORMAT_TEXT) !== 0 && payload.byteLength >= 4) {
+        const srvMax = new DataView(
+          payload.buffer,
+          payload.byteOffset,
+          payload.byteLength,
+        ).getUint32(0, false);
+        if (srvMax > 0) this.extendedClipboardMaxBytes = Math.min(1024 * 1024, srvMax);
+      }
       // Reply with client ExtendedClipboard capabilities (UTF-8 text up to 1 MiB)
       const msg = new Uint8Array(16);
       const dv = new DataView(msg.buffer);
@@ -1215,9 +1270,20 @@ export class RfbClient {
         break;
       }
 
+      if (encoding === RFB_ENCODING.QEMU_EXTENDED_KEY) {
+        this.offset += 12;
+        this.qemuExtendedKeySupported = true;
+        this.remainingRects--;
+        continue;
+      }
+
       if (encoding === RFB_ENCODING.DESKTOP_NAME) {
         if (this.avail() < 16) return false;
-        const nameLen = Math.min(4096, dv.getUint32(12, false));
+        const nameLen = dv.getUint32(12, false);
+        if (nameLen > 4096) {
+          this.fail(`RFB DesktopName too large (${nameLen} bytes)`);
+          return false;
+        }
         if (this.avail() < 16 + nameLen) return false;
         const name = new TextDecoder('utf-8').decode(
           this.buf.subarray(this.offset + 16, this.offset + 16 + nameLen),
@@ -1463,7 +1529,7 @@ export class RfbClient {
       if (p + palBytes > end) return 'incomplete';
       paletteStart = p;
       p += palBytes;
-      uncompressedLen = numColors === 2 ? ((w + 7) >> 3) * h : pixels;
+      uncompressedLen = numColors <= 2 ? ((w + 7) >> 3) * h : pixels;
     } else {
       this.fail(`Unsupported RFB Tight filter id ${filterId}`);
       return 'error';
@@ -1536,14 +1602,14 @@ export class RfbClient {
       }
     } else if (filterId === 1 && palette) {
       // PaletteFilter
-      if (numColors === 2) {
+      if (numColors <= 2) {
         const rowBytes = (w + 7) >> 3;
         const r0 = palette[0] ?? 0;
         const g0 = palette[1] ?? 0;
         const b0 = palette[2] ?? 0;
-        const r1 = palette[3] ?? 0;
-        const g1 = palette[4] ?? 0;
-        const b1 = palette[5] ?? 0;
+        const r1 = numColors === 2 ? (palette[3] ?? 0) : r0;
+        const g1 = numColors === 2 ? (palette[4] ?? 0) : g0;
+        const b1 = numColors === 2 ? (palette[5] ?? 0) : b0;
         for (let row = 0; row < h; row++) {
           const rowOff = row * rowBytes;
           let d = row * w * 4;

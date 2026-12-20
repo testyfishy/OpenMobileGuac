@@ -1,26 +1,35 @@
 /**
- * DirectVncTunnel (v2.2.1): Guacamole `TunnelLike` implementation speaking RFB 3.8 directly to
+ * DirectVncTunnel (v2.3): Guacamole `TunnelLike` implementation speaking RFB 3.8 directly to
  * a LAN/Tailscale VNC server (via native TCP `PinnedTls.openTcp` with `TCP_NODELAY`, or
  * WebSocket RFB `ws://` / `wss://`), completely bypassing Apache Guacamole (`guacd`)!
  *
- * Performance & reliability features:
- * - Zero-copy `DirectVncDisplaySink` (`putImageData`, `fillRect`, GPU `copyRect`, Worker
- *   `decodeBytes` TightJPEG, and 0 ms 120 Hz local `RichCursor`).
- * - Microtask outbound byte coalescing: joins rapid 120 Hz pointer/key bursts into a single
- *   native `sendTcp` / WebSocket write (5–10× fewer bridge calls).
- * - Single 500 ms dead-link watchdog + universal RTT probe (RFB `Fence -312` when supported,
- *   else 10-byte 1×1 non-incremental probe) feeding live ms RTT directly into `SyncGovernor`
- *   and the Live Telemetry HUD, with clean `UNSTABLE` / `UPSTREAM_TIMEOUT` auto-reconnect.
- * - Full VeNCrypt (19) STARTTLS upgrade (in-place on Android `SSLSocket`, transparent
- *   `URLSessionStreamTask` upgrade on iOS) + macOS Screen Sharing ARD (30) + UTF-8 clipboard.
+ * Architecture highlights:
+ * - Off-main-thread RFB Web Worker (`RfbWorkerClient` + `rfbWorker.ts`) runs `ZlibInflater`,
+ *   `Tight`, `ZRLE`, and `TightJPEG` `createImageBitmap` completely off the UI thread,
+ *   transferring decoded `ImageBitmap` and `ArrayBuffer` frames zero-copy back to the canvas
+ *   (gracefully falling back to in-thread `RfbClient` when `Worker` is unavailable).
+ * - Zero-copy `DirectVncDisplaySink` (`putImageData`, `fillRect`, GPU `copyRect`, worker
+ *   `drawBitmap`/`drawJpeg`, and 0 ms 120 Hz local `RichCursor`).
+ * - Dynamic mid-session TightJPEG quality adaptation (`AdaptiveVncQuality`) dropping quality
+ *   during rapid motion / high RTT and restoring crisp text quality once motion settles.
+ * - Microtask outbound coalescing, 500 ms dead-link watchdog + universal Fence / 1×1 RTT
+ *   probe, QEMU Extended Key Events (`-258`), VeNCrypt (`19`) STARTTLS, macOS ARD (`30`),
+ *   and UTF-8 `ExtendedClipboard (-320)`.
  */
 
 import type { PluginListenerHandle } from '@capacitor/core';
 import { base64ToBytes, bytesToBase64 } from '../../session/transfer/savedFiles.ts';
 import type { NativeTcpEvent, PinnedTlsPlugin } from '../tls/plugin.ts';
 import { TunnelState, type StatusLike, type TunnelLike } from '../transport/TunnelLike.ts';
+import { AdaptiveVncQuality, type AdaptiveQualityPreset } from './adaptiveQuality.ts';
 import type { DirectVncTarget } from './directVncUrl.ts';
-import { encodeRgbaToBmp, RfbClient, type RfbRect } from './RfbProtocol.ts';
+import { encodeRgbaToBmp, RfbClient } from './RfbProtocol.ts';
+import {
+  RfbWorkerClient,
+  tryCreateRfbWorker,
+  type RfbWorkerLike,
+  type RfbWorkerRect,
+} from './RfbWorkerClient.ts';
 
 const Code = {
   SUCCESS: 0x0000,
@@ -33,6 +42,35 @@ const Code = {
 const FENCE_FLAG_REQUEST = 0x80000000;
 const PROBE_INTERVAL_MS = 3_500;
 const WATCHDOG_TICK_MS = 500;
+
+/** Process-wide latch: if the host WebView fails to load the module RFB worker, fall back cleanly to in-thread RfbClient. */
+let rfbWorkerDisabled = false;
+
+interface RfbEngine {
+  readonly rawRects: number;
+  readonly copyRects: number;
+  readonly zrleRects: number;
+  readonly tightFillRects: number;
+  readonly tightJpegRects: number;
+  readonly tightBasicRects: number;
+  readonly cursorRects: number;
+  readonly fenceReplies: number;
+  readonly continuousUpdatesActive: boolean;
+  readonly supportsExtendedClipboard: boolean;
+  readonly supportsFence: boolean;
+  readonly framebufferWidth: number;
+  readonly framebufferHeight: number;
+  feed(chunk: Uint8Array): void;
+  requestUpdate(incremental: boolean, x?: number, y?: number, w?: number, h?: number): void;
+  sendPointerEvent(x: number, y: number, buttonMask: number): void;
+  sendKeyEvent(keysym: number, pressed: boolean): void;
+  sendClipboard(text: string): void;
+  sendSetDesktopSize(width: number, height: number): void;
+  sendFence(flags: number, payload?: Uint8Array): void;
+  setEncodings(jpegQuality?: number, compressionLevel?: number): void;
+  resumeAfterTlsUpgrade(): void;
+  dispose?(): void;
+}
 
 export interface DirectVncDisplaySink {
   blitRgba(
@@ -66,6 +104,8 @@ export interface DirectVncDisplaySink {
     height: number,
     jpeg: Uint8Array<ArrayBuffer>,
   ): void;
+  /** Zero-copy pre-decoded ImageBitmap transferred directly from `rfbWorker.ts`. */
+  drawBitmap?(x: number, y: number, width: number, height: number, bitmap: ImageBitmap): void;
   setCursor(
     hotspotX: number,
     hotspotY: number,
@@ -85,6 +125,12 @@ export interface DirectVncTunnelOptions {
   readonly jpegQuality?: number;
   /** Tight zlib compression level 0..9 (default 2). */
   readonly compressionLevel?: number;
+  /** Enable dynamic mid-session TightJPEG quality adaptation for this user quality preset. */
+  readonly qualityPreset?: AdaptiveQualityPreset;
+  /** Run RFB protocol & TightJPEG decoding off-main-thread when Web Workers exist (default true). */
+  readonly useWorker?: boolean;
+  /** Optional injected RFB worker for deterministic tests. */
+  readonly createRfbWorker?: () => RfbWorkerLike | null;
   readonly nativePlugin?: PinnedTlsPlugin;
   readonly makeStatus: (code: number, message?: string) => StatusLike;
   /** Injectable binary WebSocket factory for deterministic tests. */
@@ -107,11 +153,16 @@ export class DirectVncTunnel implements TunnelLike {
   private readonly password: string;
   private readonly jpegQuality: number | undefined;
   private readonly compressionLevel: number | undefined;
+  private readonly qualityPreset: AdaptiveQualityPreset | undefined;
+  private readonly useWorker: boolean;
+  private readonly createRfbWorker: (() => RfbWorkerLike | null) | undefined;
   private readonly nativePlugin: PinnedTlsPlugin | undefined;
   private readonly makeStatus: (code: number, message?: string) => StatusLike;
   private readonly createWebSocket: ((url: string) => WebSocket) | undefined;
 
-  private rfb: RfbClient | null = null;
+  private rfb: RfbEngine | null = null;
+  private workerActive = false;
+  private adaptiveQuality: AdaptiveVncQuality | null = null;
   private ws: WebSocket | null = null;
   private tcpId: string | null = null;
   private tcpListener: PluginListenerHandle | null = null;
@@ -142,6 +193,9 @@ export class DirectVncTunnel implements TunnelLike {
     this.password = options.password ?? '';
     this.jpegQuality = options.jpegQuality;
     this.compressionLevel = options.compressionLevel;
+    this.qualityPreset = options.qualityPreset;
+    this.useWorker = options.useWorker ?? true;
+    this.createRfbWorker = options.createRfbWorker;
     this.nativePlugin = options.nativePlugin;
     this.makeStatus = options.makeStatus;
     this.createWebSocket = options.createWebSocket;
@@ -154,6 +208,7 @@ export class DirectVncTunnel implements TunnelLike {
 
   /** Dynamically adjust TightJPEG quality mid-session (0..9) without reconnecting. */
   setJpegQuality(quality: number): void {
+    this.adaptiveQuality?.setManualQuality(quality);
     this.rfb?.setEncodings(quality);
   }
 
@@ -170,6 +225,7 @@ export class DirectVncTunnel implements TunnelLike {
     readonly continuousUpdates: boolean;
     readonly extendedClipboard: boolean;
     readonly zeroCopyActive: boolean;
+    readonly workerActive: boolean;
     readonly lastRttMs: number | null;
     readonly coalescedFlushes: number;
   } {
@@ -186,6 +242,7 @@ export class DirectVncTunnel implements TunnelLike {
       continuousUpdates: r?.continuousUpdatesActive ?? false,
       extendedClipboard: r?.supportsExtendedClipboard ?? false,
       zeroCopyActive: this.displaySink !== null,
+      workerActive: this.workerActive,
       lastRttMs: this.lastRttMs,
       coalescedFlushes: this.coalescedFlushes,
     };
@@ -224,7 +281,6 @@ export class DirectVncTunnel implements TunnelLike {
         return;
       }
       case 'sync': {
-        // Avoid duplicate initial request before first frame arrives; skip polling once ContinuousUpdates is active.
         if (this.firstFrameReceived && !this.rfb.continuousUpdatesActive) {
           this.rfb.requestUpdate(true);
         }
@@ -299,64 +355,114 @@ export class DirectVncTunnel implements TunnelLike {
     const canUpgradeTls =
       this.target.scheme === 'tcp' && typeof this.nativePlugin?.upgradeTcpTls === 'function';
 
-    const rfb = new RfbClient({
-      username: this.username,
-      password: this.password,
-      tlsUpgradeSupported: canUpgradeTls,
-      ...(this.jpegQuality !== undefined ? { jpegQuality: this.jpegQuality } : {}),
-      ...(this.compressionLevel !== undefined ? { compressionLevel: this.compressionLevel } : {}),
-      callbacks: {
-        sendBytes: (bytes) => this.enqueueOutbound(bytes),
-        onReady: ({ width, height, name }) => {
-          this.lastRxAt = performance.now();
-          this.setState(TunnelState.OPEN);
-          this.startWatchdog();
-          this.oninstruction?.('size', ['0', String(width), String(height)]);
-          if (name) this.oninstruction?.('name', [name]);
-          this.oninstruction?.('sync', [String(Date.now()), '1']);
-        },
-        onFrame: (rects) => {
-          this.firstFrameReceived = true;
-          this.recordProbeReplyIfPending();
-          this.emitFrame(rects);
-        },
-        onClipboard: (text) => {
-          const sid = String(this.nextStreamId++);
-          this.oninstruction?.('clipboard', [sid, 'text/plain']);
-          if (text.length > 0) {
-            this.oninstruction?.('blob', [sid, bytesToBase64(new TextEncoder().encode(text))]);
-          }
-          this.oninstruction?.('end', [sid]);
-        },
-        onDesktopName: (name) => {
-          this.oninstruction?.('name', [name]);
-        },
-        onFence: (_flags, payload) => {
-          if (payload.byteLength >= 8) {
-            const sentAt = new DataView(
-              payload.buffer,
-              payload.byteOffset,
-              payload.byteLength,
-            ).getFloat64(0, false);
-            const rtt = Math.max(0.5, Math.min(10_000, performance.now() - sentAt));
-            this.probeSentAt = 0;
-            this.lastRttMs = rtt;
-            this.displaySink?.onRttSample?.(rtt);
-          } else {
-            this.recordProbeReplyIfPending();
-          }
-        },
-        onTlsUpgrade: (allowSelfSigned) => {
-          this.handleTlsUpgrade(rfb, allowSelfSigned);
-        },
-        onError: (msg, authFailed) => {
-          this.closeWithStatus(
-            this.makeStatus(authFailed ? Code.CLIENT_UNAUTHORIZED : Code.SERVER_ERROR, msg),
-          );
-        },
+    const callbacks = {
+      sendBytes: (bytes: Uint8Array<ArrayBuffer>) => this.enqueueOutbound(bytes),
+      onReady: ({ width, height, name }: { width: number; height: number; name: string }) => {
+        this.lastRxAt = performance.now();
+        this.setState(TunnelState.OPEN);
+        this.startWatchdog();
+        this.oninstruction?.('size', ['0', String(width), String(height)]);
+        if (name) this.oninstruction?.('name', [name]);
+        this.oninstruction?.('sync', [String(Date.now()), '1']);
       },
-    });
+      onFrame: (rects: readonly RfbWorkerRect[]) => {
+        this.firstFrameReceived = true;
+        // When Fence (-312) is supported, RTT comes strictly from Fence replies so unrelated video frames never emit bogus RTT.
+        if (!this.rfb?.supportsFence) {
+          this.recordProbeReplyIfPending();
+        }
+        this.reportFrameMotion(rects);
+        this.emitFrame(rects);
+      },
+      onClipboard: (text: string) => {
+        const sid = String(this.nextStreamId++);
+        this.oninstruction?.('clipboard', [sid, 'text/plain']);
+        if (text.length > 0) {
+          this.oninstruction?.('blob', [sid, bytesToBase64(new TextEncoder().encode(text))]);
+        }
+        this.oninstruction?.('end', [sid]);
+      },
+      onDesktopName: (name: string) => {
+        this.oninstruction?.('name', [name]);
+      },
+      onFence: (_flags: number, payload: Uint8Array) => {
+        if (payload.byteLength >= 8) {
+          const sentAt = new DataView(
+            payload.buffer,
+            payload.byteOffset,
+            payload.byteLength,
+          ).getFloat64(0, false);
+          const rtt = Math.max(0.5, Math.min(10_000, performance.now() - sentAt));
+          this.probeSentAt = 0;
+          this.lastRttMs = rtt;
+          this.adaptiveQuality?.onRttSample(rtt);
+          this.displaySink?.onRttSample?.(rtt);
+        } else {
+          this.recordProbeReplyIfPending();
+        }
+      },
+      onTlsUpgrade: (allowSelfSigned: boolean) => {
+        if (this.rfb) this.handleTlsUpgrade(this.rfb, allowSelfSigned);
+      },
+      onError: (msg: string, authFailed?: boolean) => {
+        this.closeWithStatus(
+          this.makeStatus(authFailed ? Code.CLIENT_UNAUTHORIZED : Code.SERVER_ERROR, msg),
+        );
+      },
+      onChunkProcessed: () => {
+        if (this.tcpId) {
+          void this.nativePlugin?.ackTcp?.({ id: this.tcpId }).catch(() => undefined);
+        }
+      },
+      onWorkerStartupError: () => {
+        // Host WebView blocked/failed module worker startup -> transparently fall back to in-thread RfbClient!
+        rfbWorkerDisabled = true;
+        if (this.state !== TunnelState.CLOSED) {
+          this.startConnection(tlsUpgradeCapable);
+        }
+      },
+    };
+
+    const worker =
+      this.useWorker && !rfbWorkerDisabled
+        ? this.createRfbWorker
+          ? this.createRfbWorker()
+          : tryCreateRfbWorker()
+        : null;
+
+    let rfb: RfbEngine;
+    if (worker) {
+      this.workerActive = true;
+      rfb = new RfbWorkerClient({
+        worker,
+        username: this.username,
+        password: this.password,
+        tlsUpgradeSupported: canUpgradeTls,
+        ...(this.jpegQuality !== undefined ? { jpegQuality: this.jpegQuality } : {}),
+        ...(this.compressionLevel !== undefined ? { compressionLevel: this.compressionLevel } : {}),
+        callbacks,
+      });
+    } else {
+      this.workerActive = false;
+      rfb = new RfbClient({
+        username: this.username,
+        password: this.password,
+        tlsUpgradeSupported: canUpgradeTls,
+        ...(this.jpegQuality !== undefined ? { jpegQuality: this.jpegQuality } : {}),
+        ...(this.compressionLevel !== undefined ? { compressionLevel: this.compressionLevel } : {}),
+        callbacks,
+      });
+    }
     this.rfb = rfb;
+
+    if (this.qualityPreset) {
+      this.adaptiveQuality = new AdaptiveVncQuality({
+        basePreset: this.qualityPreset,
+        onQualityChange: (q) => {
+          if (this.rfb === rfb && this.isConnected()) rfb.setEncodings(q);
+        },
+      });
+    }
 
     if (this.target.scheme === 'tcp') {
       this.connectNativeTcp(rfb, tlsUpgradeCapable);
@@ -365,7 +471,30 @@ export class DirectVncTunnel implements TunnelLike {
     }
   }
 
-  private handleTlsUpgrade(rfb: RfbClient, allowSelfSigned: boolean): void {
+  private reportFrameMotion(rects: readonly RfbWorkerRect[]): void {
+    const aq = this.adaptiveQuality;
+    const rfb = this.rfb;
+    if (!aq || !rfb) return;
+    const fbArea = rfb.framebufferWidth * rfb.framebufferHeight;
+    if (fbArea <= 0) return;
+    let changed = 0;
+    for (const r of rects) {
+      if (
+        r.kind === 'raw' ||
+        r.kind === 'fill' ||
+        r.kind === 'jpeg' ||
+        r.kind === 'bitmap' ||
+        r.kind === 'copy'
+      ) {
+        changed += r.width * r.height;
+      }
+    }
+    if (changed > 0) {
+      aq.onFrameMotion(Math.min(1, changed / fbArea));
+    }
+  }
+
+  private handleTlsUpgrade(rfb: RfbEngine, allowSelfSigned: boolean): void {
     const id = this.tcpId;
     const plugin = this.nativePlugin;
     if (!id || !plugin?.upgradeTcpTls) {
@@ -398,7 +527,7 @@ export class DirectVncTunnel implements TunnelLike {
       });
   }
 
-  private connectNativeTcp(rfb: RfbClient, tlsUpgradeCapable: boolean): void {
+  private connectNativeTcp(rfb: RfbEngine, tlsUpgradeCapable: boolean): void {
     const plugin = this.nativePlugin;
     if (!plugin || typeof plugin.openTcp !== 'function') {
       this.closeWithStatus(
@@ -422,10 +551,15 @@ export class DirectVncTunnel implements TunnelLike {
         if (ev.id !== id || this.tcpId !== id) return;
         if (ev.type === 'data') {
           this.onWireActivity();
-          try {
+          if (this.workerActive) {
+            // Worker drives end-to-end TCP backpressure via `onChunkProcessed` -> `ackTcp`.
             rfb.feed(base64ToBytes(ev.data));
-          } finally {
-            void plugin.ackTcp?.({ id }).catch(() => undefined);
+          } else {
+            try {
+              rfb.feed(base64ToBytes(ev.data));
+            } finally {
+              void plugin.ackTcp?.({ id }).catch(() => undefined);
+            }
           }
         } else if (ev.type === 'close') {
           if (this.state !== TunnelState.CLOSED) {
@@ -460,7 +594,7 @@ export class DirectVncTunnel implements TunnelLike {
       });
   }
 
-  private connectWebSocket(rfb: RfbClient): void {
+  private connectWebSocket(rfb: RfbEngine): void {
     let ws: WebSocket;
     try {
       ws = this.createWebSocket
@@ -514,6 +648,7 @@ export class DirectVncTunnel implements TunnelLike {
     const rtt = Math.max(0.5, Math.min(10_000, performance.now() - this.probeSentAt));
     this.probeSentAt = 0;
     this.lastRttMs = rtt;
+    this.adaptiveQuality?.onRttSample(rtt);
     this.displaySink?.onRttSample?.(rtt);
   }
 
@@ -523,7 +658,6 @@ export class DirectVncTunnel implements TunnelLike {
       if (!this.isConnected() || !this.rfb) return;
       const now = performance.now();
 
-      // If a probe is awaiting a reply, check unstable / dead thresholds cleanly.
       if (this.probeSentAt > 0) {
         const waitMs = now - this.probeSentAt;
         if (waitMs >= this.receiveTimeout) {
@@ -538,7 +672,6 @@ export class DirectVncTunnel implements TunnelLike {
         return;
       }
 
-      // Send a lightweight keepalive & RTT probe every PROBE_INTERVAL_MS.
       if (now - this.lastProbeAt >= PROBE_INTERVAL_MS) {
         this.lastProbeAt = now;
         this.probeSentAt = now;
@@ -547,10 +680,8 @@ export class DirectVncTunnel implements TunnelLike {
           new DataView(payload.buffer).setFloat64(0, now, false);
           this.rfb.sendFence(FENCE_FLAG_REQUEST, payload);
         } else if (now - this.lastRxAt >= PROBE_INTERVAL_MS) {
-          // Universal 1x1 non-incremental probe works on EVERY VNC server (10 B out, ~16 B back)
           this.rfb.requestUpdate(false, 0, 0, 1, 1);
         } else {
-          // Active traffic already arriving on non-Fence server: wait for quiet window before probing.
           this.probeSentAt = 0;
         }
       }
@@ -566,8 +697,6 @@ export class DirectVncTunnel implements TunnelLike {
 
   private enqueueOutbound(bytes: Uint8Array<ArrayBuffer>): void {
     if (bytes.byteLength === 0) return;
-    // During pre-running handshake, send immediately to keep handshake RTT minimal;
-    // once running, coalesce same-tick bursts (120 Hz pointer/key events) in 1 microtask.
     if (!this.isConnected()) {
       this.writeRawNow(bytes);
       return;
@@ -614,8 +743,19 @@ export class DirectVncTunnel implements TunnelLike {
     }
   }
 
-  private emitFrame(rects: readonly RfbRect[]): void {
-    if (this.state === TunnelState.CLOSED) return;
+  private emitFrame(rects: readonly RfbWorkerRect[]): void {
+    if (this.state === TunnelState.CLOSED) {
+      for (const r of rects) {
+        if (r.kind === 'bitmap' && typeof r.bitmap.close === 'function') {
+          try {
+            r.bitmap.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return;
+    }
     const sink = this.displaySink;
 
     for (const r of rects) {
@@ -630,8 +770,13 @@ export class DirectVncTunnel implements TunnelLike {
       }
 
       if (sink) {
-        // Zero-copy fast path directly into SafeDisplayAdapter!
-        if (r.kind === 'raw' && r.width > 0 && r.height > 0) {
+        if (r.kind === 'bitmap') {
+          if (sink.drawBitmap && r.width > 0 && r.height > 0) {
+            sink.drawBitmap(r.x, r.y, r.width, r.height, r.bitmap);
+          } else if (typeof r.bitmap.close === 'function') {
+            r.bitmap.close();
+          }
+        } else if (r.kind === 'raw' && r.width > 0 && r.height > 0) {
           sink.blitRgba(r.x, r.y, r.width, r.height, r.rgba);
         } else if (r.kind === 'fill' && r.width > 0 && r.height > 0) {
           sink.fillRect(r.x, r.y, r.width, r.height, r.r, r.g, r.b);
@@ -644,7 +789,9 @@ export class DirectVncTunnel implements TunnelLike {
       }
 
       // Fallback Guacamole instruction bridge when no direct display sink is attached.
-      if (r.kind === 'copy') {
+      if (r.kind === 'bitmap') {
+        if (typeof r.bitmap.close === 'function') r.bitmap.close();
+      } else if (r.kind === 'copy') {
         this.oninstruction?.('copy', [
           '0',
           String(r.srcX),
@@ -690,9 +837,14 @@ export class DirectVncTunnel implements TunnelLike {
 
   private cleanupTransport(): void {
     this.stopWatchdog();
+    this.adaptiveQuality?.dispose();
+    this.adaptiveQuality = null;
     this.outboundQueue = [];
     this.flushScheduled = false;
+    const prevRfb = this.rfb;
     this.rfb = null;
+    this.workerActive = false;
+    prevRfb?.dispose?.();
     const ws = this.ws;
     this.ws = null;
     if (ws) {
