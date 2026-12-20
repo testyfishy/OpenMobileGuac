@@ -182,15 +182,22 @@ function tokenizeWords(text: string): WordSpan[] {
   return spans;
 }
 
+interface AlignmentResult {
+  readonly endIndex: number;
+  readonly resetDetected: boolean;
+}
+
 /**
  * Find the character offset in `text` immediately following the already-committed word prefix.
  * Handles capitalization, punctuation, hyphenation, contractions, and minor retroactive edits
- * so already-committed words are NEVER emitted a second time.
+ * so already-committed words are NEVER emitted a second time — while detecting when a speech
+ * recognizer resets its transcript buffer after a pause (zero/low prefix overlap) so new
+ * sentences are never swallowed.
  */
-function findCommittedEndIndex(text: string, committedWords: readonly string[]): number {
-  if (committedWords.length === 0) return 0;
+function alignCommittedPrefix(text: string, committedWords: readonly string[]): AlignmentResult {
+  if (committedWords.length === 0) return { endIndex: 0, resetDetected: false };
   const words = tokenizeWords(text);
-  if (words.length === 0) return 0;
+  if (words.length === 0) return { endIndex: 0, resetDetected: false };
 
   // Fast path: exact normalized prefix match.
   if (words.length >= committedWords.length) {
@@ -202,15 +209,21 @@ function findCommittedEndIndex(text: string, committedWords: readonly string[]):
       }
     }
     if (exact) {
-      return words[committedWords.length - 1]?.end ?? text.length;
+      return {
+        endIndex: words[committedWords.length - 1]?.end ?? text.length,
+        resetDetected: false,
+      };
     }
   }
 
   // Fuzzy alignment with bounded lookahead for 1-word substitutions, 2→1 merges ("do not"→"dont"),
-  // and 1→2 splits ("setup"→"set up").
+  // and 1→2 splits ("setup"→"set up"). Track genuine word matches so a complete utterance reset
+  // after a pause is distinguished from minor retroactive edits.
   let ci = 0;
   let wi = 0;
   let lastMatchedWordEnd = 0;
+  let matchedWords = 0;
+  let alignedSteps = 0;
 
   while (ci < committedWords.length && wi < words.length) {
     const cWord = committedWords[ci] ?? '';
@@ -219,6 +232,8 @@ function findCommittedEndIndex(text: string, committedWords: readonly string[]):
 
     if (wSpan.norm === cWord) {
       lastMatchedWordEnd = wSpan.end;
+      matchedWords++;
+      alignedSteps++;
       ci++;
       wi++;
       continue;
@@ -235,6 +250,8 @@ function findCommittedEndIndex(text: string, committedWords: readonly string[]):
           wNext.norm === committedWords[ci + 2]))
     ) {
       lastMatchedWordEnd = wSpan.end;
+      matchedWords += 2;
+      alignedSteps += 2;
       ci += 2;
       wi += 1;
       continue;
@@ -248,6 +265,8 @@ function findCommittedEndIndex(text: string, committedWords: readonly string[]):
         (wNext2 !== undefined && cNext !== undefined && wNext2.norm === cNext))
     ) {
       lastMatchedWordEnd = wNext.end;
+      matchedWords += 1;
+      alignedSteps += 1;
       ci += 1;
       wi += 2;
       continue;
@@ -255,15 +274,31 @@ function findCommittedEndIndex(text: string, committedWords: readonly string[]):
 
     // 1→1 substitution (e.g. "too" → "two", "ok" → "okay", "2" → "two").
     lastMatchedWordEnd = wSpan.end;
+    alignedSteps++;
     ci++;
     wi++;
   }
 
+  // If the recognizer reset its transcript buffer to a brand-new utterance after a pause,
+  // almost no words in `text` match the previously committed prefix. Treat `text` as a fresh
+  // segment starting at index 0 instead of swallowing it!
+  if (alignedSteps > 0) {
+    const noMatchReset = matchedWords === 0 && (committedWords.length >= 2 || words.length >= 2);
+    const lowOverlapReset = alignedSteps >= 3 && matchedWords / alignedSteps < 0.4;
+    if (noMatchReset || lowOverlapReset) {
+      return { endIndex: 0, resetDetected: true };
+    }
+  }
+
   // If the recognizer has not yet emitted more words than already committed, nothing is uncommitted.
   if (ci < committedWords.length) {
-    return text.length;
+    return { endIndex: text.length, resetDetected: false };
   }
-  return lastMatchedWordEnd;
+  return { endIndex: lastMatchedWordEnd, resetDetected: false };
+}
+
+function findCommittedEndIndex(text: string, committedWords: readonly string[]): number {
+  return alignCommittedPrefix(text, committedWords).endIndex;
 }
 
 /** True if the period at `idx` in `text` belongs to an abbreviation (e.g. "e.g.", "Mr.", "U.S."). */
@@ -433,6 +468,15 @@ export class ClauseCommitter {
         : input.confirmed.length > 0 && input.volatile.length > 0
           ? `${input.confirmed} ${input.volatile}`
           : input.confirmed || input.volatile;
+
+    const fullAlignment = alignCommittedPrefix(this.lastFullText, this.committedWords);
+    if (fullAlignment.resetDetected) {
+      // Recognizer started a fresh buffer after a pause: reset segment word alignment while
+      // preserving `committedText` (full paragraph history shown in the UI).
+      this.committedWords = [];
+      this.lastVolatileCandidate = '';
+      this.volatileCandidateSince = 0;
+    }
 
     const pendingFull = this.uncommittedTail(this.lastFullText);
     const pendingKey = trimHorizontal(pendingFull);

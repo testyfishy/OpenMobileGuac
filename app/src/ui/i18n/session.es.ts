@@ -1233,6 +1233,15 @@ export const sessionEs: SessionStrings = {
     downloadingParakeet: (pct: number) => `Descargando ${pct} %`,
     compilingParakeet: 'Compilando CoreML…',
     deleteParakeet: 'Eliminar el modelo Parakeet descargado',
+    parakeetModelTitle: 'Modelo sin conexión Parakeet (Hex)',
+    parakeetModelHint: (mb: number) =>
+      `Motor CoreML opcional NVIDIA Parakeet TDT v3 (~${mb} MB, excluido de la copia en iCloud). El dictado local de Apple funciona sin descargar.`,
+    parakeetDownloadedHint: (mb: number) =>
+      `Descargado en este dispositivo (~${mb} MB, excluido de iCloud).`,
+    parakeetIosOnlyHint: 'Motor CoreML local opcional disponible en iOS 17 y posteriores.',
+    parakeetDeleteButton: 'Eliminar modelo',
+    parakeetReadyNotice: 'Modelo Parakeet (Hex) listo',
+    parakeetDeletedNotice: 'Modelo Parakeet eliminado',
     modeClause: 'Cláusula',
     modeStop: 'Al parar',
     deliveryPaste: 'Pegar',
@@ -1240,6 +1249,6 @@ export const sessionEs: SessionStrings = {
     autoEnterShort: '↵ Auto',
     autoEnterLabel: 'Pulsar Intro automáticamente al detener el dictado',
     permissionDenied: 'Se denegó el permiso de micrófono o voz. Actívalo en Ajustes del sistema.',
-    parakeetNotDownloaded: 'Descarga primero el modelo Parakeet o cambia a Apple.',
+    parakeetNotDownloaded: 'Descarga Parakeet (Hex) en Ajustes › Teclado o cambia a Apple.',
   },
 };

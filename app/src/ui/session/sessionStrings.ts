@@ -1223,6 +1223,15 @@ export const sessionStringsEn = {
     downloadingParakeet: (pct: number) => `Downloading ${pct}%`,
     compilingParakeet: 'Compiling CoreML…',
     deleteParakeet: 'Delete downloaded Parakeet model',
+    parakeetModelTitle: 'Parakeet (Hex) offline model',
+    parakeetModelHint: (mb: number) =>
+      `Optional NVIDIA Parakeet TDT v3 CoreML engine (~${mb} MB, excluded from iCloud backup). Apple on-device dictation works without downloading.`,
+    parakeetDownloadedHint: (mb: number) =>
+      `Downloaded on this device (~${mb} MB, excluded from iCloud backup).`,
+    parakeetIosOnlyHint: 'Optional on-device CoreML engine available on iOS 17 and later.',
+    parakeetDeleteButton: 'Delete model',
+    parakeetReadyNotice: 'Parakeet (Hex) model ready',
+    parakeetDeletedNotice: 'Parakeet model deleted',
     modeClause: 'Clause',
     modeStop: 'On stop',
     deliveryPaste: 'Paste',
@@ -1230,7 +1239,7 @@ export const sessionStringsEn = {
     autoEnterShort: '↵ Auto',
     autoEnterLabel: 'Auto-press Enter when stopping dictation',
     permissionDenied: 'Microphone or speech permission was denied. Enable it in system Settings.',
-    parakeetNotDownloaded: 'Download the Parakeet model first, or switch to Apple.',
+    parakeetNotDownloaded: 'Download Parakeet (Hex) in Settings › Keyboard, or switch to Apple.',
   },
 };
 

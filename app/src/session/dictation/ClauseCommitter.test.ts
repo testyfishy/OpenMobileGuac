@@ -233,4 +233,41 @@ describe('ClauseCommitter', () => {
     expect(c.flushAll('Hello , world!')).toBe(', world!');
     expect(c.getSnapshot().committedText).toBe('Hello, world!');
   });
+
+  it('recovers immediately when Apple SFSpeechRecognizer resets its buffer after a pause (v3.0.1)', () => {
+    const c = new ClauseCommitter({ mode: 'clause', silenceCommitMs: 950 });
+
+    // Clause 1 spoken and committed after a pause (6 committed words).
+    c.update(
+      {
+        confirmed: '',
+        volatile: 'So the first clause went in',
+        fullText: 'So the first clause went in',
+      },
+      100,
+    );
+    expect(c.tick(1150)).toBe('So the first clause went in');
+    expect(c.getSnapshot().committedText).toBe('So the first clause went in');
+
+    // User pauses, then speaks a shorter second sentence. Apple resets `formattedString`
+    // directly to the new sentence with zero overlap against the 6 previously committed words.
+    expect(
+      c.update(
+        {
+          confirmed: '',
+          volatile: 'Now testing again',
+          fullText: 'Now testing again',
+        },
+        3000,
+      ),
+    ).toBeNull();
+
+    // Must appear immediately as live volatile text (NEVER swallowed!).
+    expect(c.getSnapshot().pendingVolatile).toBe('Now testing again');
+    expect(c.getSnapshot().committedText).toBe('So the first clause went in');
+
+    // Commits cleanly after the next pause and appends with a space.
+    expect(c.tick(4050)).toBe(' Now testing again');
+    expect(c.getSnapshot().committedText).toBe('So the first clause went in Now testing again');
+  });
 });

@@ -344,17 +344,126 @@ private final class WeakDictationEmitter: @unchecked Sendable {
 }
 
 /// Thread-safe holder for the active Apple recognition request so seamless rollover swaps
-/// requests without stopping AVAudioEngine or blocking the real-time audio render thread.
+/// requests without stopping AVAudioEngine, blocking the real-time audio render thread,
+/// or dropping syllables during brief segment restarts.
 private final class AppleAudioRequestSink: @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock<SFSpeechAudioBufferRecognitionRequest?>(initialState: nil)
+    private struct State {
+        var request: SFSpeechAudioBufferRecognitionRequest?
+        var buffering: Bool = false
+        var pending: [AVAudioPCMBuffer] = []
+    }
+
+    private static let maxPendingBuffers = 24
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
 
     func set(_ request: SFSpeechAudioBufferRecognitionRequest?) {
-        lock.withLock { $0 = request }
+        let replayed: [AVAudioPCMBuffer] = lock.withLock { state in
+            state.request = request
+            state.buffering = false
+            let queued = state.pending
+            state.pending.removeAll(keepingCapacity: false)
+            return request == nil ? [] : queued
+        }
+        if let request {
+            for buffer in replayed {
+                request.append(buffer)
+            }
+        }
+    }
+
+    /// Detach the retiring request while buffering incoming PCM frames for the next segment.
+    func beginBuffering() {
+        lock.withLock { state in
+            state.request = nil
+            state.buffering = true
+            state.pending.removeAll(keepingCapacity: true)
+        }
     }
 
     func append(_ buffer: AVAudioPCMBuffer) {
-        let request = lock.withLock { $0 }
-        request?.append(buffer)
+        let target: SFSpeechAudioBufferRecognitionRequest? = lock.withLock { state in
+            if let req = state.request {
+                return req
+            }
+            if state.buffering, let copy = DictationController.copyPCMBuffer(buffer) {
+                if state.pending.count >= Self.maxPendingBuffers {
+                    state.pending.removeFirst()
+                }
+                state.pending.append(copy)
+            }
+            return nil
+        }
+        target?.append(buffer)
+    }
+}
+
+/// Tracks active speech vs Apple recognition callbacks so a silently wedged
+/// `SFSpeechRecognitionTask` after a pause is detected and self-healed automatically.
+private final class SpeechActivityTracker: @unchecked Sendable {
+    private struct State {
+        var lastVoiceNs: UInt64 = 0
+        var voiceStreakStartNs: UInt64 = 0
+        var lastCallbackNs: UInt64 = 0
+        var segmentStartNs: UInt64 = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+
+    func reset() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.withLock { state in
+            state.lastVoiceNs = 0
+            state.voiceStreakStartNs = 0
+            state.lastCallbackNs = now
+            state.segmentStartNs = now
+        }
+    }
+
+    func recordSegmentStart() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.withLock { state in
+            state.segmentStartNs = now
+            state.voiceStreakStartNs = 0
+        }
+    }
+
+    func recordTranscript() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.withLock { state in
+            state.lastCallbackNs = now
+            state.voiceStreakStartNs = 0
+        }
+    }
+
+    func recordRms(_ rms: Double) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.withLock { state in
+            if rms > 0.06 {
+                if state.voiceStreakStartNs == 0 || (state.lastVoiceNs > 0 && now >= state.lastVoiceNs && (now - state.lastVoiceNs) > 1_400_000_000) {
+                    state.voiceStreakStartNs = now
+                }
+                state.lastVoiceNs = now
+            } else if state.lastVoiceNs > 0 && now >= state.lastVoiceNs && (now - state.lastVoiceNs) > 1_400_000_000 {
+                state.voiceStreakStartNs = 0
+            }
+        }
+    }
+
+    func isStalled(thresholdNs: UInt64 = 2_800_000_000) -> Bool {
+        let now = DispatchTime.now().uptimeNanoseconds
+        return lock.withLock { state in
+            guard state.voiceStreakStartNs > 0,
+                  state.lastVoiceNs > 0,
+                  now >= state.lastVoiceNs,
+                  (now - state.lastVoiceNs) < 1_000_000_000,
+                  now >= state.voiceStreakStartNs,
+                  (now - state.voiceStreakStartNs) >= thresholdNs,
+                  now >= state.segmentStartNs,
+                  (now - state.segmentStartNs) >= thresholdNs else {
+                return false
+            }
+            return state.lastCallbackNs < state.voiceStreakStartNs
+        }
     }
 }
 
@@ -440,11 +549,14 @@ private actor DictationController {
 
     // Apple SFSpeechRecognizer state
     private let appleSink = AppleAudioRequestSink()
+    private let speechActivity = SpeechActivityTracker()
+    private var appleLocale: Locale = Locale.current
     private var appleRecognizer: SFSpeechRecognizer?
     private var appleRequest: SFSpeechAudioBufferRecognitionRequest?
     private var appleTask: SFSpeechRecognitionTask?
     private var appleRolloverTask: Task<Void, Never>?
     private var appleRestartTask: Task<Void, Never>?
+    private var appleWatchdogTask: Task<Void, Never>?
     private var consecutiveAppleErrors = 0
     private var appleSegmentGeneration: UInt64 = 0
     private var accumulatedConfirmed: String = ""
@@ -782,6 +894,8 @@ private actor DictationController {
         appleRolloverTask = nil
         appleRestartTask?.cancel()
         appleRestartTask = nil
+        appleWatchdogTask?.cancel()
+        appleWatchdogTask = nil
         consecutiveAppleErrors = 0
         appleStopTimeoutTask?.cancel()
         appleStopTimeoutTask = nil
@@ -876,7 +990,10 @@ private actor DictationController {
 
         try activateAudioSession()
 
+        appleLocale = resolvedLocale
         appleRecognizer = recognizer
+        consecutiveAppleErrors = 0
+        speechActivity.reset()
         try beginAppleRecognitionSegment(sessionId: sessionId)
 
         let engine = AVAudioEngine()
@@ -891,12 +1008,14 @@ private actor DictationController {
 
         let sink = appleSink
         let throttle = levelThrottle
+        let activity = speechActivity
         let emitterRef = emitter
         // Passing format: nil taps the input node's native hardware format without throwing on Bluetooth HFP routes.
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
             sink.append(buffer)
             if throttle.shouldEmit() {
                 let rms = DictationController.computeNormalizedRms(buffer)
+                activity.recordRms(rms)
                 emitterRef.emit(.level(rms: rms))
             }
         }
@@ -904,6 +1023,18 @@ private actor DictationController {
         engine.prepare()
         try engine.start()
         audioEngine = engine
+
+        // Periodic watchdog: if active speech is arriving on the mic for >2.8s without any
+        // SFSpeechRecognizer callback (e.g. localspeechrecognitiond silently wedged after a pause),
+        // seamlessly restart the recognition segment so dictation never gets stuck.
+        appleWatchdogTask?.cancel()
+        appleWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { break }
+                await self?.checkAppleSpeechWatchdog(sessionId: sessionId)
+            }
+        }
     }
 
     private func beginAppleRecognitionSegment(sessionId: UInt64) throws {
@@ -913,6 +1044,7 @@ private actor DictationController {
 
         appleRolloverTask?.cancel()
         appleRolloverTask = nil
+        speechActivity.recordSegmentStart()
 
         appleSegmentGeneration &+= 1
         let gen = appleSegmentGeneration
@@ -1011,9 +1143,11 @@ private actor DictationController {
             let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 consecutiveAppleErrors = 0
+                speechActivity.recordTranscript()
             }
             if isFinal {
-                let merged = Self.joinTranscript(accumulatedConfirmed, trimmed)
+                let segmentText = trimmed.isEmpty ? currentVolatile : trimmed
+                let merged = Self.joinTranscript(accumulatedConfirmed, segmentText)
                 accumulatedConfirmed = merged
                 currentVolatile = ""
 
@@ -1030,21 +1164,47 @@ private actor DictationController {
                     isFinal: true
                 ))
 
-                // Seamless rollover onto a fresh request on the same running AVAudioEngine.
+                // Explicitly retire the finished task/request and buffer incoming audio during a
+                // short 120ms turn gap so localspeechrecognitiond cleanly accepts the next task.
+                let oldRequest = appleRequest
+                let oldTask = appleTask
                 appleTask = nil
                 appleRequest = nil
-                do {
-                    try beginAppleRecognitionSegment(sessionId: sessionId)
-                } catch {
-                    emitter.emit(.error(
-                        code: "ROLLOVER_FAILED",
-                        message: error.localizedDescription,
-                        recoverable: false
-                    ))
-                    Task { await self.cancel() }
+                appleRolloverTask?.cancel()
+                appleRolloverTask = nil
+                appleSink.beginBuffering()
+                oldRequest?.endAudio()
+                oldTask?.cancel()
+
+                appleRestartTask?.cancel()
+                appleRestartTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard !Task.isCancelled else { return }
+                    await self?.restartAppleSegmentAfterError(sessionId: sessionId, recreateRecognizer: false)
                 }
                 return
             } else {
+                // On iOS 17+, on-device SFSpeechRecognizer can silently reset `formattedString`
+                // after a pause (either to "" or directly to the opening words of the next sentence)
+                // without emitting `isFinal = true`. Preserve the previous utterance in
+                // `accumulatedConfirmed` so continuous multi-clause dictation never stalls.
+                if trimmed.isEmpty {
+                    if !currentVolatile.isEmpty {
+                        accumulatedConfirmed = Self.joinTranscript(accumulatedConfirmed, currentVolatile)
+                        currentVolatile = ""
+                        emitter.emit(.partial(
+                            engine: "apple",
+                            confirmed: accumulatedConfirmed,
+                            volatile: "",
+                            fullText: accumulatedConfirmed,
+                            isFinal: true
+                        ))
+                    }
+                    return
+                }
+                if !currentVolatile.isEmpty && Self.didAppleUtteranceReset(previous: currentVolatile, next: trimmed) {
+                    accumulatedConfirmed = Self.joinTranscript(accumulatedConfirmed, currentVolatile)
+                }
                 currentVolatile = trimmed
                 let full = Self.joinTranscript(accumulatedConfirmed, currentVolatile)
                 emitter.emit(.partial(
@@ -1066,12 +1226,12 @@ private actor DictationController {
                 return
             }
 
-            // Recover gracefully from benign silence / no-speech / task-limit timeouts while listening,
-            // with a short delay and retry cap so rapid localspeechrecognitiond failures never spin-loop.
+            // Benign silence / no-speech timeouts occur normally whenever the user pauses to think
+            // between clauses — NEVER abort dictation on silence; simply restart the next turn.
             let isBenignSilence =
                 errorDomain == "kAFAssistantErrorDomain" && (errorCode == 1110 || errorCode == 203)
             let isTransientLimit =
-                (errorDomain == "kAFAssistantErrorDomain" && (errorCode == 209 || errorCode == 216 || errorCode == 1101))
+                (errorDomain == "kAFAssistantErrorDomain" && (errorCode == 209 || errorCode == 216 || errorCode == 301 || errorCode == 1101 || errorCode == 1107 || errorCode == 1700))
                 || (errorDomain == "SFSpeechErrorDomain" && (errorCode == 1 || errorCode == 4))
 
             if isBenignSilence || isTransientLimit {
@@ -1086,29 +1246,36 @@ private actor DictationController {
                         isFinal: true
                     ))
                 }
+                let oldRequest = appleRequest
+                let oldTask = appleTask
                 appleTask = nil
                 appleRequest = nil
                 appleRolloverTask?.cancel()
                 appleRolloverTask = nil
-                appleSink.set(nil)
+                appleSink.beginBuffering()
+                oldRequest?.endAudio()
+                oldTask?.cancel()
 
-                consecutiveAppleErrors += 1
-                if consecutiveAppleErrors > 3 {
-                    emitter.emit(.error(
-                        code: "RECOGNITION_ERROR",
-                        message: errorDescription,
-                        recoverable: false
-                    ))
-                    Task { await self.cancel() }
-                    return
+                if !isBenignSilence {
+                    consecutiveAppleErrors += 1
+                    if consecutiveAppleErrors > 5 {
+                        emitter.emit(.error(
+                            code: "RECOGNITION_ERROR",
+                            message: errorDescription,
+                            recoverable: false
+                        ))
+                        Task { await self.cancel() }
+                        return
+                    }
                 }
 
                 let delayMs = isBenignSilence ? 150 : 250
+                let shouldRecreate = !isBenignSilence
                 appleRestartTask?.cancel()
                 appleRestartTask = Task { [weak self] in
                     try? await Task.sleep(for: .milliseconds(delayMs))
                     guard !Task.isCancelled else { return }
-                    await self?.restartAppleSegmentAfterError(sessionId: sessionId)
+                    await self?.restartAppleSegmentAfterError(sessionId: sessionId, recreateRecognizer: shouldRecreate)
                 }
             } else {
                 emitter.emit(.error(
@@ -1121,10 +1288,53 @@ private actor DictationController {
         }
     }
 
-    private func restartAppleSegmentAfterError(sessionId: UInt64) {
+    private func checkAppleSpeechWatchdog(sessionId: UInt64) {
+        guard self.sessionId == sessionId,
+              state == .listening,
+              activeEngine == "apple",
+              appleRestartTask == nil,
+              speechActivity.isStalled() else {
+            return
+        }
+        // Active speech detected on the mic for >2.8s with zero Apple callbacks: recycle the
+        // recognition task and recognizer while keeping AVAudioEngine + buffered audio live.
+        if !currentVolatile.isEmpty {
+            accumulatedConfirmed = Self.joinTranscript(accumulatedConfirmed, currentVolatile)
+            currentVolatile = ""
+            emitter.emit(.partial(
+                engine: "apple",
+                confirmed: accumulatedConfirmed,
+                volatile: "",
+                fullText: accumulatedConfirmed,
+                isFinal: true
+            ))
+        }
+        let oldRequest = appleRequest
+        let oldTask = appleTask
+        appleTask = nil
+        appleRequest = nil
+        appleRolloverTask?.cancel()
+        appleRolloverTask = nil
+        appleSink.beginBuffering()
+        oldRequest?.endAudio()
+        oldTask?.cancel()
+
+        appleRestartTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            await self?.restartAppleSegmentAfterError(sessionId: sessionId, recreateRecognizer: true)
+        }
+    }
+
+    private func restartAppleSegmentAfterError(sessionId: UInt64, recreateRecognizer: Bool) {
         appleRestartTask = nil
         guard self.sessionId == sessionId, state == .listening, activeEngine == "apple" else {
             return
+        }
+        if recreateRecognizer,
+           let fresh = SFSpeechRecognizer(locale: appleLocale) ?? SFSpeechRecognizer(),
+           fresh.isAvailable && fresh.supportsOnDeviceRecognition {
+            appleRecognizer = fresh
         }
         do {
             try beginAppleRecognitionSegment(sessionId: sessionId)
@@ -1143,6 +1353,8 @@ private actor DictationController {
         appleRolloverTask = nil
         appleRestartTask?.cancel()
         appleRestartTask = nil
+        appleWatchdogTask?.cancel()
+        appleWatchdogTask = nil
         consecutiveAppleErrors = 0
 
         stopAudioEngine()
@@ -1380,6 +1592,8 @@ private actor DictationController {
         appleRolloverTask = nil
         appleRestartTask?.cancel()
         appleRestartTask = nil
+        appleWatchdogTask?.cancel()
+        appleWatchdogTask = nil
         consecutiveAppleErrors = 0
         appleSink.set(nil)
         appleTask?.cancel()
@@ -1503,7 +1717,36 @@ private actor DictationController {
         return "\(a) \(b)"
     }
 
-    private static func copyPCMBuffer(_ src: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+    /// Detects when Apple's on-device `SFSpeechRecognizer` silently resets `formattedString`
+    /// to a brand-new sentence after a pause without emitting `isFinal = true`.
+    private static func didAppleUtteranceReset(previous: String, next: String) -> Bool {
+        let prevWords = normalizeWords(previous)
+        let nextWords = normalizeWords(next)
+        guard prevWords.count >= 2, !nextWords.isEmpty else { return false }
+
+        let prevPrefix = Set(prevWords.prefix(3))
+        let nextPrefix = nextWords.prefix(3)
+        let hasOpeningOverlap = nextPrefix.contains { prevPrefix.contains($0) }
+        if hasOpeningOverlap { return false }
+
+        // No shared opening words: reset if the new hypothesis shrank or previous ended a sentence.
+        if nextWords.count < prevWords.count { return true }
+        if let lastChar = previous.trimmingCharacters(in: .whitespacesAndNewlines).last,
+           ".?!".contains(lastChar) {
+            return true
+        }
+        return false
+    }
+
+    private static func normalizeWords(_ text: String) -> [String] {
+        text
+            .lowercased()
+            .split { !$0.isLetter && !$0.isNumber }
+            .map(String.init)
+            .filter { !$0.isEmpty }
+    }
+
+    static func copyPCMBuffer(_ src: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         let frameLength = src.frameLength
         guard frameLength > 0,
               let copy = AVAudioPCMBuffer(pcmFormat: src.format, frameCapacity: frameLength) else {

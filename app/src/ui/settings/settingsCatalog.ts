@@ -53,6 +53,7 @@ export const APP_ITEMS = [
   // Keyboard & keys
   'keySets',
   'combos',
+  'parakeetModel',
   // Sessions
   'maxSessions',
   'openAgain',
@@ -252,6 +253,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
         title: () => sessionStrings.dictation.title,
         items: [
           'dictationEngine',
+          app('parakeetModel'),
           'dictationCommitMode',
           'dictationDelivery',
           'dictationAutoEnter',
@@ -412,6 +414,13 @@ export function appItemText(id: AppItemId, ctx: SearchContext): { label: string;
       return { label: t.keySetsButton, text: [t.keysTitle, t.keysHint] };
     case 'combos':
       return { label: t.combosButton, text: [t.keysTitle] };
+    case 'parakeetModel': {
+      const d = sessionStrings.dictation;
+      return {
+        label: d.parakeetModelTitle,
+        text: [d.engineParakeet, d.parakeetModelHint(600), d.parakeetIosOnlyHint, 'Hex', 'CoreML'],
+      };
+    }
     case 'maxSessions':
       return { label: t.maxSessions, text: [t.maxSessionsHint] };
     case 'openAgain':

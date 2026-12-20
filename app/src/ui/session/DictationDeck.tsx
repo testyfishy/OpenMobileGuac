@@ -6,7 +6,7 @@ import type {
   DictationSnapshot,
 } from './DictationController.ts';
 import type { DictationCommitMode } from '../../session/dictation/ClauseCommitter.ts';
-import { IconDownload, IconMic, IconTrash } from './icons.tsx';
+import { IconMic, IconTrash } from './icons.tsx';
 import { sessionStrings } from './sessionStrings.ts';
 
 export interface DictationDeckProps {
@@ -20,8 +20,6 @@ export interface DictationDeckProps {
   readonly onCommitModeChange: (mode: DictationCommitMode) => void;
   readonly onDeliveryChange: (mode: DictationDeliveryMode) => void;
   readonly onAutoEnterChange: (enabled: boolean) => void;
-  readonly onDownloadParakeet: () => void;
-  readonly onDeleteParakeet: () => void;
 }
 
 /** Crisp 1.8px stroke send-arrow icon matching OMG's session icon language. */
@@ -70,7 +68,6 @@ export function DictationDeck(props: DictationDeckProps) {
   const hasAnyText = hasCommitted || hasPending;
   const canDictate = connected && !viewOnly && s.supported;
   const isParakeetActive = s.resolvedEngine === 'parakeet' && s.parakeetDownloaded;
-  const dlPct = Math.round(Math.max(0, Math.min(1, s.parakeetProgress)) * 100);
   const bars = meterBarLevels(s.rms, s.listening);
 
   useEffect(() => {
@@ -145,19 +142,6 @@ export function DictationDeck(props: DictationDeckProps) {
         >
           {s.error ? (
             <span className="omg-dictdeck__error">{s.error}</span>
-          ) : s.parakeetDownloading ? (
-            <div className="omg-dictdeck__dl-inline">
-              <span className="omg-dictdeck__status">
-                {s.parakeetPhase === 'compiling'
-                  ? t.compilingParakeet
-                  : t.downloadingParakeet(dlPct)}
-              </span>
-              <progress
-                className="omg-dictdeck__progress"
-                value={s.parakeetPhase === 'compiling' ? 100 : dlPct}
-                max={100}
-              />
-            </div>
           ) : hasAnyText ? (
             <p className="omg-dictdeck__text">
               {hasCommitted && (
@@ -210,62 +194,20 @@ export function DictationDeck(props: DictationDeckProps) {
         </div>
       </div>
 
-      {/* Row 2: Compact scrollable settings pills */}
+      {/* Row 2: Compact scrollable settings pills (Parakeet download lives in Settings) */}
       <div className="omg-dictdeck__row2">
-        {s.parakeetSupported &&
-          (s.parakeetDownloaded ? (
-            <span className="omg-dictdeck__engine-group">
-              <ChromeButton
-                className={
-                  isParakeetActive
-                    ? 'omg-dictdeck__pill omg-dictdeck__pill--on'
-                    : 'omg-dictdeck__pill'
-                }
-                data-action="dictate-engine"
-                aria-pressed={isParakeetActive}
-                onClick={toggleEngine}
-              >
-                {isParakeetActive ? t.engineParakeet : t.engineApple}
-              </ChromeButton>
-              <ChromeButton
-                className="omg-dictdeck__pill omg-dictdeck__pill--icon"
-                data-action="dictate-delete-parakeet"
-                aria-label={t.deleteParakeet}
-                title={t.deleteParakeet}
-                onClick={props.onDeleteParakeet}
-              >
-                <IconTrash />
-              </ChromeButton>
-            </span>
-          ) : s.parakeetDownloading ? (
-            <span
-              className="omg-dictdeck__pill omg-dictdeck__pill--progress"
-              data-action="dictate-parakeet-progress"
-            >
-              <span>
-                {s.parakeetPhase === 'compiling'
-                  ? t.compilingParakeet
-                  : t.downloadingParakeet(dlPct)}
-              </span>
-              <progress
-                className="omg-dictdeck__progress omg-dictdeck__progress--chip"
-                value={s.parakeetPhase === 'compiling' ? 100 : dlPct}
-                max={100}
-              />
-            </span>
-          ) : (
-            <span className="omg-dictdeck__engine-group">
-              <span className="omg-dictdeck__pill omg-dictdeck__pill--static">{t.engineApple}</span>
-              <ChromeButton
-                className="omg-dictdeck__pill omg-dictdeck__pill--dl"
-                data-action="dictate-download-parakeet"
-                onClick={props.onDownloadParakeet}
-              >
-                <IconDownload />
-                <span>{t.downloadParakeet(s.parakeetSizeMb)}</span>
-              </ChromeButton>
-            </span>
-          ))}
+        {s.parakeetSupported && s.parakeetDownloaded && (
+          <ChromeButton
+            className={
+              isParakeetActive ? 'omg-dictdeck__pill omg-dictdeck__pill--on' : 'omg-dictdeck__pill'
+            }
+            data-action="dictate-engine"
+            aria-pressed={isParakeetActive}
+            onClick={toggleEngine}
+          >
+            {isParakeetActive ? t.engineParakeet : t.engineApple}
+          </ChromeButton>
+        )}
 
         <ChromeButton
           className={

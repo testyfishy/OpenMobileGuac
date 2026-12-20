@@ -63,6 +63,7 @@ import {
   type SettingsPageId,
 } from './settingsCatalog.ts';
 import { MoreHint } from './SessionDefaultsEditor.tsx';
+import { ParakeetModelSetting } from './ParakeetModelSetting.tsx';
 import { SettingsPageBody } from './SettingsPageBody.tsx';
 import { SessionListEditor } from './SessionListEditors.tsx';
 import {
@@ -528,6 +529,18 @@ export function SettingsScreen() {
               <Icon name="edit" /> {sessionStrings.options.edit}
             </button>
           </div>
+        );
+      case 'parakeetModel':
+        return (
+          <ParakeetModelSetting
+            onDownloaded={() => setSession({ dictationEngine: 'parakeet' })}
+            onDeleted={() => {
+              if (session.dictationEngine === 'parakeet') {
+                setSession({ dictationEngine: 'apple' });
+              }
+            }}
+            onNotify={(msg) => toast.show(msg)}
+          />
         );
       case 'maxSessions':
         return (

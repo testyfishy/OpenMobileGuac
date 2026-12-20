@@ -443,7 +443,7 @@ describe('v3.0.0 DictationDeck UI & SessionScreen.css safety', () => {
   if (!fs) throw new Error('Expected Node >= 22 runtime for CSS contract test');
   const css = fs.readFileSync(new URL('./SessionScreen.css', import.meta.url), 'utf8');
 
-  it('renders live transcript with committed checkmark, volatile italic tail, RMS meter, and Parakeet download/ready chips', () => {
+  it('renders live transcript with committed checkmark, volatile italic tail, RMS meter, and keeps Parakeet download/delete in Settings', () => {
     const renderDeck = (snap: DictationSnapshot) =>
       renderToStaticMarkup(
         <DictationDeck
@@ -457,12 +457,10 @@ describe('v3.0.0 DictationDeck UI & SessionScreen.css safety', () => {
           onCommitModeChange={noop}
           onDeliveryChange={noop}
           onAutoEnterChange={noop}
-          onDownloadParakeet={noop}
-          onDeleteParakeet={noop}
         />,
       );
 
-    // 1. Live listening with committed + stable + volatile text and Download Parakeet chip.
+    // 1. Live listening with committed + stable + volatile text — no Parakeet download clutter in the Deck.
     const liveHtml = renderDeck(
       makeSnapshot({
         listening: true,
@@ -481,22 +479,10 @@ describe('v3.0.0 DictationDeck UI & SessionScreen.css safety', () => {
     expect(liveHtml).toContain('omg-dictdeck__committed');
     expect(liveHtml).toContain('omg-dictdeck__stable');
     expect(liveHtml).toContain('omg-dictdeck__volatile');
-    expect(liveHtml).toContain('Download Parakeet (~600 MB)');
-    expect(liveHtml).toContain('data-action="dictate-download-parakeet"');
+    expect(liveHtml).not.toContain('data-action="dictate-download-parakeet"');
+    expect(liveHtml).not.toContain('data-action="dictate-delete-parakeet"');
 
-    // 2. Active Parakeet download progress UI.
-    const dlHtml = renderDeck(
-      makeSnapshot({
-        parakeetSupported: true,
-        parakeetDownloading: true,
-        parakeetPhase: 'downloading',
-        parakeetProgress: 0.42,
-      }),
-    );
-    expect(dlHtml).toContain('Downloading 42%');
-    expect(dlHtml).toContain('value="42"');
-
-    // 3. Parakeet downloaded -> engine toggle + delete chip.
+    // 2. When Parakeet IS downloaded via Settings, the Deck offers a clean Apple ↔ Parakeet toggle (no delete icon).
     const readyHtml = renderDeck(
       makeSnapshot({
         parakeetSupported: true,
@@ -507,7 +493,7 @@ describe('v3.0.0 DictationDeck UI & SessionScreen.css safety', () => {
     );
     expect(readyHtml).toContain('Parakeet (Hex)');
     expect(readyHtml).toContain('data-action="dictate-engine"');
-    expect(readyHtml).toContain('data-action="dictate-delete-parakeet"');
+    expect(readyHtml).not.toContain('data-action="dictate-delete-parakeet"');
   });
 
   it('SessionScreen.css contains ZERO visibility: visible rules (minimized sessions never bleed through)', () => {

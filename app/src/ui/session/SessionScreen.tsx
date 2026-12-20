@@ -1514,18 +1514,6 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         dictation.setAutoEnter(enabled);
         onSettingsChange({ dictationAutoEnter: enabled });
       }}
-      onDownloadParakeet={() => {
-        void dictation.downloadParakeet().then((downloaded) => {
-          if (downloaded) onSettingsChange({ dictationEngine: 'parakeet' });
-        });
-      }}
-      onDeleteParakeet={() => {
-        void dictation.deleteParakeet().then((deleted) => {
-          if (deleted && settings.dictationEngine === 'parakeet') {
-            onSettingsChange({ dictationEngine: 'apple' });
-          }
-        });
-      }}
     />
   );
   const keyBarSlot = (
