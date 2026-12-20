@@ -72,8 +72,10 @@ Comparison with the Guacamole 1.6.0 web client: [docs/GUACAMOLE-PARITY.md](docs/
   Keychain/Keystore 1-tap connect, and live last-frame thumbnails.
 - **VNC Streaming Engine v2 (Guacamole & Direct VNC):** zero-regex `FastWebSocketTunnel`,
   SIMD `Uint8Array.fromBase64` + off-main-thread Web Worker tile decoding, opaque
-  `{ alpha: false }` primary framebuffer, native TLS bridge micro-batching, 1-tap
-  **Speed / Quality** toggle, and an optional **Live Latency & FPS Telemetry HUD**.
+  `{ alpha: false }` primary framebuffer, native-resolution **WebGL Catmull-Rom Bicubic +
+  AMD FidelityFX CAS** crisp-text sharpening (`Off | Subtle | Crisp`), seamless Direct VNC
+  **Lossless Text Settle**, native TLS bridge micro-batching, 1-tap **Speed / Quality**
+  toggle, and an optional **Live Latency & FPS Telemetry HUD**.
 - **Tailored device layouts:** iPad Air 13" / 11" multi-layered bottom key deck with Magic
   Keyboard `Cmd → Ctrl` auto-remap, tall word-wrapped key-set switcher, and floating-keyboard /
   Split View isolation; iPhone Duo dual-display UI (outer cover screen thumb trackpad + 2-row

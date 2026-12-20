@@ -60,6 +60,7 @@ export interface RfbWorkerStats {
   readonly extendedDesktopSize: boolean;
   readonly supportsFence: boolean;
   readonly jpegQuality: number;
+  readonly losslessOnly: boolean;
   readonly framebufferWidth: number;
   readonly framebufferHeight: number;
 }
@@ -140,6 +141,7 @@ export type RfbWorkerCommand =
       readonly type: 'setEncodings';
       readonly jpegQuality?: number;
       readonly compressionLevel?: number;
+      readonly losslessOnly?: boolean;
     }
   | {
       readonly type: 'resumeAfterTlsUpgrade';
@@ -170,6 +172,7 @@ export type RfbWorkerEvent =
       readonly damagedPixels: number;
       readonly rectsCount: number;
       readonly rects: readonly RfbDamageRect[];
+      readonly jpegBounds?: RfbDamageRect;
       readonly desktopSizeChanged?: boolean;
       readonly cursor?: RfbWorkerCursorPayload;
     }
@@ -377,6 +380,7 @@ function buildStats(client: RfbClient): RfbWorkerStats {
     extendedDesktopSize: client.supportsExtendedDesktopSize,
     supportsFence: client.supportsFence,
     jpegQuality: client.currentJpegQuality,
+    losslessOnly: client.isLosslessOnly,
     framebufferWidth: client.framebufferWidth,
     framebufferHeight: client.framebufferHeight,
   };
@@ -388,7 +392,7 @@ function statsFingerprint(s: RfbWorkerStats): string {
     `${s.tightJpegRects},${s.tightBasicRects},${s.cursorRects},${s.fenceReplies},` +
     `${s.continuousUpdates ? 1 : 0},${s.extendedClipboard ? 1 : 0},` +
     `${s.extendedDesktopSize ? 1 : 0},${s.supportsFence ? 1 : 0},` +
-    `${s.jpegQuality},${s.framebufferWidth},${s.framebufferHeight}`
+    `${s.jpegQuality},${s.losslessOnly ? 1 : 0},${s.framebufferWidth},${s.framebufferHeight}`
   );
 }
 
@@ -585,8 +589,19 @@ export function attachRfbWorkerScope(
     let mergedMinY = Infinity;
     let mergedMaxX = -Infinity;
     let mergedMaxY = -Infinity;
+    let jpegMinX = Infinity;
+    let jpegMinY = Infinity;
+    let jpegMaxX = -Infinity;
+    let jpegMaxY = -Infinity;
     let overflowedDamage = false;
     let fallbackJpegs: RfbWorkerRect[] | null = null;
+
+    const pushJpeg = (x: number, y: number, width: number, height: number): void => {
+      if (x < jpegMinX) jpegMinX = x;
+      if (y < jpegMinY) jpegMinY = y;
+      if (x + width > jpegMaxX) jpegMaxX = x + width;
+      if (y + height > jpegMaxY) jpegMaxY = y + height;
+    };
 
     const pushDamage = (x: number, y: number, width: number, height: number): void => {
       if (x < mergedMinX) mergedMinX = x;
@@ -662,6 +677,7 @@ export function attachRfbWorkerScope(
               damagedPixels += r.width * r.height;
               rectsCount++;
               pushDamage(r.x, r.y, r.width, r.height);
+              pushJpeg(r.x, r.y, r.width, r.height);
             }
           } finally {
             inFlightBitmaps.delete(r.bitmap);
@@ -677,6 +693,7 @@ export function attachRfbWorkerScope(
             damagedPixels += r.width * r.height;
             rectsCount++;
             pushDamage(r.x, r.y, r.width, r.height);
+            pushJpeg(r.x, r.y, r.width, r.height);
           }
           break;
         }
@@ -704,6 +721,16 @@ export function attachRfbWorkerScope(
           ]
         : damageRects;
 
+    const jpegBounds: RfbDamageRect | undefined =
+      Number.isFinite(jpegMinX) && jpegMaxX > jpegMinX && jpegMaxY > jpegMinY
+        ? {
+            x: jpegMinX,
+            y: jpegMinY,
+            width: jpegMaxX - jpegMinX,
+            height: jpegMaxY - jpegMinY,
+          }
+        : undefined;
+
     if (lastCursor) {
       const ownedRgba = ensureOwnedClamped(lastCursor.rgba, new Set());
       const cursorPayload: RfbWorkerCursorPayload =
@@ -716,6 +743,7 @@ export function attachRfbWorkerScope(
           damagedPixels,
           rectsCount,
           rects: outDamage,
+          ...(jpegBounds ? { jpegBounds } : {}),
           ...(desktopSizeChanged ? { desktopSizeChanged: true } : {}),
           cursor: cursorPayload,
         },
@@ -729,6 +757,7 @@ export function attachRfbWorkerScope(
         damagedPixels,
         rectsCount,
         rects: outDamage,
+        ...(jpegBounds ? { jpegBounds } : {}),
         ...(desktopSizeChanged ? { desktopSizeChanged: true } : {}),
       });
     }
@@ -1143,7 +1172,7 @@ export function attachRfbWorkerScope(
       }
 
       case 'setEncodings': {
-        client?.setEncodings(msg.jpegQuality, msg.compressionLevel);
+        client?.setEncodings(msg.jpegQuality, msg.compressionLevel, msg.losslessOnly);
         emitStatsIfChanged();
         return;
       }

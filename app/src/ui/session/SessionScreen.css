@@ -78,6 +78,20 @@
   image-rendering: auto;
 }
 
+.omg-crisp-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1;
+  visibility: hidden;
+}
+
+.omg-crisp-canvas[data-active='true'] {
+  visibility: visible;
+}
+
 /* Instant zero-ghosting visual contact ring for iPads / devices without a haptic motor. */
 .omg-tap-ring {
   position: absolute;
@@ -145,6 +159,7 @@
   pointer-events: none;
   will-change: transform;
   visibility: hidden;
+  z-index: 2;
   /* Avoid per-frame CSS filter: drop-shadow() software repaints during 60/120Hz cursor motion. */
 }
 
@@ -156,6 +171,7 @@
   object-fit: contain;
   pointer-events: none;
   opacity: 0.88;
+  z-index: 2;
 }
 
 .omg-loupe {
@@ -262,6 +278,7 @@
   user-select: none;
   outline: none;
   cursor: none;
+  z-index: 5;
 }
 
 /* ---- Hidden text field ------------------------------------------------------------ */
@@ -1156,6 +1173,11 @@
 .omg-seg--on {
   border-color: var(--_accent);
   background: color-mix(in srgb, var(--_accent) 22%, transparent);
+}
+
+.omg-segmented--triple .omg-seg {
+  min-width: 0;
+  padding: 0 10px;
 }
 
 /* ---- Key bar editor -------------------------------------------------------------------- */
@@ -2559,6 +2581,15 @@
   background: var(--_surface);
 }
 
+.omg-mode-card--sharpness {
+  margin-top: 12px;
+  margin-bottom: 0;
+}
+
+.omg-mode-card__title {
+  margin: 0 2px 8px;
+}
+
 .omg-mode-card__hint {
   margin: 6px 2px 0;
   font-size: 12.5px;
@@ -3039,7 +3070,8 @@
 /* 3. iPhone Duo unfolded inner screen — Landscape (890-951 x 626-669 pt):
    Tier 2 expanded full-width remote desktop pinned flush above the ultra-compact 2-row
    dual-thumb deck + slim toolbar (bottom alignment drops the top-left corner >31 pt below
-   the curved OLED bezel with zero corner clipping while reclaiming +26 pt horizontal width). */
+   the curved OLED bezel with zero corner clipping while reclaiming +19 pt horizontal width
+   and preserving ~12.5 pt clean #000000 clearance around Apple's top-right status pill). */
 .omg-session[data-duo-posture='inner-landscape'] .omg-safe-probe {
   padding-top: 0;
   padding-right: 0;
@@ -3161,7 +3193,7 @@
 }
 
 .omg-session[data-duo-posture='inner-landscape'][data-duo-rail='right'] {
-  --omg-duo-rail-w: max(58px, calc(env(safe-area-inset-right, 0px) - 10px));
+  --omg-duo-rail-w: max(58px, calc(env(safe-area-inset-right, 0px) - 3px));
 }
 
 .omg-session[data-duo-rail='right'] .omg-stage,
@@ -3200,7 +3232,7 @@
 }
 
 .omg-session[data-duo-posture='inner-landscape'][data-duo-rail='left'] {
-  --omg-duo-rail-w: max(58px, calc(env(safe-area-inset-left, 0px) - 10px));
+  --omg-duo-rail-w: max(58px, calc(env(safe-area-inset-left, 0px) - 3px));
 }
 
 .omg-session[data-duo-rail='left'] .omg-stage,

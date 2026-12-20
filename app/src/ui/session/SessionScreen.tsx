@@ -383,6 +383,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
   const rootRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const displayRef = useRef<HTMLDivElement>(null);
+  const crispCanvasRef = useRef<HTMLCanvasElement>(null);
   const gestureRef = useRef<HTMLDivElement>(null);
   const cursorRef = useRef<HTMLDivElement>(null);
   const loupeRef = useRef<HTMLCanvasElement>(null);
@@ -474,6 +475,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
     controller.attach({
       stage,
       displayHost,
+      crispCanvas: crispCanvasRef.current,
       gestureLayer,
       cursor,
       field,
@@ -1427,6 +1429,7 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
         <div ref={probeRef} className="omg-safe-probe" aria-hidden="true" />
         <div ref={stageRef} className="omg-stage">
           <div ref={displayRef} className="omg-display" />
+          <canvas ref={crispCanvasRef} className="omg-crisp-canvas" aria-hidden="true" />
           {snap.frozenSnapshotUrl && (
             <img
               className="omg-frozen-frame"
@@ -1796,6 +1799,8 @@ export function SessionScreen(props: SessionScreenProps): JSX.Element {
                     }}
                     telemetryHud={settings.telemetryHud}
                     onTelemetryHud={(on) => onSettingsChange({ telemetryHud: on })}
+                    crispText={settings.crispText}
+                    onCrispText={(mode) => onSettingsChange({ crispText: mode })}
                     onClose={closeMenu}
                   />
                 )}

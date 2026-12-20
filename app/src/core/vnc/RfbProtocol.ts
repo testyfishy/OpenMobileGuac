@@ -431,6 +431,7 @@ export class RfbClient {
   private readonly tlsUpgradeSupported: boolean;
   private jpegQuality: number;
   private compressionLevel: number;
+  private losslessOnly = false;
   private readonly cb: RfbCallbacks;
 
   private buf = new Uint8Array(0);
@@ -517,6 +518,10 @@ export class RfbClient {
     return this.jpegQuality;
   }
 
+  get isLosslessOnly(): boolean {
+    return this.losslessOnly;
+  }
+
   /** Resume VeNCrypt authentication immediately after the transport completes STARTTLS. */
   resumeAfterTlsUpgrade(): void {
     if (this.state !== 'vencryptTlsWait') return;
@@ -533,15 +538,31 @@ export class RfbClient {
   }
 
   requestUpdate(incremental: boolean, x = 0, y = 0, w = this.width, h = this.height): void {
-    if (this.state !== 'running' || w <= 0 || h <= 0) return;
+    if (this.state !== 'running' || this.width <= 0 || this.height <= 0) return;
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(w) ||
+      !Number.isFinite(h) ||
+      w <= 0 ||
+      h <= 0
+    ) {
+      return;
+    }
+    const cx = Math.max(0, Math.min(this.width, Math.floor(x)));
+    const cy = Math.max(0, Math.min(this.height, Math.floor(y)));
+    const cw = Math.max(0, Math.min(this.width - cx, Math.ceil(w)));
+    const ch = Math.max(0, Math.min(this.height - cy, Math.ceil(h)));
+    if (cw <= 0 || ch <= 0) return;
+
     const msg = new Uint8Array(10);
     const dv = new DataView(msg.buffer);
     msg[0] = 3; // FramebufferUpdateRequest
     msg[1] = incremental ? 1 : 0;
-    dv.setUint16(2, x, false);
-    dv.setUint16(4, y, false);
-    dv.setUint16(6, w, false);
-    dv.setUint16(8, h, false);
+    dv.setUint16(2, cx, false);
+    dv.setUint16(4, cy, false);
+    dv.setUint16(6, cw, false);
+    dv.setUint16(8, ch, false);
     this.cb.sendBytes(msg);
   }
 
@@ -645,15 +666,32 @@ export class RfbClient {
     this.cb.sendBytes(msg);
   }
 
-  /** Dynamically re-send SetEncodings mid-session (e.g., adaptive TightJPEG quality 0..9). */
-  setEncodings(jpegQuality?: number, compressionLevel?: number): void {
-    if (jpegQuality !== undefined) {
-      this.jpegQuality = Math.max(0, Math.min(9, Math.round(jpegQuality)));
-    }
-    if (compressionLevel !== undefined) {
-      this.compressionLevel = Math.max(0, Math.min(9, Math.round(compressionLevel)));
-    }
-    if (this.state !== 'running') return;
+  /**
+   * Dynamically re-send SetEncodings mid-session (e.g., adaptive TightJPEG quality 0..9
+   * or lossless-only mode omitting `JPEG_QUALITY_BASE + q` per the RFB Tight spec).
+   * Repeated calls that produce an identical wire encoding list are a no-op.
+   */
+  setEncodings(jpegQuality?: number, compressionLevel?: number, losslessOnly?: boolean): void {
+    const nextJpeg =
+      jpegQuality !== undefined
+        ? Math.max(0, Math.min(9, Math.round(jpegQuality)))
+        : this.jpegQuality;
+    const nextComp =
+      compressionLevel !== undefined
+        ? Math.max(0, Math.min(9, Math.round(compressionLevel)))
+        : this.compressionLevel;
+    const nextLossless = losslessOnly !== undefined ? losslessOnly : this.losslessOnly;
+
+    const effectiveChanged =
+      nextLossless !== this.losslessOnly ||
+      nextComp !== this.compressionLevel ||
+      (!nextLossless && nextJpeg !== this.jpegQuality);
+
+    this.jpegQuality = nextJpeg;
+    this.compressionLevel = nextComp;
+    this.losslessOnly = nextLossless;
+
+    if (this.state !== 'running' || !effectiveChanged) return;
     this.sendEncodingsOnly();
   }
 
@@ -1059,12 +1097,16 @@ export class RfbClient {
   }
 
   private sendEncodingsOnly(): void {
-    const encodings = [
+    const encodings: number[] = [
       RFB_ENCODING.TIGHT,
       RFB_ENCODING.ZRLE,
       RFB_ENCODING.COPY_RECT,
       RFB_ENCODING.RAW,
-      RFB_ENCODING.JPEG_QUALITY_BASE + this.jpegQuality,
+    ];
+    if (!this.losslessOnly) {
+      encodings.push(RFB_ENCODING.JPEG_QUALITY_BASE + this.jpegQuality);
+    }
+    encodings.push(
       RFB_ENCODING.COMPRESS_LEVEL_BASE + this.compressionLevel,
       RFB_ENCODING.RICH_CURSOR,
       RFB_ENCODING.QEMU_EXTENDED_KEY,
@@ -1075,7 +1117,7 @@ export class RfbClient {
       RFB_ENCODING.CONTINUOUS_UPDATES,
       RFB_ENCODING.EXTENDED_CLIPBOARD,
       RFB_ENCODING.LAST_RECT,
-    ];
+    );
     const enc = new Uint8Array(4 + encodings.length * 4);
     const edv = new DataView(enc.buffer);
     enc[0] = 2; // SetEncodings

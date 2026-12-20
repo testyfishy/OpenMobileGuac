@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, type KeyboardEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { useBackInterceptor } from '../nav/NavContext.ts';
 
 const FOCUSABLE = 'button, input, [href], [tabindex]:not([tabindex="-1"])';
@@ -14,6 +15,7 @@ export function Dialog({
   onCancel,
   tone,
   stackActions,
+  portal = true,
 }: {
   title: string;
   children?: ReactNode;
@@ -22,6 +24,8 @@ export function Dialog({
   tone?: 'danger' | 'warning';
   /** One button per line (many answers); the last one given is shown on top. */
   stackActions?: boolean;
+  /** Portal to document.body (default true). Set false inside top-level overlays like LockGate. */
+  portal?: boolean;
 }) {
   const titleId = useId();
   const ref = useRef<HTMLDivElement>(null);
@@ -53,7 +57,7 @@ export function Dialog({
       first.focus();
     }
   };
-  return (
+  const content = (
     <div className="dialog-backdrop" onClick={onCancel}>
       <div
         ref={ref}
@@ -74,4 +78,6 @@ export function Dialog({
       </div>
     </div>
   );
+  // Portal to document.body so split-view left panes (iPhone Duo / iPad) never clip modal dialogs.
+  return portal && typeof document !== 'undefined' ? createPortal(content, document.body) : content;
 }

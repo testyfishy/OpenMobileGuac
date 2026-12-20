@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { useBackInterceptor } from '../nav/NavContext.ts';
 import { strings } from '../strings.ts';
 import { Icon } from './Icon.tsx';
@@ -21,7 +22,7 @@ export function Sheet({
     ref.current?.querySelector<HTMLElement>('h2')?.focus();
     return () => prev?.focus();
   }, []);
-  return (
+  const content = (
     <div className="sheet-backdrop" onClick={onClose}>
       <div
         ref={ref}
@@ -55,4 +56,6 @@ export function Sheet({
       </div>
     </div>
   );
+  // Portal to document.body so split-view left panes (iPhone Duo / iPad) never clip modal sheets.
+  return typeof document !== 'undefined' ? createPortal(content, document.body) : content;
 }

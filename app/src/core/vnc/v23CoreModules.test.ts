@@ -22,9 +22,9 @@ describe('AdaptiveVncQuality', () => {
 
   it('initializes at the idle quality bound for each preset without emitting on construct', () => {
     const expectedIdle: ReadonlyArray<readonly [AdaptiveQualityPreset, number]> = [
-      ['low', 5],
-      ['fast', 7],
-      ['auto', 8],
+      ['low', 6],
+      ['fast', 9],
+      ['auto', 9],
       ['best', 9],
     ];
 
@@ -54,23 +54,23 @@ describe('AdaptiveVncQuality', () => {
 
     // Small damage below thresholds does not drop quality
     controller.onFrameMotion(0.02, 1000);
-    expect(controller.currentQuality).toBe(8);
+    expect(controller.currentQuality).toBe(9);
     expect(changes).toEqual([]);
 
-    // Rapid damage (>= 0.18) drops immediately to motion level (5)
+    // Rapid damage (>= 0.18) drops immediately to motion level (7)
     controller.onFrameMotion(0.18, 1050);
-    expect(controller.currentQuality).toBe(5);
-    expect(changes).toEqual([5]);
+    expect(controller.currentQuality).toBe(7);
+    expect(changes).toEqual([7]);
 
     // Still in motion just before settleDelayMs elapses
     vi.advanceTimersByTime(449);
-    expect(controller.currentQuality).toBe(5);
-    expect(changes).toEqual([5]);
+    expect(controller.currentQuality).toBe(7);
+    expect(changes).toEqual([7]);
 
-    // Settles cleanly back to crisp idle quality (8) at 450 ms
+    // Settles cleanly back to crisp idle quality (9) at 450 ms
     vi.advanceTimersByTime(1);
-    expect(controller.currentQuality).toBe(8);
-    expect(changes).toEqual([5, 8]);
+    expect(controller.currentQuality).toBe(9);
+    expect(changes).toEqual([7, 9]);
 
     controller.dispose();
   });
@@ -87,26 +87,28 @@ describe('AdaptiveVncQuality', () => {
     controller.onFrameMotion(0.08, 1000);
     controller.onFrameMotion(0.08, 1300);
     controller.onFrameMotion(0.08, 1600);
-    expect(controller.currentQuality).toBe(7);
+    expect(controller.currentQuality).toBe(9);
     expect(changes).toEqual([]);
 
-    // Burst of 3 medium frames within 250 ms drops to fast motion level (4)
+    // Burst of 3 medium frames within 250 ms drops to fast motion level (7)
     controller.onFrameMotion(0.08, 2000);
     controller.onFrameMotion(0.08, 2100);
-    expect(controller.currentQuality).toBe(7);
+    expect(controller.currentQuality).toBe(9);
     controller.onFrameMotion(0.08, 2240);
-    expect(controller.currentQuality).toBe(4);
-    expect(changes).toEqual([4]);
-
-    // Ongoing motion resets the settle deadline
-    vi.advanceTimersByTime(300);
-    controller.onFrameMotion(0.2, 2540);
-    vi.advanceTimersByTime(300);
-    expect(controller.currentQuality).toBe(4);
-
-    vi.advanceTimersByTime(150);
     expect(controller.currentQuality).toBe(7);
-    expect(changes).toEqual([4, 7]);
+    expect(changes).toEqual([7]);
+
+    // Ongoing motion resets the 160 ms settle deadline
+    vi.advanceTimersByTime(120);
+    controller.onFrameMotion(0.2, 2360);
+    vi.advanceTimersByTime(140);
+    controller.onFrameMotion(0.2, 2500);
+    vi.advanceTimersByTime(159);
+    expect(controller.currentQuality).toBe(7);
+
+    vi.advanceTimersByTime(1);
+    expect(controller.currentQuality).toBe(9);
+    expect(changes).toEqual([7, 9]);
 
     controller.dispose();
   });
@@ -121,24 +123,24 @@ describe('AdaptiveVncQuality', () => {
       settleDelayMs: 200,
     });
 
-    // Drop to motion (5) at t = 1000
+    // Drop to motion (7) at t = 1000
     controller.onFrameMotion(0.25, 1000);
-    expect(changes).toEqual([5]);
+    expect(changes).toEqual([7]);
 
     // High RTT arrives 100 ms later (within 350 ms cooldown): must NOT chatter
-    controller.onRttSample(180, 1100);
-    expect(controller.currentQuality).toBe(5);
-    expect(changes).toEqual([5]);
+    controller.onRttSample(110, 1100);
+    expect(controller.currentQuality).toBe(7);
+    expect(changes).toEqual([7]);
 
     // At 200 ms (t = 1200), settle fires while still in cooldown; defers remaining 150 ms
     vi.advanceTimersByTime(200);
-    expect(controller.currentQuality).toBe(5);
-    expect(changes).toEqual([5]);
+    expect(controller.currentQuality).toBe(7);
+    expect(changes).toEqual([7]);
 
-    // At 350 ms total (t = 1350), cooldown expires and settles to idle minus severe-RTT bias (8 - 2 = 6)
+    // At 350 ms total (t = 1350), cooldown expires and settles to idle minus high-RTT bias (9 - 1 = 8)
     vi.advanceTimersByTime(150);
-    expect(controller.currentQuality).toBe(6);
-    expect(changes).toEqual([5, 6]);
+    expect(controller.currentQuality).toBe(8);
+    expect(changes).toEqual([7, 8]);
 
     controller.dispose();
   });
@@ -173,7 +175,7 @@ describe('AdaptiveVncQuality', () => {
     expect(controller.currentQuality).toBe(7);
     expect(changes).toEqual([8, 7]);
 
-    // Combining motion (7) + severe RTT bias (-2 -> 5) clamps to best.highRtt floor (6)
+    // Combining motion (8) + severe RTT bias (-2 -> 6) hits best.highRtt floor (6)
     controller.onFrameMotion(0.3, 2600);
     expect(controller.currentQuality).toBe(6);
     expect(changes).toEqual([8, 7, 6]);
@@ -192,14 +194,14 @@ describe('AdaptiveVncQuality', () => {
     controller.onRttSample(-5, 1000);
     controller.onRttSample(Number.NaN, 1000);
     controller.onFrameMotion(Number.NaN, 1000);
-    expect(controller.currentQuality).toBe(5);
+    expect(controller.currentQuality).toBe(6);
     expect(changes).toEqual([]);
 
-    // Severe RTT + rapid motion: low.motion(3) - 2 = 1 -> clamped to low.highRtt(2)
+    // Severe RTT + rapid motion: low.motion(4) - 2 = 2 -> clamped to low.highRtt(3)
     controller.onRttSample(250, 1000);
-    expect(controller.currentQuality).toBe(3);
+    expect(controller.currentQuality).toBe(4);
     controller.onFrameMotion(0.5, 1100);
-    expect(controller.currentQuality).toBe(2);
+    expect(controller.currentQuality).toBe(3);
 
     controller.dispose();
   });
@@ -214,18 +216,18 @@ describe('AdaptiveVncQuality', () => {
     });
 
     controller.onFrameMotion(0.35, 1000);
-    expect(changes).toEqual([5]);
+    expect(changes).toEqual([7]);
 
     controller.dispose();
 
     // Advancing past settleDelayMs must NOT invoke onQualityChange
     vi.advanceTimersByTime(2000);
-    expect(changes).toEqual([5]);
+    expect(changes).toEqual([7]);
 
     // Post-dispose calls are no-ops
     controller.onRttSample(200, 4000);
     controller.onFrameMotion(0.5, 5000);
-    expect(changes).toEqual([5]);
+    expect(changes).toEqual([7]);
   });
 });
 

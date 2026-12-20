@@ -11,12 +11,14 @@
 
 import { Capacitor } from '@capacitor/core';
 import {
+  CRISP_TEXT_MODES,
   INPUT_RANGES,
   LEGACY_SESSION_KEYS,
   RECEIVED_FILES_MODES,
   REMOTE_FILES_POLICIES,
   TABLET_KEYBOARD_LAYOUTS,
   TAP_DISMISS_MODES,
+  type CrispTextMode,
   type ReceivedFilesMode,
   type RemoteFilesPolicy,
   type TabletKeyboardLayout,
@@ -248,6 +250,15 @@ export const SETTING_DESCRIPTORS: readonly SettingDescriptor[] = [
     () => S().view.telemetryHud,
     () => S().view.telemetryHudHint,
   ),
+  {
+    key: 'crispText',
+    section: 'display',
+    control: 'choice',
+    options: CRISP_TEXT_MODES,
+    label: () => S().view.crispText,
+    hint: () => S().view.crispTextHint,
+    optionLabel: (v) => S().view.crispTextModes[v as CrispTextMode] ?? v,
+  },
   sw(
     'haptics',
     'pointer',

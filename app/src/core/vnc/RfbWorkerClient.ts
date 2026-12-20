@@ -34,6 +34,7 @@ export interface RfbFramePaintedInfo {
   readonly damagedPixels: number;
   readonly rectsCount: number;
   readonly rects: readonly RfbDamageRect[];
+  readonly jpegBounds?: RfbDamageRect;
   readonly desktopSizeChanged?: boolean;
   readonly cursor?: RfbWorkerCursorPayload;
 }
@@ -102,6 +103,7 @@ const INITIAL_STATS: RfbWorkerStats = {
   extendedDesktopSize: false,
   supportsFence: false,
   jpegQuality: 6,
+  losslessOnly: false,
   framebufferWidth: 0,
   framebufferHeight: 0,
 };
@@ -233,6 +235,10 @@ export class RfbWorkerClient {
     return this.stats.jpegQuality;
   }
 
+  get isLosslessOnly(): boolean {
+    return this.stats.losslessOnly;
+  }
+
   get rawRects(): number {
     return this.stats.rawRects;
   }
@@ -320,17 +326,21 @@ export class RfbWorkerClient {
     this.post({ type: 'sendFence', flags });
   }
 
-  setEncodings(jpegQuality?: number, compressionLevel?: number): void {
-    if (jpegQuality !== undefined) {
+  setEncodings(jpegQuality?: number, compressionLevel?: number, losslessOnly?: boolean): void {
+    if (jpegQuality !== undefined || losslessOnly !== undefined) {
       this.stats = {
         ...this.stats,
-        jpegQuality: Math.max(0, Math.min(9, Math.round(jpegQuality))),
+        ...(jpegQuality !== undefined
+          ? { jpegQuality: Math.max(0, Math.min(9, Math.round(jpegQuality))) }
+          : {}),
+        ...(losslessOnly !== undefined ? { losslessOnly } : {}),
       };
     }
     this.post({
       type: 'setEncodings',
       ...(jpegQuality !== undefined ? { jpegQuality } : {}),
       ...(compressionLevel !== undefined ? { compressionLevel } : {}),
+      ...(losslessOnly !== undefined ? { losslessOnly } : {}),
     });
   }
 
@@ -458,6 +468,7 @@ export class RfbWorkerClient {
           damagedPixels: msg.damagedPixels,
           rectsCount: msg.rectsCount,
           rects: msg.rects,
+          ...(msg.jpegBounds ? { jpegBounds: msg.jpegBounds } : {}),
           ...(msg.desktopSizeChanged ? { desktopSizeChanged: true } : {}),
           ...(msg.cursor ? { cursor: msg.cursor } : {}),
         });

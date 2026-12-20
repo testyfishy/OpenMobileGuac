@@ -680,6 +680,14 @@ export const sessionEs: SessionStrings = {
     telemetryHud: 'HUD de latencia y FPS en vivo',
     telemetryHudHint:
       'Muestra un indicador compacto de RTT y fotogramas por segundo durante la sesión',
+    crispText: 'Nitidez del texto',
+    crispTextHint:
+      'Nitidez adaptativa por contraste en GPU para pantallas de alta densidad. Sin latencia.',
+    crispTextModes: {
+      off: 'Desactivada',
+      subtle: 'Sutil',
+      crisp: 'Nítida',
+    },
   },
 
   input: {

@@ -61,6 +61,7 @@ interface RfbEngine {
   readonly continuousUpdatesActive: boolean;
   readonly supportsExtendedClipboard: boolean;
   readonly supportsFence: boolean;
+  readonly isLosslessOnly: boolean;
   readonly framebufferWidth: number;
   readonly framebufferHeight: number;
   feed(chunk: Uint8Array): void;
@@ -70,7 +71,7 @@ interface RfbEngine {
   sendClipboard(text: string): void;
   sendSetDesktopSize(width: number, height: number): void;
   sendFence(flags: number, payload?: Uint8Array): void;
-  setEncodings(jpegQuality?: number, compressionLevel?: number): void;
+  setEncodings(jpegQuality?: number, compressionLevel?: number, losslessOnly?: boolean): void;
   resumeAfterTlsUpgrade(): void;
   dispose?(): void;
 }
@@ -292,7 +293,7 @@ export class DirectVncTunnel implements TunnelLike {
   /** Dynamically adjust TightJPEG quality mid-session (0..9) without reconnecting. */
   setJpegQuality(quality: number): void {
     this.adaptiveQuality?.setManualQuality(quality);
-    this.rfb?.setEncodings(quality);
+    this.rfb?.setEncodings(quality, undefined, false);
   }
 
   /** Inspect live RFB encoding & bridge stats (for diagnostics & A/B benchmarks). */
@@ -478,8 +479,13 @@ export class DirectVncTunnel implements TunnelLike {
           this.recordProbeReplyIfPending();
         }
         const fbArea = info.width * info.height;
-        if (this.adaptiveQuality && fbArea > 0 && info.damagedPixels > 0) {
-          this.adaptiveQuality.onFrameMotion(Math.min(1, info.damagedPixels / fbArea));
+        if (this.adaptiveQuality && fbArea > 0) {
+          if (info.jpegBounds) {
+            this.adaptiveQuality.onJpegRects([info.jpegBounds], info.width, info.height);
+          }
+          if (info.damagedPixels > 0) {
+            this.adaptiveQuality.onFrameMotion(Math.min(1, info.damagedPixels / fbArea));
+          }
         }
         if (info.desktopSizeChanged && info.width > 0 && info.height > 0) {
           this.oninstruction?.('size', ['0', String(info.width), String(info.height)]);
@@ -638,12 +644,36 @@ export class DirectVncTunnel implements TunnelLike {
     }
 
     if (this.qualityPreset) {
-      this.adaptiveQuality = new AdaptiveVncQuality({
+      const aq = new AdaptiveVncQuality({
         basePreset: this.qualityPreset,
         onQualityChange: (q) => {
-          if (this.rfb === rfb && this.isConnected()) rfb.setEncodings(q);
+          if (this.rfb === rfb && this.isConnected()) {
+            rfb.setEncodings(q, undefined, aq.isLosslessMode);
+          }
+        },
+        onLosslessModeChange: (lossless) => {
+          if (this.rfb === rfb && this.isConnected()) {
+            rfb.setEncodings(lossless ? undefined : aq.currentQuality, undefined, lossless);
+          }
+        },
+        onLosslessSettle: (rect) => {
+          if (this.rfb === rfb && this.state === TunnelState.OPEN) {
+            const fbW = rfb.framebufferWidth;
+            const fbH = rfb.framebufferHeight;
+            const x0 = Math.max(0, Math.min(fbW, rect.x));
+            const y0 = Math.max(0, Math.min(fbH, rect.y));
+            const x1 = Math.max(0, Math.min(fbW, rect.x + rect.width));
+            const y1 = Math.max(0, Math.min(fbH, rect.y + rect.height));
+            const w = x1 - x0;
+            const h = y1 - y0;
+            if (w > 0 && h > 0) {
+              rfb.setEncodings(undefined, undefined, true);
+              rfb.requestUpdate(false, x0, y0, w, h);
+            }
+          }
         },
       });
+      this.adaptiveQuality = aq;
     }
 
     if (this.target.scheme === 'tcp') {
@@ -657,9 +687,15 @@ export class DirectVncTunnel implements TunnelLike {
     const aq = this.adaptiveQuality;
     const rfb = this.rfb;
     if (!aq || !rfb) return;
-    const fbArea = rfb.framebufferWidth * rfb.framebufferHeight;
+    const fbW = rfb.framebufferWidth;
+    const fbH = rfb.framebufferHeight;
+    const fbArea = fbW * fbH;
     if (fbArea <= 0) return;
     let changed = 0;
+    let jpegMinX = Infinity;
+    let jpegMinY = Infinity;
+    let jpegMaxX = -Infinity;
+    let jpegMaxY = -Infinity;
     for (const r of rects) {
       if (
         r.kind === 'raw' ||
@@ -669,7 +705,27 @@ export class DirectVncTunnel implements TunnelLike {
         r.kind === 'copy'
       ) {
         changed += r.width * r.height;
+        if ((r.kind === 'jpeg' || r.kind === 'bitmap') && r.width > 0 && r.height > 0) {
+          if (r.x < jpegMinX) jpegMinX = r.x;
+          if (r.y < jpegMinY) jpegMinY = r.y;
+          if (r.x + r.width > jpegMaxX) jpegMaxX = r.x + r.width;
+          if (r.y + r.height > jpegMaxY) jpegMaxY = r.y + r.height;
+        }
       }
+    }
+    if (Number.isFinite(jpegMinX) && jpegMaxX > jpegMinX && jpegMaxY > jpegMinY) {
+      aq.onJpegRects(
+        [
+          {
+            x: jpegMinX,
+            y: jpegMinY,
+            width: jpegMaxX - jpegMinX,
+            height: jpegMaxY - jpegMinY,
+          },
+        ],
+        fbW,
+        fbH,
+      );
     }
     if (changed > 0) {
       aq.onFrameMotion(Math.min(1, changed / fbArea));

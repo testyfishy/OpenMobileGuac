@@ -144,7 +144,14 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
       {
         id: 'picture',
         title: () => P().groups.picture,
-        items: ['fitMode', 'displayAlign', 'quality', 'smartDamageFollow', 'telemetryHud'],
+        items: [
+          'fitMode',
+          'displayAlign',
+          'quality',
+          'crispText',
+          'smartDamageFollow',
+          'telemetryHud',
+        ],
       },
       {
         id: 'remote-size',

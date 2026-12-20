@@ -2,6 +2,7 @@ import { FIT_MODES, type FitMode } from '../../session/viewport/Viewport.ts';
 import type { Quality } from '../../session/viewport/remoteSize.ts';
 import { ChromeButton } from './ChromeButton.tsx';
 import { sessionStrings } from './sessionStrings.ts';
+import { CRISP_TEXT_MODES, type CrispTextMode } from './settings.ts';
 import { Sheet } from './Sheet.tsx';
 
 export interface ViewMenuProps {
@@ -16,6 +17,8 @@ export interface ViewMenuProps {
   readonly onMatchDeviceSize: (on: boolean) => void;
   readonly telemetryHud?: boolean;
   readonly onTelemetryHud?: (on: boolean) => void;
+  readonly crispText?: CrispTextMode;
+  readonly onCrispText?: (mode: CrispTextMode) => void;
   readonly onClose: () => void;
   /** The three-finger double tap resets the zoom here (shows the tip); default true. */
   readonly zoomResetGesture?: boolean;
@@ -34,6 +37,8 @@ export function ViewMenu({
   onMatchDeviceSize,
   telemetryHud = false,
   onTelemetryHud,
+  crispText = 'crisp',
+  onCrispText,
   onClose,
   zoomResetGesture = true,
 }: ViewMenuProps) {
@@ -101,6 +106,29 @@ export function ViewMenu({
         </ChromeButton>
       </div>
       {zoomResetGesture && <p className="omg-muted">{t.tip}</p>}
+      {onCrispText && (
+        <div className="omg-mode-card omg-mode-card--sharpness">
+          <span className="omg-choice__label omg-mode-card__title">{t.crispText}</span>
+          <div
+            className="omg-segmented omg-segmented--triple"
+            role="radiogroup"
+            aria-label={t.crispText}
+          >
+            {CRISP_TEXT_MODES.map((m) => (
+              <ChromeButton
+                key={m}
+                role="radio"
+                aria-checked={m === crispText}
+                className={m === crispText ? 'omg-seg omg-seg--on' : 'omg-seg'}
+                onClick={() => onCrispText(m)}
+              >
+                {t.crispTextModes[m]}
+              </ChromeButton>
+            ))}
+          </div>
+          <p className="omg-muted omg-mode-card__hint">{t.crispTextHint}</p>
+        </div>
+      )}
       <ChromeButton
         role="switch"
         aria-checked={matchDeviceSize}

@@ -280,12 +280,12 @@ describe('v2.4.0 2-row deck key-set switcher & SessionScreen.css layout rules', 
     );
   });
 
-  it('applies Tier 2 iPhone Duo inner-landscape +26 pt expansion with pixel-locked rail variable and zero corner clip', () => {
+  it('applies Tier 2 iPhone Duo inner-landscape +19 pt expansion with -3px rail clearance and zero corner clip', () => {
     expect(css).toMatch(
-      /\.omg-session\[data-duo-posture='inner-landscape'\]\[data-duo-rail='right'\]\s*\{[^}]*--omg-duo-rail-w:\s*max\(58px,\s*calc\(env\(safe-area-inset-right,\s*0px\)\s*-\s*10px\)\);/,
+      /\.omg-session\[data-duo-posture='inner-landscape'\]\[data-duo-rail='right'\]\s*\{[^}]*--omg-duo-rail-w:\s*max\(58px,\s*calc\(env\(safe-area-inset-right,\s*0px\)\s*-\s*3px\)\);/,
     );
     expect(css).toMatch(
-      /\.omg-session\[data-duo-posture='inner-landscape'\]\[data-duo-rail='left'\]\s*\{[^}]*--omg-duo-rail-w:\s*max\(58px,\s*calc\(env\(safe-area-inset-left,\s*0px\)\s*-\s*10px\)\);/,
+      /\.omg-session\[data-duo-posture='inner-landscape'\]\[data-duo-rail='left'\]\s*\{[^}]*--omg-duo-rail-w:\s*max\(58px,\s*calc\(env\(safe-area-inset-left,\s*0px\)\s*-\s*3px\)\);/,
     );
     expect(css).toMatch(/\.omg-duo-rail--right\s*\{[^}]*width:\s*var\(--omg-duo-rail-w/);
     expect(css).toMatch(/\.omg-duo-rail--left\s*\{[^}]*width:\s*var\(--omg-duo-rail-w/);
@@ -309,7 +309,7 @@ describe('v2.4.0 2-row deck key-set switcher & SessionScreen.css layout rules', 
     });
     const after = createViewport({
       remote: { width: 1920, height: 1080 },
-      screen: { width: 951 - (79 - 10), height: 669 },
+      screen: { width: 951 - (79 - 3), height: 669 },
       insets: { top: 0, right: 0, bottom: 128 + 6, left: 0 },
       alignY: 'bottom',
       mode: 'fit-screen',
@@ -317,8 +317,9 @@ describe('v2.4.0 2-row deck key-set switcher & SessionScreen.css layout rules', 
     const beforeW = before.remote.width * scaleOf(before);
     const afterW = after.remote.width * scaleOf(after);
     const areaGainPct = ((afterW * afterW) / (beforeW * beforeW) - 1) * 100;
-    expect(afterW - beforeW).toBeCloseTo(26, 4);
-    expect(areaGainPct).toBeGreaterThan(5.8);
+    expect(afterW - beforeW).toBeGreaterThanOrEqual(19);
+    expect(afterW - beforeW).toBeCloseTo(19, 4);
+    expect(areaGainPct).toBeGreaterThan(4.4);
     // Top-left corner sits >31 pt below the curved top glass bezel with zero corner clipping.
     expect(after.offsetY).toBeGreaterThan(31);
   });

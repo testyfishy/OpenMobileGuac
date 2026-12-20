@@ -11,6 +11,24 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-19
+
+### Added (Crisp Text at Full Speed — Guacamole & Direct VNC)
+
+- **Native-Resolution WebGL Catmull-Rom Bicubic + AMD FidelityFX CAS Renderer (`CrispDisplayRenderer.ts`):**
+  - Renders the final remote desktop quad directly at the display's exact 1:1 physical pixel grid (e.g. `3×` OLED on iPhone Duo, `2×` Retina on iPad Air 13") using a 5-tap Catmull-Rom bicubic resampler + contrast-adaptive sharpening (CAS) shader on the GPU (`< 0.2 ms` per frame, zero added bandwidth, works for **both Apache Guacamole and Direct Native VNC**).
+  - Eliminates WebKit's soft fractional CSS bilinear blur without ringing halos, stays phase-locked at 120 Hz during pinch-zoom/pan, preserves `captureDisplayCanvas()` for iOS PiP / 3× Loupe / thumbnails, and includes a **View › Text sharpness** toggle (`Off` | `Subtle` | `Crisp`, default `Crisp`).
+- **Seamless Direct VNC Lossless Text Settle (`adaptiveQuality.ts`, `RfbProtocol.ts`, `DirectVncTunnel.ts`):**
+  - Raises `fast`/`auto` TightJPEG motion quality to `Q=7` (idle `Q=9` 4:4:4) to prevent blocky motion artifacts, then `160 ms` after scrolling stops (within visual saccadic suppression) switches `SetEncodings` to lossless `Tight`/`ZRLE` (omitting `-32..-23`) and refreshes only the tight JPEG-touched bounding box in `< 2 ms` — with automatic loop-cap fallback (`losslessUnsupported` after 2 attempts) for servers that ignore JPEG omission and strict `DesktopSize` shrink bounds clamping.
+
+### Fixed (iPhone Duo Split-View Modals & Right-Rail Pill Clearance)
+
+- **Fixed Clipped Dialogs & Sheets on Split-View Screens (`Dialog.tsx`, `Sheet.tsx`, `LockGate.tsx`, `index.css`):**
+  - Portaled `<Dialog />` and `<Sheet />` to `document.body` (with `portal={false}` preserved inside `LockGate`'s `z-index: 2000` overlay, `.dialog-backdrop` raised to `z-index: 1100`, and `[aria-modal="true"]` hardware-key leak protection) so `DirectVncDialog` and all other modals render centered across the full iPhone Duo / iPad screen instead of clipping inside the left split-view sidebar.
+  - Slightly widened `.shell-wide .pane-list` and tightened header icon spacing so `"Servers"` never truncates to `"Serv..."`.
+- **iPhone Duo Right-Rail Clearance (`SessionScreen.css`):**
+  - Adjusted inner-landscape `--omg-duo-rail-w` trim from `-10px` to **`-3px`** so Apple's top-right clock / battery / Live Activity pill has `~12.5 pt` of pure `#000000` clearance with zero hairline overlap while keeping `+19 pt` of horizontal desktop expansion.
+
 ## [2.4.0] - 2026-12-19
 
 ### Added (VNC Engine v2.4 — A/B Proven Speedups)
@@ -410,6 +428,7 @@ First public version.
   planned, but release signing has not run yet, so none is attached to the release.)
 - iOS builds uploaded to TestFlight from `main` by the public workflow.
 
+[2.5.0]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v2.5.0
 [2.4.0]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v2.4.0
 [2.3.0]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v2.3.0
 [2.2.1]: https://github.com/testyfishy/OpenMobileGuac/releases/tag/v2.2.1

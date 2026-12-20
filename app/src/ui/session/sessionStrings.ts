@@ -676,6 +676,13 @@ export const sessionStringsEn = {
     modeQualityHint: 'Full Retina resolution with sharpest text & colour.',
     telemetryHud: 'Live latency & FPS HUD',
     telemetryHudHint: 'Show a compact live RTT and frame-rate readout during the session',
+    crispText: 'Text sharpness',
+    crispTextHint: 'GPU Contrast-Adaptive Sharpening on high-DPI displays. Zero latency cost.',
+    crispTextModes: {
+      off: 'Off',
+      subtle: 'Subtle',
+      crisp: 'Crisp',
+    },
   },
 
   input: {

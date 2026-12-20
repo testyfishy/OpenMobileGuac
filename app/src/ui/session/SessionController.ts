@@ -10,6 +10,7 @@
 
 import { PipFeed, pipAvailable, pipWanted } from './pipFeed.ts';
 import { withOpaquePrimaryCanvas } from './opaqueCanvas.ts';
+import { CrispDisplayRenderer, parseCssColorToRgb } from './CrispDisplayRenderer.ts';
 import { getV2Flags } from '../../core/v2Flags.ts';
 import Guacamole from '../../vendor/guacamole-common-js';
 import { resumeNeedsReconnect } from '../sessions/backgroundPolicy.ts';
@@ -177,6 +178,8 @@ export interface SessionElements {
   readonly loupe?: HTMLCanvasElement | null;
   /** Optional zero-ghosting visual tap contact ring for devices without a haptic motor (iPad). */
   readonly tapRing?: HTMLElement | null;
+  /** Optional Opt-12 native-resolution WebGL crisp text display canvas. */
+  readonly crispCanvas?: HTMLCanvasElement | null;
 }
 
 export interface SessionSnapshot {
@@ -544,6 +547,11 @@ export class SessionController {
   private displayAdapter: SafeDisplayAdapter | null = null;
   private offscreenOverlayCanvas: HTMLCanvasElement | null = null;
   private lastOffscreenSnapshotUrl: string | null = null;
+  private crispRenderer: CrispDisplayRenderer | null = null;
+  private crispActive = false;
+  private crispUnsupported = false;
+  private crispTextureDirty = false;
+  private crispFrame: number | null = null;
   private pendingSyncAck: (() => void) | null = null;
   private syncAckTimer: ReturnType<typeof setTimeout> | null = null;
   private orientationTimer: ReturnType<typeof setTimeout> | null = null;
@@ -728,6 +736,9 @@ export class SessionController {
     this.cursorLastLarge = '';
     this.cursorLastVisibility = '';
     els.field.value = this.baseline;
+    els.displayHost.style.opacity = '';
+    this.crispUnsupported = false;
+    if (this.wantsCrisp()) this.ensureCrispRenderer();
     this.listen();
     this.audio.listen();
     this.measure();
@@ -742,6 +753,7 @@ export class SessionController {
     this.teardownClient(true);
     this.log('info', 'Session closed');
     this.clearTimers();
+    this.disposeCrisp();
     this.audio.unlisten();
     for (const c of this.cleanups.splice(0)) c();
     for (const c of this.surfaceCleanups.splice(0)) c();
@@ -783,6 +795,8 @@ export class SessionController {
       this.tunnel.releaseOffscreenCanvas();
     }
     this.removeOffscreenOverlay();
+    // Opt-12: release WebGL crisp renderer VRAM & restore displayHost visibility cleanly.
+    this.disposeCrisp();
     if (this.els?.displayHost) releaseCanvasElements(this.els.displayHost);
     this.hibernated = true;
     this.publish();
@@ -794,19 +808,33 @@ export class SessionController {
     if (!this.hibernated) return;
     this.hibernated = false;
     if (!this.disposed && this.machine.phase.kind === 'connected') {
-      if (
-        this.tunnel instanceof DirectVncTunnel &&
-        this.client &&
-        this.mountOffscreenOverlay(this.tunnel, this.client.getDisplay())
-      ) {
-        this.tunnel.requestFullRefresh();
-        this.frozenSnapshotUrl = null;
-        this.publish();
-        return;
+      if (this.tunnel instanceof DirectVncTunnel && this.client) {
+        const display = this.client.getDisplay();
+        if (this.mountOffscreenOverlay(this.tunnel, display)) {
+          this.tunnel.requestFullRefresh();
+          this.frozenSnapshotUrl = null;
+          this.publish();
+          return;
+        }
+        if (this.wantsCrisp() && this.ensureCrispRenderer()?.isSupported()) {
+          const fallbackCanvas = display.getDefaultLayer().getCanvas();
+          const fbW = display.getWidth();
+          const fbH = display.getHeight();
+          if (fbW > 0 && fbH > 0) {
+            fallbackCanvas.width = fbW;
+            fallbackCanvas.height = fbH;
+          }
+          this.crispTextureDirty = true;
+          this.tunnel.requestFullRefresh();
+          this.publish();
+          return;
+        }
       }
+      if (this.wantsCrisp()) this.ensureCrispRenderer();
       this.quietUntil = Date.now() + QUIET_RECONNECT_MS;
       this.reconnect('Restoring live canvas after hibernation');
     } else {
+      if (this.wantsCrisp()) this.ensureCrispRenderer();
       this.frozenSnapshotUrl = null;
       this.publish();
     }
@@ -871,6 +899,8 @@ export class SessionController {
       this.setGesturePacing(false);
       if (this.renderFrame !== null) cancelAnimationFrame(this.renderFrame);
       this.renderFrame = null;
+      if (this.crispFrame !== null) cancelAnimationFrame(this.crispFrame);
+      this.crispFrame = null;
       this.renderViewportDirty = false;
       this.renderCursorDirty = false;
       this.renderLoupeDirty = false;
@@ -895,6 +925,15 @@ export class SessionController {
       this.stable = null;
       this.rootStable = null;
       this.measure();
+      if (this.wantsCrisp()) {
+        this.crispRenderer?.setClearColor(this.readStageClearColor());
+        this.crispTextureDirty = true;
+        if (this.measured.width > 0 && this.measured.height > 0) {
+          this.renderCrispNow(true);
+        } else {
+          this.scheduleCrispRender();
+        }
+      }
       // Some WebViews settle the size of a re-shown element a frame later.
       requestAnimationFrame(() => this.measure());
       this.lastThumbAt = Date.now();
@@ -1375,6 +1414,9 @@ export class SessionController {
       tunnel.attachOffscreenCanvas(null);
     }
     this.removeOffscreenOverlay();
+    this.deactivateCrisp();
+    this.crispRenderer?.invalidateTexture();
+    this.crispTextureDirty = false;
     this.displayAdapter?.dispose();
     this.displayAdapter = new SafeDisplayAdapter(display as unknown as DisplayLike, {
       earlySyncPipeline: true,
@@ -1402,6 +1444,10 @@ export class SessionController {
           }
         }
         if (this.loupeVisible) this.scheduleFrameCommit(false, false, true);
+        if (this.wantsCrisp()) {
+          this.crispTextureDirty = true;
+          this.scheduleCrispRender();
+        }
         if (
           dirty ||
           (this.settings.predictiveEcho && this.echo.text !== this.lastPublishedEchoText)
@@ -1567,6 +1613,9 @@ export class SessionController {
       tunnel.attachOffscreenCanvas(null);
     }
     this.removeOffscreenOverlay();
+    this.deactivateCrisp();
+    this.crispRenderer?.invalidateTexture();
+    this.crispTextureDirty = false;
     this.displayAdapter?.dispose();
     this.displayAdapter = null;
     this.clearSyncAckTimer();
@@ -1758,6 +1807,7 @@ export class SessionController {
     if (
       !getV2Flags().offscreenWorkerCanvas ||
       this.settings.pictureInPicture ||
+      (this.settings.crispText !== 'off' && this.ensureCrispRenderer()?.isSupported()) ||
       typeof HTMLCanvasElement === 'undefined' ||
       typeof HTMLCanvasElement.prototype.transferControlToOffscreen !== 'function'
     ) {
@@ -2157,6 +2207,8 @@ export class SessionController {
     this.flingFrame = null;
     if (this.renderFrame !== null) cancelAnimationFrame(this.renderFrame);
     this.renderFrame = null;
+    if (this.crispFrame !== null) cancelAnimationFrame(this.crispFrame);
+    this.crispFrame = null;
     this.renderViewportDirty = false;
     this.renderCursorDirty = false;
     this.renderLoupeDirty = false;
@@ -2217,6 +2269,42 @@ export class SessionController {
       this.syncMicrophone();
     }
     if (prev.pictureInPicture !== next.pictureInPicture) this.syncPip();
+    if (prev.crispText !== next.crispText) {
+      if (next.crispText === 'off') {
+        this.disposeCrisp();
+        if (
+          this.tunnel instanceof DirectVncTunnel &&
+          !this.tunnel.isOffscreenActive() &&
+          this.client &&
+          this.machine.phase.kind === 'connected' &&
+          this.mountOffscreenOverlay(this.tunnel, this.client.getDisplay())
+        ) {
+          this.tunnel.requestFullRefresh();
+        }
+      } else if (
+        prev.crispText === 'off' &&
+        this.tunnel instanceof DirectVncTunnel &&
+        this.tunnel.isOffscreenActive() &&
+        this.client &&
+        this.ensureCrispRenderer()?.isSupported()
+      ) {
+        const display = this.client.getDisplay();
+        this.tunnel.releaseOffscreenCanvas();
+        this.removeOffscreenOverlay();
+        const fallbackCanvas = display.getDefaultLayer().getCanvas();
+        const fbW = display.getWidth();
+        const fbH = display.getHeight();
+        if (fbW > 0 && fbH > 0) {
+          fallbackCanvas.width = fbW;
+          fallbackCanvas.height = fbH;
+        }
+        this.crispTextureDirty = true;
+        this.tunnel.requestFullRefresh();
+      } else {
+        this.crispTextureDirty = true;
+        this.renderCrispNow(true);
+      }
+    }
     this.publish();
   }
 
@@ -2415,7 +2503,7 @@ export class SessionController {
 
     if (els) {
       if (vpDirty) {
-        els.displayHost.style.transform = toCssTransform(this.viewport);
+        this.applyViewport();
       }
       if (curDirty || vpDirty) {
         this.updateCursorNow();
@@ -2424,6 +2512,179 @@ export class SessionController {
         this.renderLoupeNow();
       }
     }
+  }
+
+  /** Applies the current viewport transform to `displayHost` and synchronously updates WebGL crisp quad. */
+  private applyViewport(): void {
+    const els = this.els;
+    if (!els) return;
+    els.displayHost.style.transform = toCssTransform(this.viewport);
+    if (this.crispActive) {
+      this.renderCrispNow(true);
+    } else if (this.wantsCrisp() && this.crispTextureDirty) {
+      this.scheduleCrispRender();
+    }
+  }
+
+  private wantsCrisp(): boolean {
+    return (
+      this.settings.crispText !== 'off' &&
+      !this.crispUnsupported &&
+      !this.disposed &&
+      !this.hibernated &&
+      this.els?.crispCanvas != null
+    );
+  }
+
+  private readStageClearColor(): readonly [number, number, number] {
+    const target = this.els?.stage.parentElement ?? this.els?.stage;
+    if (!target || typeof getComputedStyle !== 'function') {
+      return parseCssColorToRgb(null);
+    }
+    try {
+      return parseCssColorToRgb(getComputedStyle(target).backgroundColor);
+    } catch {
+      return parseCssColorToRgb(null);
+    }
+  }
+
+  private ensureCrispRenderer(): CrispDisplayRenderer | null {
+    if (!this.wantsCrisp()) return null;
+    const canvas = this.els?.crispCanvas;
+    if (!canvas) return null;
+    if (this.crispRenderer) {
+      if (this.crispRenderer.isSupported()) return this.crispRenderer;
+      if (this.crispRenderer.isContextLost()) return null;
+      this.crispRenderer.dispose();
+      this.crispRenderer = null;
+    }
+    const renderer = new CrispDisplayRenderer(canvas, {
+      clearColor: this.readStageClearColor(),
+      onFallback: () => this.deactivateCrisp(),
+      onRestored: () => {
+        this.crispTextureDirty = true;
+        this.syncCrispSize();
+        this.scheduleCrispRender();
+      },
+    });
+    if (!renderer.isSupported()) {
+      renderer.dispose();
+      this.crispUnsupported = true;
+      this.deactivateCrisp();
+      return null;
+    }
+    this.crispRenderer = renderer;
+    this.syncCrispSize();
+    return renderer;
+  }
+
+  private syncCrispSize(): void {
+    const renderer = this.crispRenderer;
+    if (!renderer || !renderer.isSupported()) return;
+    const w = this.measured.width || this.viewport.screen.width;
+    const h = this.measured.height || this.viewport.screen.height;
+    if (w > 0 && h > 0) {
+      renderer.resize(w, h, devicePixelRatio());
+    }
+  }
+
+  private deactivateCrisp(): void {
+    this.crispActive = false;
+    if (this.crispFrame !== null) {
+      cancelAnimationFrame(this.crispFrame);
+      this.crispFrame = null;
+    }
+    if (this.els?.crispCanvas) {
+      this.els.crispCanvas.dataset['active'] = 'false';
+    }
+    if (this.els?.displayHost) {
+      this.els.displayHost.style.opacity = '';
+    }
+  }
+
+  private disposeCrisp(): void {
+    this.deactivateCrisp();
+    this.crispTextureDirty = false;
+    this.crispRenderer?.dispose();
+    this.crispRenderer = null;
+  }
+
+  private scheduleCrispRender(): void {
+    if (!this.wantsCrisp() || !this.active || this.crispFrame !== null) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.renderCrispNow(true);
+      return;
+    }
+    this.crispFrame = requestAnimationFrame(() => {
+      this.crispFrame = null;
+      this.renderCrispNow(true);
+    });
+  }
+
+  private renderCrispNow(uploadIfDirty = true): boolean {
+    if (this.crispFrame !== null && (uploadIfDirty || !this.crispTextureDirty)) {
+      cancelAnimationFrame(this.crispFrame);
+      this.crispFrame = null;
+    }
+    if (
+      !this.wantsCrisp() ||
+      !this.active ||
+      !this.client ||
+      this.viewport.remote.width <= 0 ||
+      this.viewport.remote.height <= 0
+    ) {
+      if (this.crispActive) this.deactivateCrisp();
+      return false;
+    }
+    if (this.tunnel instanceof DirectVncTunnel && this.tunnel.isOffscreenActive()) {
+      if (this.crispActive) this.deactivateCrisp();
+      return false;
+    }
+    const renderer = this.ensureCrispRenderer();
+    if (!renderer) {
+      this.deactivateCrisp();
+      return false;
+    }
+    this.syncCrispSize();
+    if (uploadIfDirty && (this.crispTextureDirty || !renderer.hasUploadedTexture())) {
+      const captured = captureDisplayCanvas(this.client.getDisplay() as unknown as DisplayLike);
+      if (!captured) {
+        if (this.crispActive) this.deactivateCrisp();
+        return false;
+      }
+      let uploaded: boolean;
+      try {
+        uploaded = renderer.uploadSource(captured.canvas);
+      } finally {
+        if (captured.disposable) {
+          captured.canvas.width = 0;
+          captured.canvas.height = 0;
+        }
+      }
+      if (!uploaded) {
+        if (this.crispActive) this.deactivateCrisp();
+        return false;
+      }
+      this.crispTextureDirty = false;
+    }
+    // Ensure compositor GraphicsLayer is visible before drawing so iOS WKWebView never presents a blank first frame.
+    if (this.els?.crispCanvas) this.els.crispCanvas.dataset['active'] = 'true';
+    const ok = renderer.render({
+      translateX: this.viewport.offsetX,
+      translateY: this.viewport.offsetY,
+      scale: scaleOf(this.viewport),
+      remoteWidth: this.viewport.remote.width,
+      remoteHeight: this.viewport.remote.height,
+      mode: this.settings.crispText,
+      settled: !isFlinging(this.viewport),
+    });
+    if (ok) {
+      this.crispActive = true;
+      if (this.els?.displayHost) this.els.displayHost.style.opacity = '0';
+      return true;
+    }
+    this.deactivateCrisp();
+    return false;
   }
 
   private readInsets(): Insets {
@@ -2456,6 +2717,7 @@ export class SessionController {
       this.surfaceRect = { left: sr.left, top: sr.top, width: sr.width, height: sr.height };
     }
     this.measured = { width: rect.width, height: rect.height };
+    this.crispRenderer?.setClearColor(this.readStageClearColor());
     // Split layout: the stage is only the upper part of the session; the keyboard is
     // measured against the whole session (the chrome root covers it).
     const split = this.surface !== null;
@@ -2537,6 +2799,7 @@ export class SessionController {
       this.scheduleMatchSize();
     }
     if (!screenChanged && !insetsChanged && !kbChanged) {
+      if (this.crispActive) this.renderCrispNow(true);
       this.publish();
       return;
     }
@@ -2692,7 +2955,7 @@ export class SessionController {
       this.flingLast = now;
       this.viewport = stepFling(this.viewport, dt);
       if (this.els) {
-        this.els.displayHost.style.transform = toCssTransform(this.viewport);
+        this.applyViewport();
         this.updateCursorNow();
       }
       if (isFlinging(this.viewport)) {
@@ -3359,9 +3622,12 @@ export class SessionController {
     this.publish();
   }
 
-  /** A session menu or prompt (`role="dialog"`) is open in the chrome. */
+  /** A session menu, prompt (`role="dialog"`), or portaled `aria-modal` dialog is open. */
   private dialogOpen(): boolean {
-    return (this.els?.chromeRoot.querySelector('[role="dialog"]') ?? null) !== null;
+    return (
+      (this.els?.chromeRoot.querySelector('[role="dialog"]') ?? null) !== null ||
+      document.querySelector('[aria-modal="true"]') !== null
+    );
   }
 
   /**
@@ -3839,8 +4105,13 @@ export class SessionController {
         return; // typing into or operating the chrome (buttons, text input bar)
       }
       if (!fieldFocused && isEditable(active)) return;
-      // A menu (dialog) is open: its own keys (Escape) must not reach the remote.
-      if (els.chromeRoot.querySelector('[role="dialog"]')) return;
+      // A menu (dialog) or portaled modal dialog is open: its own keys (Escape) must not reach the remote.
+      if (
+        els.chromeRoot.querySelector('[role="dialog"]') ||
+        document.querySelector('[aria-modal="true"]')
+      ) {
+        return;
+      }
       if (
         e.keyCode !== 229 &&
         e.key !== 'Unidentified' &&

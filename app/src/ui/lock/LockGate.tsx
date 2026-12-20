@@ -184,6 +184,7 @@ export function LockGate() {
         <Dialog
           title={strings.lock.resetTitle}
           tone="danger"
+          portal={false}
           onCancel={() => setConfirmReset(false)}
           actions={
             <>

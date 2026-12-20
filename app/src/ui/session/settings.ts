@@ -223,7 +223,12 @@ export interface SessionSettings {
   precisionLoupe?: boolean;
   /** v2.1: Show a compact live RTT / FPS / link health telemetry HUD overlay. */
   telemetryHud?: boolean;
+  /** Opt-12: Native-resolution WebGL Catmull-Rom + AMD FidelityFX CAS crisp text sharpening. */
+  crispText?: CrispTextMode;
 }
+
+export type CrispTextMode = 'off' | 'subtle' | 'crisp';
+export const CRISP_TEXT_MODES: readonly CrispTextMode[] = ['off', 'subtle', 'crisp'];
 
 export type TapDismissMode = 'off' | 'hide-click' | 'hide-only';
 export const TAP_DISMISS_MODES: readonly TapDismissMode[] = ['off', 'hide-click', 'hide-only'];
@@ -315,6 +320,7 @@ export const DEFAULT_SESSION_SETTINGS: ResolvedSessionSettings = {
   ibeamTypePill: true,
   precisionLoupe: false,
   telemetryHud: false,
+  crispText: 'crisp',
 };
 
 export const MIN_POINTER_SPEED = 0.25;
@@ -468,6 +474,7 @@ export function normalizeSessionSettings(
     ibeamTypePill: bool(raw['ibeamTypePill'], d.ibeamTypePill),
     precisionLoupe: bool(raw['precisionLoupe'], d.precisionLoupe),
     telemetryHud: bool(raw['telemetryHud'], d.telemetryHud),
+    crispText: oneOf(raw['crispText'], CRISP_TEXT_MODES, d.crispText),
   };
 }
 
@@ -538,6 +545,7 @@ export const INPUT_SETTING_KEYS = [
   'ibeamTypePill',
   'precisionLoupe',
   'telemetryHud',
+  'crispText',
 ] as const satisfies readonly (keyof SessionSettings)[];
 
 /**
