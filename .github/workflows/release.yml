@@ -1,0 +1,249 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and publish (e.g. v2.3.0)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build signed Android release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Read-only: this job runs repository code (npm, Capacitor, Gradle).
+    # Publishing to GitHub Releases happens in the separate `publish` job below,
+    # which runs no repository code.
+    permissions:
+      contents: read
+    env:
+      TARGET_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      HAS_RELEASE_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEY_PASSWORD != '' }}
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Validate release tag and signing secrets
+        working-directory: .
+        run: |
+          set -euo pipefail
+          if [[ ! "$TARGET_TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag must match vMAJOR.MINOR.PATCH (got '$TARGET_TAG')."
+            exit 1
+          fi
+          if [[ "$HAS_RELEASE_KEYSTORE" != "true" ]]; then
+            echo "::error::Android release keystore secrets are not configured."
+            exit 1
+          fi
+          MAJOR="${BASH_REMATCH[1]}"
+          MINOR="${BASH_REMATCH[2]}"
+          PATCH="${BASH_REMATCH[3]}"
+          PRERELEASE_SUFFIX="${BASH_REMATCH[4]:-}"
+          VERSION="${TARGET_TAG#v}"
+          VERSION_CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+          IS_PRERELEASE="false"
+          if [[ -n "$PRERELEASE_SUFFIX" ]]; then
+            IS_PRERELEASE="true"
+          fi
+          {
+            echo "TAG=$TARGET_TAG"
+            echo "VERSION=$VERSION"
+            echo "ANDROID_VERSION_CODE=$VERSION_CODE"
+            echo "IS_PRERELEASE=$IS_PRERELEASE"
+          } >> "$GITHUB_ENV"
+          echo "Building signed Android release for $TARGET_TAG (versionName=$VERSION, versionCode=$VERSION_CODE, prerelease=$IS_PRERELEASE)"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Web build and Capacitor sync
+        run: |
+          npm ci
+          npm run build
+          npx cap sync android
+
+      - name: Assemble signed release APK & AAB
+        working-directory: app/android
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
+          ./gradlew --no-daemon assembleRelease bundleRelease
+          rm -f "$ANDROID_KEYSTORE_PATH"
+
+      - name: Remove keystore on failure
+        if: always()
+        working-directory: .
+        run: rm -f "$RUNNER_TEMP/release.keystore"
+
+      - name: Verify APK signature, package assets, and generate release notes
+        working-directory: .
+        run: |
+          set -euo pipefail
+          apk_src="app/android/app/build/outputs/apk/release/app-release.apk"
+          aab_src="app/android/app/build/outputs/bundle/release/app-release.aab"
+          test -f "$apk_src"
+          test -f "$aab_src"
+
+          apksigner_bin="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$apksigner_bin" ]]; then
+            "$apksigner_bin" verify --print-certs "$apk_src"
+          else
+            echo "::error::apksigner not found; refusing to publish unverified APK."
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/bundle"
+          apk_name="OpenMobileGuac-${VERSION}.apk"
+          aab_name="OpenMobileGuac-${VERSION}.aab"
+          cp "$apk_src" "$RUNNER_TEMP/release/$apk_name"
+          cp "$aab_src" "$RUNNER_TEMP/bundle/$aab_name"
+
+          (cd "$RUNNER_TEMP/release" && sha256sum "$apk_name" > SHA256SUMS.txt)
+          SHA256="$(awk '{print $1}' "$RUNNER_TEMP/release/SHA256SUMS.txt")"
+
+          cat > "$RUNNER_TEMP/release/meta.env" <<EOF
+          TAG=${TAG}
+          VERSION=${VERSION}
+          IS_PRERELEASE=${IS_PRERELEASE}
+          EOF
+
+          python3 - "$VERSION" "$TAG" "$ANDROID_VERSION_CODE" "$SHA256" "$apk_name" "$RUNNER_TEMP/release/release-notes.md" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          version, tag, version_code, sha256, apk_name, out_path = sys.argv[1:7]
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+
+          header_re = re.compile(rf"^## \[{re.escape(version)}\].*$", re.MULTILINE)
+          m = header_re.search(changelog)
+          section_body = ""
+          if m:
+              start = m.end()
+              next_m = re.search(r"^## \[", changelog[start:], re.MULTILINE)
+              end = start + next_m.start() if next_m else len(changelog)
+              section_body = changelog[start:end].strip()
+
+          notes = [
+              f"**Open Mobile Guac (OMG) {version}** — free, open-source iOS and Android client for **Apache Guacamole** and **Direct Native VNC (RFB 3.8)**.",
+              "",
+              "## Get it",
+              "",
+              f"- **Android:** download `{apk_name}` below (signed release APK, `versionCode {version_code}`).",
+              f"  - SHA-256: `{sha256}`",
+              f"- **iPhone and iPad:** available via TestFlight (App Store listing in preparation). To build it yourself, see [docs/BUILDING.md](https://github.com/testyfishy/OpenMobileGuac/blob/{tag}/docs/BUILDING.md).",
+              "",
+          ]
+          if section_body:
+              notes.extend([f"## What's new in {version}", "", section_body, ""])
+          notes.extend([
+              "---",
+              f"Full changelog: [CHANGELOG.md](https://github.com/testyfishy/OpenMobileGuac/blob/{tag}/CHANGELOG.md)",
+          ])
+          Path(out_path).write_text("\n".join(notes) + "\n", encoding="utf-8")
+          PY
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OpenMobileGuac-release-bundle
+          path: ${{ runner.temp }}/bundle
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Parse meta.env safely without executing arbitrary shell code
+          TAG="$(grep '^TAG=' "$RUNNER_TEMP/release/meta.env" | head -n 1 | cut -d= -f2-)"
+          VERSION="$(grep '^VERSION=' "$RUNNER_TEMP/release/meta.env" | head -n 1 | cut -d= -f2-)"
+          IS_PRERELEASE="$(grep '^IS_PRERELEASE=' "$RUNNER_TEMP/release/meta.env" | head -n 1 | cut -d= -f2-)"
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid TAG in release metadata: '$TAG'"
+            exit 1
+          fi
+          if [[ "$VERSION" != "${TAG#v}" ]]; then
+            echo "::error::VERSION mismatch in release metadata"
+            exit 1
+          fi
+
+          apk="$RUNNER_TEMP/release/OpenMobileGuac-${VERSION}.apk"
+          sums="$RUNNER_TEMP/release/SHA256SUMS.txt"
+          notes="$RUNNER_TEMP/release/release-notes.md"
+          test -f "$apk"
+          test -f "$sums"
+          test -f "$notes"
+
+          title="Open Mobile Guac ${VERSION}"
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            flags=(--prerelease)
+          else
+            flags=(--prerelease=false --latest)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$title" --notes-file "$notes" "${flags[@]}"
+            gh release upload "$TAG" "$apk" "$sums" --clobber
+          else
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes" --prerelease "$apk" "$sums"
+            else
+              gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes" --latest "$apk" "$sums"
+            fi
+          fi

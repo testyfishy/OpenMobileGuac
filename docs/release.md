@@ -7,7 +7,8 @@ SDK. To build on your own machine or with your own accounts, see
 | Workflow | Runner | What it does |
 |---|---|---|
 | `ci.yml` (CI) | ubuntu-latest, Node 22 | `npm ci` + `npm run check` in `app/` on pushes to `main` and on every PR. |
-| `android.yml` (Android) | ubuntu-latest, JDK 21, preinstalled Android SDK | Web build, `npx cap sync android`, `./gradlew assembleDebug`. Uploads the APK as a run artifact. On pushes to `main` it also updates the rolling `nightly` prerelease. |
+| `android.yml` (Android) | ubuntu-latest, JDK 21, preinstalled Android SDK | Web build, `npx cap sync android`, `./gradlew assembleDebug` (plus signed `assembleRelease bundleRelease` when keystore secrets exist). On pushes to `main` it updates the rolling `nightly` prerelease. |
+| `release.yml` (Release) | ubuntu-latest, JDK 21, preinstalled Android SDK | Triggered on `v*` tag pushes (or manual dispatch). Builds & verifies the signed Android release APK (`OpenMobileGuac-<version>.apk`) and AAB, computes SHA-256, extracts notes from `CHANGELOG.md`, and publishes the GitHub Release. |
 | `ios.yml` (iOS) | `xcode-27` image by default (Xcode 27.1); `macos-26` / `macos-26-intel` (Xcode 26.x) selectable | Web build, `npx cap sync ios`, unsigned Simulator build. On pushes to `main` (or a manual run on `main`) **and** when the signing secrets exist, it archives, signs and uploads to TestFlight. A manual run on another branch only builds. |
 
 The Android and iOS workflows skip pushes/PRs that only change Markdown files (macOS
@@ -17,12 +18,12 @@ runners can queue for a long time); run them by hand from the Actions tab if nee
 > is written but has not run end-to-end yet, usually because it needs the owner's Apple
 > account.
 
-- Verified: CI check, Android debug APK build and nightly publishing, iOS Simulator build,
+- Verified: CI check, Android debug APK build and nightly publishing, Android signed release
+  APK/AAB build and tag-triggered GitHub Release publishing (`release.yml`), iOS Simulator build,
   and the TestFlight path (unsigned archive, cloud signing with an Admin API key, upload).
-  The signed upload has been seen passing in CI on pushes to `main` since 2026-11-20.
-- **Unverified:** Android release signing (the step is skipped: no release keystore secret
-  is set), and on-device behaviour (see `docs/checklists/phase0.md`; no checklist results
-  are recorded in this repository yet).
+  The signed iOS upload has been seen passing in CI on pushes to `main` since 2026-11-20.
+- **Unverified:** Full on-device checklist sign-off (see `docs/checklists/phase0.md`; no
+  checklist results are recorded in this repository yet).
 
 ---
 
@@ -96,8 +97,10 @@ artifact, but only on non-PR runs and only when these secrets exist:
 | `ANDROID_KEY_ALIAS` | Key alias inside the keystore. |
 | `ANDROID_KEY_PASSWORD` | Key password. |
 
-Unverified: this path has not run. Uploading to Play internal testing is not implemented
-yet (Phase 3).
+Verified in CI: `android.yml` builds the signed release artifact on `main`, and `release.yml`
+builds, verifies via `apksigner`, and publishes `OpenMobileGuac-<version>.apk` + `SHA256SUMS.txt`
+to GitHub Releases on every `v*` tag push (with monotonic `versionCode = major*10000 + minor*100 + patch`).
+Uploading the `.aab` bundle directly to Google Play internal testing is not implemented yet.
 
 ---
 

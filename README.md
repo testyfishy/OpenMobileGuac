@@ -1,10 +1,11 @@
 # OpenMobileGuac
 
 A free, open-source mobile client (iOS and Android) for
-[Apache Guacamole](https://guacamole.apache.org/) servers that you host yourself. It aims to
-make remote desktop sessions comfortable on a phone or tablet: proper touch pointer modes, a
-reliable soft keyboard with a key bar and combos, clipboard in both directions, and zoom and
-pan that behave well.
+[Apache Guacamole](https://guacamole.apache.org/) servers **and Direct Native VNC (RFB 3.8)**
+hosts that you run yourself. It aims to make remote desktop sessions fast and comfortable on a
+phone, foldable, or tablet: a high-speed VNC streaming engine, direct LAN VNC without `guacd`,
+adaptive touch & trackpad controls, a reliable soft and hardware keyboard bridge, two-way
+UTF-8 clipboard, and tailored layouts for iPhone, iPhone Duo, iPad, and Android.
 
 It is a [Capacitor](https://capacitorjs.com/) app with a TypeScript + React UI. The
 official Guacamole JavaScript client library (`guacamole-common-js`, Apache-2.0) handles
@@ -43,7 +44,7 @@ for the specification and [docs/PLAN.md](docs/PLAN.md) for the delivery plan.
 | Platform | Where | Built by |
 |---|---|---|
 | Source | This repository | — |
-| Android | APK on [GitHub Releases](https://github.com/testyfishy/OpenMobileGuac/releases): the [latest release](https://github.com/testyfishy/OpenMobileGuac/releases/latest), and a rolling debug build on the [`nightly`](https://github.com/testyfishy/OpenMobileGuac/releases/tag/nightly) prerelease. Google Play later | [`.github/workflows/android.yml`](.github/workflows/android.yml) |
+| Android | Signed release APK on [GitHub Releases](https://github.com/testyfishy/OpenMobileGuac/releases): the [latest release](https://github.com/testyfishy/OpenMobileGuac/releases/latest) (published on `v*` tags), plus a rolling debug APK on the [`nightly`](https://github.com/testyfishy/OpenMobileGuac/releases/tag/nightly) prerelease. Google Play later | [`.github/workflows/release.yml`](.github/workflows/release.yml) & [`.github/workflows/android.yml`](.github/workflows/android.yml) |
 | iOS | App Store and TestFlight, under the maintainer's Apple developer account. Not yet on the App Store | [`.github/workflows/ios.yml`](.github/workflows/ios.yml), on GitHub's macOS runners, from a commit on `main` |
 
 The iOS build is made by the public workflow, and its run log is public. The build number
@@ -60,7 +61,22 @@ developer account: see [docs/BUILDING.md](docs/BUILDING.md).
 Full list with the status of each feature: [docs/FEATURES.md](docs/FEATURES.md).
 Comparison with the Guacamole 1.6.0 web client: [docs/GUACAMOLE-PARITY.md](docs/GUACAMOLE-PARITY.md).
 
-- Servers: several profiles, passwords and tokens in the iOS Keychain / Android Keystore,
+- **Direct Native VNC (RFB 3.8 — bypassing `guacd`):** connect directly via native `TCP_NODELAY`
+  sockets (`vnc://host:5900`) or WebSockets (`ws://`) with an **off-main-thread RFB Web Worker**
+  (`Tight` / `TightJPEG` with dynamic mid-session quality adaptation, `ZRLE`, `CopyRect`,
+  `ContinuousUpdates`, `RichCursor` 0 ms local hardware cursor), `VeNCrypt` STARTTLS, macOS
+  Screen Sharing `ARD` auth, `QEMU Extended Key Event` hardware scancodes, UTF-8
+  `ExtendedClipboard`, native Bonjour/mDNS LAN auto-discovery (`_rfb._tcp`), Wake-on-LAN,
+  Keychain/Keystore 1-tap connect, and live last-frame thumbnails.
+- **VNC Streaming Engine v2 (Guacamole & Direct VNC):** zero-regex `FastWebSocketTunnel`,
+  SIMD `Uint8Array.fromBase64` + off-main-thread Web Worker tile decoding, opaque
+  `{ alpha: false }` primary framebuffer, native TLS bridge micro-batching, 1-tap
+  **Speed / Quality** toggle, and an optional **Live Latency & FPS Telemetry HUD**.
+- **Tailored device layouts:** iPad Air 13" / 11" multi-layered bottom key deck with Magic
+  Keyboard `Cmd → Ctrl` auto-remap and floating-keyboard / Split View isolation; iPhone Duo
+  dual-display UI (outer cover screen thumb trackpad + 2-row deck, unfolded inner landscape
+  framing, demarcated `#000000` AMOLED system rail); and automatic per-device default profiles.
+- Servers: several Guacamole profiles, passwords and tokens in the iOS Keychain / Android Keystore,
   TOTP (optionally with a stored secret), self-signed HTTPS by trusting a certificate
   fingerprint, plain-`http` warning, silent re-login, biometric app lock, backup and
   restore, share links, deep links, SSO (experimental).

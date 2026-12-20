@@ -3,9 +3,21 @@ name: iOS
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "**.test.ts", "**.test.tsx", "app/src/bench/**"]
+    paths-ignore:
+      - "**.md"
+      - "**.test.ts"
+      - "**.test.tsx"
+      - "app/src/bench/**"
+      - ".github/workflows/android.yml"
+      - ".github/workflows/release.yml"
   pull_request:
-    paths-ignore: ["**.md", "**.test.ts", "**.test.tsx", "app/src/bench/**"]
+    paths-ignore:
+      - "**.md"
+      - "**.test.ts"
+      - "**.test.tsx"
+      - "app/src/bench/**"
+      - ".github/workflows/android.yml"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
       testflight:
