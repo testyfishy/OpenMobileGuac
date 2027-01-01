@@ -33,7 +33,8 @@ public:
         Liveness liveness = Liveness::Alive;
     };
 
-    explicit SyncGovernor(Config config = {}) noexcept;
+    SyncGovernor() noexcept = default;
+    explicit SyncGovernor(Config config) noexcept;
 
     LinkQuality onRttSample(double rttMs) noexcept;
     LinkQuality linkQuality() const noexcept;
