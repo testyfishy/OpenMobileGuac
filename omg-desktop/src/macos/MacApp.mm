@@ -183,9 +183,9 @@ NSView* makeCardView()
     _config.load(omg::ConfigStore::defaultPortablePath());
     _http.setConfigStore(&_config);
 
-    __weak typeof(self) weakSelf = self;
+    __weak OmgAppDelegate* weakSelf = self;
     _http.setTlsTrustPrompt([weakSelf](const std::string& hostKey, const std::string& fp, bool isMismatch) -> bool {
-        __strong typeof(self) strongSelf = weakSelf;
+        __strong OmgAppDelegate* strongSelf = weakSelf;
         if (!strongSelf || strongSelf->_shuttingDown.load()) return false;
 
         std::unique_lock<std::mutex> lock(strongSelf->_tlsMu);
@@ -193,7 +193,7 @@ NSView* makeCardView()
         strongSelf->_tlsAccepted = false;
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(self) s = weakSelf;
+            __strong OmgAppDelegate* s = weakSelf;
             if (!s) return;
             bool ok = false;
             if (!s->_shuttingDown.load()) {
@@ -630,9 +630,9 @@ NSView* makeCardView()
     _metalView = [[OmgMetalView alloc] initWithFrame:NSZeroRect device:MTLCreateSystemDefaultDevice()];
     _metalView.translatesAutoresizingMaskIntoConstraints = NO;
 
-    __weak typeof(self) weakSelf = self;
+    __weak OmgAppDelegate* weakSelf = self;
     _metalView.onResizeBackingSize = ^(int widthPx, int heightPx, int dpi) {
-        __strong typeof(self) s = weakSelf;
+        __strong OmgAppDelegate* s = weakSelf;
         if (s && s->_session) {
             s->_session->sendResize(widthPx, heightPx, dpi);
         }
@@ -834,9 +834,9 @@ NSView* makeCardView()
     [self setStatus:("Signing in to " + snap.address + "...") isError:NO];
     _btnConnect.enabled = NO;
 
-    __weak typeof(self) weakSelf = self;
+    __weak OmgAppDelegate* weakSelf = self;
     _authThread = std::thread([weakSelf, snap, extraFields]() {
-        __strong typeof(self) s = weakSelf;
+        __strong OmgAppDelegate* s = weakSelf;
         if (!s || s->_shuttingDown.load()) return;
 
         std::string err;
@@ -875,7 +875,7 @@ NSView* makeCardView()
 
         if (s->_shuttingDown.load()) return;
         dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(self) ms = weakSelf;
+            __strong OmgAppDelegate* ms = weakSelf;
             if (!ms || ms->_shuttingDown.load()) return;
             ms->_btnConnect.enabled = YES;
             if (!ok) {
@@ -952,17 +952,17 @@ NSView* makeCardView()
 
 - (omg::SessionCallbacks)makeSessionCallbacks
 {
-    __weak typeof(self) weakSelf = self;
+    __weak OmgAppDelegate* weakSelf = self;
     omg::SessionCallbacks cbs;
     cbs.onFrameReady = [weakSelf]() {
         dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(self) s = weakSelf;
+            __strong OmgAppDelegate* s = weakSelf;
             if (s) s->_metalView.needsDisplay = YES;
         });
     };
     cbs.onStateChanged = [weakSelf](omg::SessionState state, const std::string& msg) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(self) s = weakSelf;
+            __strong OmgAppDelegate* s = weakSelf;
             if (!s || s->_shuttingDown.load()) return;
             s->_lblStats.stringValue = toNS(msg);
             if (state == omg::SessionState::Error) {
@@ -977,7 +977,7 @@ NSView* makeCardView()
     };
     cbs.onClipboard = [weakSelf](const std::string& text) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(self) s = weakSelf;
+            __strong OmgAppDelegate* s = weakSelf;
             if (!s || !s->_config.prefs().syncClipboard) return;
             s->_lastRemoteClip = text;
             NSPasteboard* pb = [NSPasteboard generalPasteboard];
@@ -988,7 +988,7 @@ NSView* makeCardView()
     };
     cbs.onDesktopName = [weakSelf](const std::string& name) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(self) s = weakSelf;
+            __strong OmgAppDelegate* s = weakSelf;
             if (s && !name.empty()) s->_window.title = toNS("OMG Desktop — " + name);
         });
     };
