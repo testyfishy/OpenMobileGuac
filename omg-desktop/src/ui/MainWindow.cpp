@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
@@ -3092,6 +3093,7 @@ void MainWindow::signInOrConnectSelected(
     const std::vector<std::pair<std::string, std::string>>& extraFields,
     bool allowHttpFallback)
 {
+    if (authInProgress_) return;
     saveEditorToProfile(false, editingKind_);
     ServerProfile* profile = config_.findProfile(selectedProfileId_);
     if (!profile) return;
@@ -3104,6 +3106,8 @@ void MainWindow::signInOrConnectSelected(
     if (authThread_.joinable()) {
         authThread_.join();
     }
+
+    authInProgress_ = true;
 
     // Grab previous auth session so worker can call guacLogout() cleanly when switching servers
     GuacAuthSession prevAuth = std::move(activeAuth_);
@@ -3176,6 +3180,10 @@ void MainWindow::signInOrConnectSelected(
 
 void MainWindow::onAsyncSignInComplete()
 {
+    if (authThread_.joinable()) {
+        authThread_.join();
+    }
+    authInProgress_ = false;
     EnableWindow(btnConnectProfile_, TRUE);
     InvalidateRect(btnConnectProfile_, nullptr, FALSE);
 
@@ -3352,12 +3360,30 @@ void MainWindow::stopActiveSession()
     }
     clearStagedRememberParams();
 
+    // Wake/abort any pending TLS trust prompt BEFORE disconnect() so readerThread_
+    // cannot deadlock on tlsCv_.wait() while the UI thread joins it.
+    {
+        std::lock_guard<std::mutex> lock(tlsMu_);
+        tlsAbort_ = true;
+        ++tlsPromptSeq_;
+        tlsAccepted_ = false;
+        tlsResponseReady_ = true;
+        tlsRequestActive_ = false;
+    }
+    tlsCv_.notify_all();
+
     // Abort any in-flight openWebSocket() BEFORE disconnect() so UI thread NEVER freezes!
     http_.cancelPendingWebSockets();
     if (session_) {
         session_->disconnect();
         session_.reset();
     }
+
+    {
+        std::lock_guard<std::mutex> lock(tlsMu_);
+        tlsAbort_ = false;
+    }
+
     renderer_.resetSessionState();
 }
 
@@ -3884,6 +3910,8 @@ bool MainWindow::promptTlsTrustFromWorker(
     if (shuttingDown_.load()) return false;
 
     std::unique_lock<std::mutex> lock(tlsMu_);
+    if (tlsAbort_ || shuttingDown_.load()) return false;
+    ++tlsPromptSeq_;
     tlsHostKey_ = hostKey;
     tlsFingerprint_ = sha256Hex;
     tlsMismatch_ = isMismatch;
@@ -3892,8 +3920,8 @@ bool MainWindow::promptTlsTrustFromWorker(
     tlsAccepted_ = false;
 
     PostMessageW(hwnd_, WM_OMG_TLS_PROMPT, 0, 0);
-    tlsCv_.wait(lock, [&] { return tlsResponseReady_ || shuttingDown_.load(); });
-    const bool accepted = tlsAccepted_ && !shuttingDown_.load();
+    tlsCv_.wait(lock, [&] { return tlsResponseReady_ || tlsAbort_ || shuttingDown_.load(); });
+    const bool accepted = tlsAccepted_ && !tlsAbort_ && !shuttingDown_.load();
     tlsRequestActive_ = false;
     return accepted;
 }
@@ -3903,12 +3931,14 @@ void MainWindow::handlePendingTlsPromptOnUi()
     std::string hostKey;
     std::string fp;
     bool mismatch = false;
+    uint64_t seq = 0;
     {
         std::lock_guard<std::mutex> lock(tlsMu_);
-        if (!tlsRequestActive_ || tlsResponseReady_) return;
+        if (!tlsRequestActive_ || tlsResponseReady_ || tlsAbort_ || shuttingDown_.load()) return;
         hostKey = tlsHostKey_;
         fp = tlsFingerprint_;
         mismatch = tlsMismatch_;
+        seq = tlsPromptSeq_;
     }
 
     const std::string body = mismatch
@@ -3935,8 +3965,11 @@ void MainWindow::handlePendingTlsPromptOnUi()
 
     {
         std::lock_guard<std::mutex> lock(tlsMu_);
-        tlsAccepted_ = accepted;
-        tlsResponseReady_ = true;
+        if (tlsPromptSeq_ == seq) {
+            tlsAccepted_ = accepted;
+            tlsResponseReady_ = true;
+            tlsRequestActive_ = false;
+        }
     }
     tlsCv_.notify_all();
 }

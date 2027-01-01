@@ -77,6 +77,7 @@ private:
     };
 
     void enqueueSend(std::string wire, bool highPriority);
+    int allocateOutboundStreamId() noexcept;
     void readerLoop(std::string wsUrl, std::shared_ptr<std::atomic<bool>> cancelFlag);
     void writerLoop();
     void handleInstruction(GuacInstruction&& instr);
@@ -94,7 +95,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> speedMode_{true};
     std::atomic<bool> unencrypted_{false};
-    std::atomic<int> nextOutboundStream_{1};
+    std::atomic<uint32_t> nextOutboundStream_{0};
     std::atomic<uint64_t> rxInstructions_{0};
     std::atomic<uint64_t> txInstructions_{0};
 

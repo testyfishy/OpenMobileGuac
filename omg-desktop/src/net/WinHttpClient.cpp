@@ -819,6 +819,12 @@ std::unique_ptr<IWebSocket> HttpClient::openWebSocket(
             return err;
         }
 
+        std::wstring headers;
+        const std::string cleanSub = sanitizeHeaderValue(subprotocol);
+        if (!cleanSub.empty()) {
+            headers = L"Sec-WebSocket-Protocol: " + toWide(cleanSub) + L"\r\n";
+        }
+
         {
             std::lock_guard<std::mutex> lock(handshake->mu);
             if (handshake->cancelled.load(std::memory_order_acquire) || isCancelled()) {
@@ -831,15 +837,14 @@ std::unique_ptr<IWebSocket> HttpClient::openWebSocket(
             handshake->req.reset(rawReq);
         }
 
-        std::wstring headers;
-        const std::string cleanSub = sanitizeHeaderValue(subprotocol);
-        if (!cleanSub.empty()) {
-            headers = L"Sec-WebSocket-Protocol: " + toWide(cleanSub) + L"\r\n";
-        }
-
         const DWORD_PTR ctxArg = usePinCallback ? reinterpret_cast<DWORD_PTR>(&pinCtx) : 0;
+        HINTERNET sendReq = handshake->req.get();
+        if (handshake->cancelled.load(std::memory_order_acquire) || isCancelled() || !sendReq) {
+            handshake->closeRemaining(usePinCallback);
+            return ERROR_WINHTTP_OPERATION_CANCELLED;
+        }
         BOOL ok = WinHttpSendRequest(
-            rawReq, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
+            sendReq, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
             static_cast<DWORD>(headers.size()), WINHTTP_NO_REQUEST_DATA, 0, 0, ctxArg);
 
         if (pinCtx.pinFailed.load(std::memory_order_acquire)) {

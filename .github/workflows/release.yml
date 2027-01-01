@@ -350,7 +350,21 @@ jobs:
             -DOMG_DESKTOP_BUILD_TESTS=ON \
             -DOMG_DESKTOP_VERSION_VALUE="$VERSION"
           cmake --build omg-desktop/build-macos --parallel
-          ctest --test-dir omg-desktop/build-macos --output-on-failure
+          (
+            KEYCHAIN="build.keychain"
+            KEYCHAIN_PW="ci-test-pw"
+            cleanup_keychain() {
+              security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
+            }
+            trap cleanup_keychain EXIT
+            security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
+            security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+            security default-keychain -s "$KEYCHAIN"
+            security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+            security set-keychain-settings -t 3600 "$KEYCHAIN"
+            security list-keychains -d user -s "$KEYCHAIN"
+            ctest --test-dir omg-desktop/build-macos --output-on-failure
+          )
 
           app="omg-desktop/build-macos/OMG-Desktop.app"
           bin="$app/Contents/MacOS/OMG-Desktop"

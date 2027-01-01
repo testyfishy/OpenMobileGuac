@@ -101,7 +101,7 @@ bool GuacSession::connect(
 {
     disconnect();
     speedMode_.store(speedMode);
-    nextOutboundStream_.store(1);
+    nextOutboundStream_.store(0, std::memory_order_relaxed);
     rxInstructions_.store(0);
     txInstructions_.store(0);
 
@@ -296,11 +296,18 @@ void GuacSession::sendKey(uint32_t keysym, bool pressed)
         true);
 }
 
+int GuacSession::allocateOutboundStreamId() noexcept
+{
+    // libguac enforces GUAC_USER_MAX_STREAMS = 64 (valid indices 0..63); wrap strictly into 1..62.
+    const uint32_t id = nextOutboundStream_.fetch_add(1, std::memory_order_relaxed);
+    return 1 + static_cast<int>(id % 62u);
+}
+
 void GuacSession::sendClipboard(const std::string& utf8Text)
 {
     if (!running_.load()) return;
     const size_t len = std::min(utf8Text.size(), kMaxClipBytes);
-    const int streamId = nextOutboundStream_.fetch_add(1, std::memory_order_relaxed);
+    const int streamId = allocateOutboundStreamId();
     const std::string sid = std::to_string(streamId);
 
     enqueueSend(serializeGuacInstruction("clipboard", {sid, "text/plain"}), false);
@@ -353,7 +360,7 @@ void GuacSession::submitRequiredParams(const std::vector<std::pair<std::string, 
             val = it->second;
         }
 
-        const int streamId = nextOutboundStream_.fetch_add(1, std::memory_order_relaxed);
+        const int streamId = allocateOutboundStreamId();
         const std::string sid = std::to_string(streamId);
 
         enqueueSend(serializeGuacInstruction("argv", {sid, "text/plain", paramName}), true);

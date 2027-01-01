@@ -269,15 +269,18 @@ private:
     std::mutex tlsOrderMu_;
     std::mutex tlsMu_;
     std::condition_variable tlsCv_;
+    bool tlsAbort_ = false;
     bool tlsRequestActive_ = false;
     bool tlsResponseReady_ = false;
     bool tlsAccepted_ = false;
+    uint64_t tlsPromptSeq_ = 0;
     std::string tlsHostKey_;
     std::string tlsFingerprint_;
     bool tlsMismatch_ = false;
 
     // Background sign-in thread & cross-thread handoff
     std::thread authThread_;
+    bool authInProgress_ = false;
     struct AsyncSignInResult {
         bool ok = false;
         bool needsMoreInput = false;

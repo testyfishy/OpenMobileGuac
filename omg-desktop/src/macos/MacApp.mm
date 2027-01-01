@@ -19,11 +19,13 @@
 
 #include <sys/resource.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <map>
 #include <memory>
@@ -355,12 +357,16 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     omg::ServerProfile _lastVncProfile;
 
     std::thread _authThread;
+    BOOL _authInProgress;
     std::atomic<bool> _shuttingDown;
     std::mutex _tlsOrderMu;
     std::mutex _tlsMu;
     std::condition_variable _tlsCv;
+    bool _tlsAbort;
+    bool _tlsRequestActive;
     bool _tlsDone;
     bool _tlsAccepted;
+    uint64_t _tlsPromptSeq;
 
     NSTimer* _uiTimer;
     NSInteger _lastPasteboardCount;
@@ -417,6 +423,12 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
 {
     (void)notification;
     _shuttingDown.store(false);
+    _authInProgress = NO;
+    _tlsAbort = false;
+    _tlsRequestActive = false;
+    _tlsDone = false;
+    _tlsAccepted = false;
+    _tlsPromptSeq = 0;
     _sessionGen = 0;
     _activeSessionGen.store(0);
     _sessionState = omg::SessionState::Disconnected;
@@ -439,39 +451,54 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
         if (strongSelf->_shuttingDown.load()) return false;
 
         std::unique_lock<std::mutex> lock(strongSelf->_tlsMu);
+        if (strongSelf->_tlsAbort || strongSelf->_shuttingDown.load()) return false;
+        const uint64_t seq = ++strongSelf->_tlsPromptSeq;
+        strongSelf->_tlsRequestActive = true;
         strongSelf->_tlsDone = false;
         strongSelf->_tlsAccepted = false;
 
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong OmgAppDelegate* s = weakSelf;
             if (!s) return;
-            bool ok = false;
-            if (!s->_shuttingDown.load()) {
-                NSAlert* alert = [[NSAlert alloc] init];
-                alert.alertStyle = isMismatch ? NSAlertStyleCritical : NSAlertStyleWarning;
-                alert.messageText = isMismatch ? @"TLS Certificate Mismatch!" : @"Trust Server Certificate?";
-                alert.informativeText = [NSString stringWithFormat:
-                    @"%@\n\nHost: %s\nSHA-256:\n%s\n\nTrust and pin this certificate in your encrypted OS vault?",
-                    isMismatch
-                        ? @"WARNING: The server certificate has changed since it was last pinned."
-                        : @"The server presented a self-signed or untrusted TLS certificate.",
-                    hostKey.c_str(), fp.c_str()];
-                [alert addButtonWithTitle:@"Cancel"];
-                [alert addButtonWithTitle:@"Trust & Pin"];
-                ok = ([alert runModal] == NSAlertSecondButtonReturn);
-            }
+            bool shouldPrompt = false;
             {
                 std::lock_guard<std::mutex> lk(s->_tlsMu);
-                s->_tlsAccepted = ok;
-                s->_tlsDone = true;
+                shouldPrompt = (!s->_shuttingDown.load() && !s->_tlsAbort
+                                && s->_tlsRequestActive && !s->_tlsDone
+                                && s->_tlsPromptSeq == seq);
+            }
+            if (!shouldPrompt) return;
+
+            NSAlert* alert = [[NSAlert alloc] init];
+            alert.alertStyle = isMismatch ? NSAlertStyleCritical : NSAlertStyleWarning;
+            alert.messageText = isMismatch ? @"TLS Certificate Mismatch!" : @"Trust Server Certificate?";
+            alert.informativeText = [NSString stringWithFormat:
+                @"%@\n\nHost: %s\nSHA-256:\n%s\n\nTrust and pin this certificate in your encrypted OS vault?",
+                isMismatch
+                    ? @"WARNING: The server certificate has changed since it was last pinned."
+                    : @"The server presented a self-signed or untrusted TLS certificate.",
+                hostKey.c_str(), fp.c_str()];
+            [alert addButtonWithTitle:@"Cancel"];
+            [alert addButtonWithTitle:@"Trust & Pin"];
+            const bool ok = ([alert runModal] == NSAlertSecondButtonReturn);
+
+            {
+                std::lock_guard<std::mutex> lk(s->_tlsMu);
+                if (s->_tlsPromptSeq == seq) {
+                    s->_tlsAccepted = ok;
+                    s->_tlsDone = true;
+                    s->_tlsRequestActive = false;
+                }
             }
             s->_tlsCv.notify_all();
         });
 
         strongSelf->_tlsCv.wait(lock, [&] {
-            return strongSelf->_tlsDone || strongSelf->_shuttingDown.load();
+            return strongSelf->_tlsDone || strongSelf->_tlsAbort || strongSelf->_shuttingDown.load();
         });
-        return strongSelf->_tlsAccepted && !strongSelf->_shuttingDown.load();
+        const bool accepted = strongSelf->_tlsAccepted && !strongSelf->_tlsAbort && !strongSelf->_shuttingDown.load();
+        strongSelf->_tlsRequestActive = false;
+        return accepted;
     });
 
     NSScreen* screen = [NSScreen mainScreen];
@@ -531,6 +558,9 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     _shuttingDown.store(true);
     {
         std::lock_guard<std::mutex> lk(_tlsMu);
+        _tlsAbort = true;
+        ++_tlsPromptSeq;
+        _tlsRequestActive = false;
         _tlsDone = true;
         _tlsAccepted = false;
     }
@@ -1781,12 +1811,15 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
 - (void)startSignInWithExtraFields:(const std::vector<std::pair<std::string, std::string>>&)extraFields
                  allowHttpFallback:(BOOL)allowHttpFallback
 {
+    if (_authInProgress) return;
     omg::ServerProfile* p = _config.findProfile(_selectedProfileId);
     if (!p) return;
 
     if (_authThread.joinable()) {
         _authThread.join();
     }
+
+    _authInProgress = YES;
 
     omg::GuacAuthSession prevAuth = std::move(_activeAuth);
     _activeAuth = {};
@@ -1864,6 +1897,10 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong OmgAppDelegate* ms = weakSelf;
             if (!ms || ms->_shuttingDown.load()) return;
+            if (ms->_authThread.joinable()) {
+                ms->_authThread.join();
+            }
+            ms->_authInProgress = NO;
             ms->_btnConnect.enabled = YES;
             if (!ok) {
                 if (httpFallbackAvail && !httpCandidate.empty()) {
@@ -1934,6 +1971,7 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
 
 - (void)onSignInOrConnect:(id)sender
 {
+    if (_authInProgress) return;
     [self onSaveProfile:sender];
     omg::ServerProfile* p = _config.findProfile(_selectedProfileId);
     if (!p) return;
@@ -1979,12 +2017,30 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     _activeSessionGen.store(_sessionGen, std::memory_order_release);
     [self clearStagedRememberParams];
 
+    // Wake/abort any pending TLS trust prompt BEFORE disconnect() so readerThread_
+    // cannot deadlock on _tlsCv.wait() while the main thread joins it.
+    {
+        std::lock_guard<std::mutex> lk(_tlsMu);
+        _tlsAbort = true;
+        ++_tlsPromptSeq;
+        _tlsAccepted = false;
+        _tlsDone = true;
+        _tlsRequestActive = false;
+    }
+    _tlsCv.notify_all();
+
     // Cancel any in-flight WebSocket open BEFORE disconnect() so main thread NEVER stalls!
     _http.cancelPendingWebSockets();
     if (_session) {
         _session->disconnect();
         _session.reset();
     }
+
+    {
+        std::lock_guard<std::mutex> lk(_tlsMu);
+        _tlsAbort = false;
+    }
+
     if (_metalView) {
         _metalView.session = nullptr;
         [_metalView resetSessionState];
