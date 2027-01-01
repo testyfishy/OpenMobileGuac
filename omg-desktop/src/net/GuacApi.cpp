@@ -1,6 +1,8 @@
 #include "net/GuacApi.h"
 
+#include "core/DiagnosticLog.h"
 #include "core/Json.h"
+#include "core/SecureString.h"
 #include "core/Utf8.h"
 
 #include <algorithm>
@@ -29,6 +31,20 @@ void pushUnique(std::vector<std::string>& list, std::string item)
     }
 }
 
+void addPathVariants(std::vector<std::string>& out, const std::string& base)
+{
+    const ParsedUrl pu = parseHttpOrWsUrl(base);
+    if (pu.pathAndQuery == "/") {
+        pushUnique(out, base + "guacamole/");
+        pushUnique(out, base);
+    } else if (endsWithIgnoreCase(base, "/guacamole/")) {
+        pushUnique(out, base);
+    } else {
+        pushUnique(out, base);
+        pushUnique(out, base + "guacamole/");
+    }
+}
+
 void collectGroupConnections(
     const JsonValue& node,
     const std::string& dataSource,
@@ -46,6 +62,7 @@ void collectGroupConnections(
             item.protocol = toLowerAscii(c.getString("protocol", "vnc"));
             item.dataSource = dataSource;
             item.groupPath = prefix;
+            item.targetType = "c";
             if (!item.id.empty()) {
                 out.push_back(std::move(item));
             }
@@ -56,6 +73,18 @@ void collectGroupConnections(
         for (const JsonValue& g : groups->asArray()) {
             if (!g.isObject()) continue;
             const std::string gname = g.getString("name");
+            const std::string gtype = toLowerAscii(g.getString("type"));
+            const std::string gid = g.getString("identifier");
+            if (gtype == "balancing" && !gid.empty()) {
+                GuacConnectionItem item;
+                item.id = gid;
+                item.name = gname.empty() ? ("Group " + gid) : gname;
+                item.protocol = "group";
+                item.dataSource = dataSource;
+                item.groupPath = prefix;
+                item.targetType = "g";
+                out.push_back(std::move(item));
+            }
             const std::string nextPrefix = prefix.empty() ? gname : (prefix + " / " + gname);
             collectGroupConnections(g, dataSource, nextPrefix, out);
         }
@@ -108,33 +137,14 @@ std::string normalizeGuacBaseUrl(std::string_view input)
 
 std::vector<std::string> guacProbeCandidates(std::string_view input)
 {
-    std::string trimmed = trim(input);
+    const std::string trimmed = trim(input);
     if (trimmed.empty()) return {};
 
-    const bool hadExplicitScheme = (trimmed.find("://") != std::string::npos);
     const std::string primary = normalizeGuacBaseUrl(trimmed);
     if (primary.empty()) return {};
 
-    auto addVariants = [](std::vector<std::string>& out, const std::string& base) {
-        const ParsedUrl pu = parseHttpOrWsUrl(base);
-        if (pu.pathAndQuery == "/") {
-            pushUnique(out, base + "guacamole/");
-            pushUnique(out, base);
-        } else if (endsWithIgnoreCase(base, "/guacamole/")) {
-            pushUnique(out, base);
-        } else {
-            pushUnique(out, base);
-            pushUnique(out, base + "guacamole/");
-        }
-    };
-
     std::vector<std::string> out;
-    addVariants(out, primary);
-
-    if (!hadExplicitScheme && startsWithIgnoreCase(primary, "https://")) {
-        const std::string httpBase = "http://" + primary.substr(8);
-        addVariants(out, httpBase);
-    }
+    addPathVariants(out, primary);
     return out;
 }
 
@@ -146,7 +156,9 @@ std::string buildGuacWebSocketUrl(
     int width,
     int height,
     int dpi,
-    bool speedMode)
+    bool speedMode,
+    std::string_view targetType,
+    bool allowWebp)
 {
     std::string norm = normalizeGuacBaseUrl(baseUrl);
     if (norm.empty()) return {};
@@ -157,27 +169,35 @@ std::string buildGuacWebSocketUrl(
         norm = "ws://" + norm.substr(7);
     }
 
+    const std::string_view cleanType = targetType.empty() ? std::string_view("c") : targetType;
     std::string url = norm + "websocket-tunnel?token=" + urlEncode(authToken)
         + "&GUAC_DATA_SOURCE=" + urlEncode(dataSource)
         + "&GUAC_ID=" + urlEncode(connectionId)
-        + "&GUAC_TYPE=c"
+        + "&GUAC_TYPE=" + urlEncode(cleanType)
         + "&GUAC_WIDTH=" + std::to_string(std::max(320, width))
         + "&GUAC_HEIGHT=" + std::to_string(std::max(240, height))
         + "&GUAC_DPI=" + std::to_string(std::clamp(dpi, 96, 384))
         + "&GUAC_IMAGE=image%2Fjpeg&GUAC_IMAGE=image%2Fpng";
-    // In Quality mode advertise WebP as well; in Speed mode JPEG+PNG keeps guacd fast with crisp text
-    if (!speedMode) {
+    // Only advertise WebP in Quality mode when the local OS image decoder supports WebP.
+    if (!speedMode && allowWebp) {
         url += "&GUAC_IMAGE=image%2Fwebp";
     }
     return url;
 }
 
-std::string resolveGuacServerUrl(HttpClient& http, std::string_view userInput, std::string& outError)
+GuacResolveResult resolveGuacServerUrlSecure(
+    HttpClient& http,
+    std::string_view userInput,
+    bool allowHttpFallback)
 {
-    const auto candidates = guacProbeCandidates(userInput);
-    if (candidates.empty()) {
-        outError = "Invalid server address";
-        return {};
+    GuacResolveResult out;
+    const std::string trimmed = trim(userInput);
+    const bool hadExplicitScheme = (trimmed.find("://") != std::string::npos);
+    const std::string primary = normalizeGuacBaseUrl(trimmed);
+    const auto candidates = guacProbeCandidates(trimmed);
+    if (primary.empty() || candidates.empty()) {
+        out.errorMessage = "Invalid server address";
+        return out;
     }
 
     std::string lastErr = "Could not reach Guacamole server";
@@ -185,12 +205,16 @@ std::string resolveGuacServerUrl(HttpClient& http, std::string_view userInput, s
         const HttpResponse res = http.request("GET", cand + "api/languages", "", "", "", 3500);
         if (res.statusCode == 200) {
             if (auto json = parseJson(res.body); json && json->isObject()) {
-                return cand;
+                diagLog().info("guac-api", "Resolved Guacamole server at " + cand);
+                out.baseUrl = cand;
+                return out;
             }
         }
         if (res.tlsUntrusted) {
-            outError = "TLS certificate rejected for " + res.tlsHostKey;
-            return {};
+            out.tlsUntrusted = true;
+            out.errorMessage = "TLS certificate rejected for " + res.tlsHostKey;
+            diagLog().warn("guac-api", out.errorMessage);
+            return out;
         }
         if (!res.errorMessage.empty()) {
             lastErr = res.errorMessage;
@@ -198,8 +222,49 @@ std::string resolveGuacServerUrl(HttpClient& http, std::string_view userInput, s
             lastErr = "HTTP " + std::to_string(res.statusCode);
         }
     }
-    outError = lastErr;
-    return {};
+
+    // Never silently downgrade bare hostnames from https:// to http://.
+    if (!hadExplicitScheme && startsWithIgnoreCase(primary, "https://")) {
+        const std::string httpBase = "http://" + primary.substr(8);
+        if (!allowHttpFallback) {
+            out.httpFallbackAvailable = true;
+            out.httpCandidateUrl = httpBase;
+            out.errorMessage = lastErr;
+            diagLog().warn("guac-api", "HTTPS probe failed (" + lastErr + "); explicit HTTP confirmation required");
+            return out;
+        }
+
+        std::vector<std::string> httpCandidates;
+        addPathVariants(httpCandidates, httpBase);
+        for (const std::string& cand : httpCandidates) {
+            const HttpResponse res = http.request("GET", cand + "api/languages", "", "", "", 3500);
+            if (res.statusCode == 200) {
+                if (auto json = parseJson(res.body); json && json->isObject()) {
+                    diagLog().warn("guac-api", "Resolved Guacamole server over unencrypted HTTP at " + cand);
+                    out.baseUrl = cand;
+                    return out;
+                }
+            }
+            if (!res.errorMessage.empty()) {
+                lastErr = res.errorMessage;
+            } else if (res.statusCode > 0) {
+                lastErr = "HTTP " + std::to_string(res.statusCode);
+            }
+        }
+    }
+
+    out.errorMessage = lastErr;
+    diagLog().error("guac-api", "Server resolution failed: " + lastErr);
+    return out;
+}
+
+std::string resolveGuacServerUrl(HttpClient& http, std::string_view userInput, std::string& outError)
+{
+    const GuacResolveResult res = resolveGuacServerUrlSecure(http, userInput, false);
+    if (res.baseUrl.empty()) {
+        outError = res.errorMessage;
+    }
+    return res.baseUrl;
 }
 
 GuacLoginResult guacLogin(
@@ -223,6 +288,7 @@ GuacLoginResult guacLogin(
         "application/x-www-form-urlencoded; charset=utf-8",
         "",
         8000);
+    secureWipeString(body);
 
     if (res.statusCode == 200) {
         const auto json = parseJson(res.body);
@@ -242,9 +308,11 @@ GuacLoginResult guacLogin(
             if (out.session.availableDataSources.empty() && !out.session.dataSource.empty()) {
                 out.session.availableDataSources.push_back(out.session.dataSource);
             }
+            diagLog().info("guac-api", "Authenticated to Guacamole (" + std::to_string(out.session.availableDataSources.size()) + " data source(s))");
             return out;
         }
         out.errorMessage = "Malformed authentication response";
+        diagLog().error("guac-api", out.errorMessage);
         return out;
     }
 
@@ -260,6 +328,9 @@ GuacLoginResult guacLogin(
                     }
                 }
             }
+            diagLog().info("guac-api", "Guacamole requested additional authentication fields (" + std::to_string(out.expectedFields.size()) + ")");
+        } else {
+            diagLog().warn("guac-api", "Guacamole login failed (" + type + ")");
         }
         out.errorMessage = msg.empty() ? ("Authentication failed (" + type + ")") : msg;
         return out;
@@ -268,12 +339,43 @@ GuacLoginResult guacLogin(
     out.errorMessage = !res.errorMessage.empty()
         ? res.errorMessage
         : ("Authentication failed (HTTP " + std::to_string(res.statusCode) + ")");
+    diagLog().error("guac-api", out.errorMessage);
     return out;
+}
+
+bool guacLogout(HttpClient& http, const GuacAuthSession& session)
+{
+    if (session.baseUrl.empty() || session.authToken.empty()) {
+        return false;
+    }
+    const std::string norm = normalizeGuacBaseUrl(session.baseUrl);
+    if (norm.empty()) {
+        return false;
+    }
+    std::string url = norm + "api/tokens/" + urlEncode(session.authToken);
+    const HttpResponse res = http.request("DELETE", url, "", "", "", 1500);
+    secureWipeString(url);
+
+    const bool ok = (res.statusCode == 204 || res.statusCode == 200);
+    if (ok) {
+        diagLog().info("guac-api", "Revoked Guacamole session token at " + norm);
+    } else {
+        diagLog().warn("guac-api", "Guacamole logout returned HTTP " + std::to_string(res.statusCode));
+    }
+    return ok;
 }
 
 GuacConnectionsResult guacFetchConnections(HttpClient& http, const GuacAuthSession& session)
 {
     GuacConnectionsResult out;
+    if (session.availableDataSources.empty()) {
+        out.ok = false;
+        out.errorMessage = "No Guacamole data sources available";
+        return out;
+    }
+
+    bool anySucceeded = false;
+    std::string lastError;
     for (const std::string& ds : session.availableDataSources) {
         const std::string url = session.baseUrl + "api/session/data/" + urlEncode(ds)
             + "/connectionGroups/ROOT/tree";
@@ -281,13 +383,32 @@ GuacConnectionsResult guacFetchConnections(HttpClient& http, const GuacAuthSessi
         if (res.statusCode == 200) {
             if (auto json = parseJson(res.body); json && json->isObject()) {
                 collectGroupConnections(*json, ds, "", out.items);
+                anySucceeded = true;
+            } else {
+                lastError = "Malformed connection list response from data source " + ds;
             }
         } else if (res.statusCode == 401 || res.statusCode == 403) {
             out.sessionExpired = true;
             out.errorMessage = "Session expired — please sign in again";
+            diagLog().warn("guac-api", "Connection tree fetch returned HTTP " + std::to_string(res.statusCode));
             return out;
+        } else {
+            lastError = !res.errorMessage.empty()
+                ? res.errorMessage
+                : ("HTTP " + std::to_string(res.statusCode) + " from data source " + ds);
+            diagLog().warn("guac-api", "Failed to load data source '" + ds + "': " + lastError);
         }
     }
+
+    if (!anySucceeded) {
+        out.ok = false;
+        out.errorMessage = lastError.empty()
+            ? "Could not load connections from Guacamole server"
+            : lastError;
+        diagLog().error("guac-api", "All Guacamole data sources failed: " + out.errorMessage);
+        return out;
+    }
+
     out.ok = true;
     return out;
 }

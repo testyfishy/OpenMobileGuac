@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
@@ -27,8 +28,16 @@ struct DecodedImage {
 // (Windows Imaging Component on Windows; Apple ImageIO on macOS).
 bool decodeEncodedImage(const uint8_t* bytes, size_t len, DecodedImage& out);
 
+// Returns true if the OS native image decoder supports decoding WebP images.
+bool supportsWebpDecode() noexcept;
+
 class Framebuffer {
 public:
+    static constexpr int kMaxLayerDim = 16384;
+    static constexpr uint64_t kMaxLayerPixels = 64ull * 1024ull * 1024ull;
+    static constexpr size_t kMaxLayers = 64u;
+    static constexpr size_t kMaxTotalFramebufferBytes = 512u * 1024u * 1024u;
+
     struct CursorState {
         int x = 0;
         int y = 0;
@@ -51,6 +60,7 @@ public:
         int layerIdx, int x, int y, int w, int h,
         uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255, bool alphaBlend = true);
     void copyRect(int srcLayer, int sx, int sy, int w, int h, int dstLayer, int dx, int dy, bool alphaBlend = false);
+    void transferRect(int srcLayer, int sx, int sy, int w, int h, int rop, int dstLayer, int dx, int dy);
 
     void setCursorFromLayer(int hotspotX, int hotspotY, int srcLayer, int sx, int sy, int w, int h);
     void setCursorRgba(int hotspotX, int hotspotY, int w, int h, const uint8_t* rgba);
@@ -91,7 +101,9 @@ private:
         std::vector<uint8_t> bgra;
     };
 
-    Layer& ensureLayerLocked(int layerIdx);
+    size_t totalFramebufferBytesLocked() const noexcept;
+    Layer* ensureLayerLocked(int layerIdx);
+    bool resizeLayerLocked(int layerIdx, Layer& layer, int width, int height);
     void markDirtyLocked(int layerIdx, int x, int y, int w, int h);
 
     mutable std::mutex mu_;

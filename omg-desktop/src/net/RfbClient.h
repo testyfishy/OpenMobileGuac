@@ -42,6 +42,7 @@ public:
     };
 
     RfbDecoder(Framebuffer& fb, Callbacks cb, std::string password, bool speedMode);
+    ~RfbDecoder();
 
     void feed(const uint8_t* data, size_t len);
 
@@ -131,12 +132,14 @@ public:
     void setSpeedMode(bool speedMode) override;
     SessionStats stats() const override;
     Framebuffer& framebuffer() override { return fb_; }
+    bool isUnencrypted() const noexcept override { return true; }
 
 private:
     static bool parseHostPort(std::string_view input, std::string& outHost, uint16_t& outPort);
     void ioLoop(std::string host, uint16_t port, std::string password);
     void sendRaw(const uint8_t* data, size_t len);
-    void notifyState(SessionState state, const std::string& msg);
+    void notifyStateEvent(const SessionStateEvent& ev);
+    void setTunnelState(const std::string& stateLabel);
     static int64_t nowMs() noexcept;
 
     SessionCallbacks callbacks_;

@@ -1,6 +1,8 @@
 #include "net/RfbClient.h"
 
 #include "core/Crypto.h"
+#include "core/DiagnosticLog.h"
+#include "core/SecureString.h"
 #include "core/Utf8.h"
 
 #ifdef _WIN32
@@ -91,6 +93,11 @@ RfbDecoder::RfbDecoder(Framebuffer& fb, Callbacks cb, std::string password, bool
     rxBuf_.reserve(256 * 1024);
 }
 
+RfbDecoder::~RfbDecoder()
+{
+    secureWipeString(password_);
+}
+
 void RfbDecoder::consume(size_t n)
 {
     rxPos_ += n;
@@ -168,12 +175,26 @@ bool RfbDecoder::step()
         consume(1u + count);
 
         uint8_t chosen = 0;
-        if (hasVncAuth && !password_.empty()) chosen = 2;
-        else if (hasNone) chosen = 1;
-        else if (hasVncAuth) chosen = 2;
-        else {
-            emitError("Server requires an unsupported VNC security type (only None and VNCAuth are supported)");
-            return false;
+        if (!password_.empty()) {
+            if (hasVncAuth) {
+                chosen = 2;
+            } else if (hasNone) {
+                secureWipeString(password_);
+                diagLog().error("vnc", "Refused silent RFB downgrade to None (1) because a VNC password is configured");
+                emitError("VNC server offered unauthenticated access (None), refusing silent downgrade because a password is configured");
+                return false;
+            } else {
+                secureWipeString(password_);
+                emitError("Server requires an unsupported VNC security type (only None and VNCAuth are supported)");
+                return false;
+            }
+        } else {
+            if (hasNone) chosen = 1;
+            else if (hasVncAuth) chosen = 2;
+            else {
+                emitError("Server requires an unsupported VNC security type (only None and VNCAuth are supported)");
+                return false;
+            }
         }
 
         if (cb_.sendBytes) cb_.sendBytes(&chosen, 1);
@@ -198,6 +219,12 @@ bool RfbDecoder::step()
             return true;
         }
         if (sec == 1) {
+            if (!password_.empty()) {
+                secureWipeString(password_);
+                diagLog().error("vnc", "Refused silent RFB 3.3 downgrade to None (1) because a VNC password is configured");
+                emitError("VNC server offered unauthenticated access (None), refusing silent downgrade because a password is configured");
+                return false;
+            }
             const uint8_t shared = 1;
             if (cb_.sendBytes) cb_.sendBytes(&shared, 1);
             state_ = State::ServerInit;
@@ -207,6 +234,7 @@ bool RfbDecoder::step()
             state_ = State::VncAuthChallenge;
             return true;
         }
+        secureWipeString(password_);
         emitError("Unsupported RFB 3.3 security type");
         return false;
     }
@@ -217,6 +245,7 @@ bool RfbDecoder::step()
         std::memcpy(challenge.data(), ptr(), 16);
         consume(16);
         const auto response = vncDesEncryptChallenge(challenge, password_);
+        secureWipeString(password_);
         if (cb_.sendBytes) cb_.sendBytes(response.data(), response.size());
         state_ = State::SecurityResult;
         return true;
@@ -889,7 +918,10 @@ bool RfbDecoder::decodeZrleRect(int x, int y, int w, int h)
     if (avail() < 16u + compLen) return false;
 
     scratchInflate_.clear();
-    if (!zrleStream_.inflate(ptr() + 16, compLen, scratchInflate_)) {
+    const size_t maxInflated = std::min<size_t>(
+        64u * 1024u * 1024u,
+        static_cast<size_t>(w) * static_cast<size_t>(h) * 4u + 65536u);
+    if (!zrleStream_.inflate(ptr() + 16, compLen, scratchInflate_, maxInflated)) {
         emitError("ZRLE zlib inflate failed");
         return false;
     }
@@ -1031,6 +1063,7 @@ DirectVncSession::DirectVncSession(SessionCallbacks callbacks)
     : callbacks_(std::move(callbacks))
 {
     stats_.codecLabel = "Direct VNC";
+    stats_.unencrypted = true;
 }
 
 DirectVncSession::~DirectVncSession()
@@ -1044,11 +1077,17 @@ int64_t DirectVncSession::nowMs() noexcept
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-void DirectVncSession::notifyState(SessionState state, const std::string& msg)
+void DirectVncSession::notifyStateEvent(const SessionStateEvent& ev)
 {
-    if (callbacks_.onStateChanged) {
-        callbacks_.onStateChanged(state, msg);
+    if (callbacks_.onStateEvent) {
+        callbacks_.onStateEvent(ev);
     }
+}
+
+void DirectVncSession::setTunnelState(const std::string& stateLabel)
+{
+    std::lock_guard<std::mutex> lock(statsMu_);
+    stats_.tunnelState = stateLabel;
 }
 
 bool DirectVncSession::parseHostPort(std::string_view input, std::string& outHost, uint16_t& outPort)
@@ -1088,14 +1127,33 @@ bool DirectVncSession::connect(const std::string& hostPort, const std::string& p
     std::string host;
     uint16_t port = 5900;
     if (!parseHostPort(hostPort, host, port)) {
-        notifyState(SessionState::Error, "Invalid VNC address (use host:5900)");
+        SessionStateEvent ev;
+        ev.state = SessionState::Error;
+        ev.message = "Invalid VNC address";
+        ev.detail = "Invalid VNC address (use host:5900).";
+        ev.isRetryable = false;
+        notifyStateEvent(ev);
         return false;
     }
 
     speedMode_.store(speedMode);
     fb_.clear();
+    {
+        std::lock_guard<std::mutex> lock(statsMu_);
+        stats_ = SessionStats{};
+        stats_.codecLabel = speedMode ? "VNC · Speed" : "VNC · Quality";
+        stats_.unencrypted = true;
+        stats_.tunnelState = "connecting";
+    }
+    diagLog().info("vnc", "Opening Direct VNC TCP session (unencrypted) to " + host + ":" + std::to_string(port));
     running_.store(true);
-    notifyState(SessionState::Connecting, "Connecting to VNC " + host + ":" + std::to_string(port) + "...");
+    {
+        SessionStateEvent ev;
+        ev.state = SessionState::Connecting;
+        ev.message = "Connecting...";
+        ev.detail = "Connecting to VNC " + host + ":" + std::to_string(port) + "...";
+        notifyStateEvent(ev);
+    }
     ioThread_ = std::thread(&DirectVncSession::ioLoop, this, std::move(host), port, password);
     return true;
 }
@@ -1190,8 +1248,18 @@ void DirectVncSession::ioLoop(std::string host, uint16_t port, std::string passw
     addrinfo* result = nullptr;
     const std::string portStr = std::to_string(port);
     if (getaddrinfo(host.c_str(), portStr.c_str(), &hints, &result) != 0 || !result) {
-        running_.store(false);
-        notifyState(SessionState::Error, "Could not resolve host " + host);
+        secureWipeString(password);
+        const bool wasRunning = running_.exchange(false);
+        if (wasRunning) {
+            setTunnelState("error");
+            diagLog().error("vnc", "DNS resolution failed for host " + host);
+            SessionStateEvent ev;
+            ev.state = SessionState::Error;
+            ev.message = "Could not connect";
+            ev.detail = "Could not resolve host " + host;
+            ev.isRetryable = true;
+            notifyStateEvent(ev);
+        }
         return;
     }
 
@@ -1257,9 +1325,29 @@ void DirectVncSession::ioLoop(std::string host, uint16_t port, std::string passw
     freeaddrinfo(result);
 
     if (s == kInvalidSocket) {
-        running_.store(false);
-        notifyState(SessionState::Error, "Failed to connect to " + host + ":" + portStr);
+        secureWipeString(password);
+        const bool wasRunning = running_.exchange(false);
+        if (wasRunning) {
+            setTunnelState("error");
+            diagLog().error("vnc", "TCP connect failed to " + host + ":" + portStr);
+            SessionStateEvent ev;
+            ev.state = SessionState::Error;
+            ev.message = "Could not connect";
+            ev.detail = "Failed to connect to " + host + ":" + portStr;
+            ev.isRetryable = true;
+            notifyStateEvent(ev);
+        }
         return;
+    }
+
+    setTunnelState("handshaking");
+    diagLog().info("vnc", "TCP connected to " + host + ":" + portStr + "; starting RFB handshake");
+    {
+        SessionStateEvent ev;
+        ev.state = SessionState::Waiting;
+        ev.message = "Authenticating...";
+        ev.detail = "Performing RFB handshake with " + host + ":" + portStr + "...";
+        notifyStateEvent(ev);
     }
 
     fpsWindowStartMs_ = nowMs();
@@ -1284,9 +1372,15 @@ void DirectVncSession::ioLoop(std::string host, uint16_t port, std::string passw
             stats_.remoteWidth = w;
             stats_.remoteHeight = h;
             stats_.codecLabel = speedMode_.load() ? "VNC · Speed" : "VNC · Quality";
+            stats_.unencrypted = true;
+            stats_.tunnelState = "connected";
         }
+        diagLog().info("vnc", "RFB handshake complete (" + std::to_string(w) + "x" + std::to_string(h) + ")");
         if (callbacks_.onDesktopName && !name.empty()) callbacks_.onDesktopName(name);
-        notifyState(SessionState::Connected, "Connected");
+        SessionStateEvent ev;
+        ev.state = SessionState::Connected;
+        ev.message = "Connected";
+        notifyStateEvent(ev);
     };
     bool awaitingSettleFrame = false;
     dcb.onFrameEnd = [this, &awaitingSettleFrame]() {
@@ -1330,14 +1424,28 @@ void DirectVncSession::ioLoop(std::string host, uint16_t port, std::string passw
     };
     dcb.onError = [this](const std::string& msg) {
         running_.store(false);
-        notifyState(SessionState::Error, msg);
+        setTunnelState("error");
+        const std::string lower = toLowerAscii(msg);
+        const bool isAuth = (lower.find("auth") != std::string::npos
+                             || lower.find("password") != std::string::npos
+                             || lower.find("security") != std::string::npos
+                             || lower.find("downgrade") != std::string::npos);
+        diagLog().error("vnc", "RFB error: " + msg);
+        SessionStateEvent ev;
+        ev.state = SessionState::Error;
+        ev.message = isAuth ? "Authentication failed" : "VNC error";
+        ev.detail = msg;
+        ev.isAuthError = isAuth;
+        ev.isRetryable = !isAuth;
+        notifyStateEvent(ev);
     };
 
     {
         std::lock_guard<std::mutex> lock(sockMu_);
         sock_ = s;
-        decoder_ = std::make_unique<RfbDecoder>(fb_, std::move(dcb), password, speedMode_.load());
+        decoder_ = std::make_unique<RfbDecoder>(fb_, std::move(dcb), std::move(password), speedMode_.load());
     }
+    secureWipeString(password);
 
     std::vector<uint8_t> buf(65536);
     int64_t lastProbeAt = nowMs();
@@ -1383,9 +1491,11 @@ void DirectVncSession::ioLoop(std::string host, uint16_t port, std::string passw
         }
     }
 
-    const bool expected = !running_.exchange(false);
+    const bool wasRunning = running_.exchange(false);
+    bool wasReady = false;
     {
         std::lock_guard<std::mutex> lock(sockMu_);
+        wasReady = (decoder_ && decoder_->isReady());
         if (sock_ != kInvalidSocket) {
 #ifdef _WIN32
             closesocket(sock_);
@@ -1395,8 +1505,26 @@ void DirectVncSession::ioLoop(std::string host, uint16_t port, std::string passw
             sock_ = kInvalidSocket;
         }
     }
-    if (!expected) {
-        notifyState(SessionState::Disconnected, "Disconnected from VNC host");
+    if (wasRunning) {
+        if (wasReady) {
+            setTunnelState("closed");
+            diagLog().info("vnc", "Direct VNC host closed the connection");
+            SessionStateEvent ev;
+            ev.state = SessionState::Disconnected;
+            ev.message = "Disconnected";
+            ev.detail = "Disconnected from VNC host.";
+            ev.isRetryable = true;
+            notifyStateEvent(ev);
+        } else {
+            setTunnelState("error");
+            diagLog().error("vnc", "Direct VNC host closed the connection during RFB handshake");
+            SessionStateEvent ev;
+            ev.state = SessionState::Error;
+            ev.message = "Connection failed";
+            ev.detail = "The VNC server closed the connection during handshake.";
+            ev.isRetryable = true;
+            notifyStateEvent(ev);
+        }
     }
 }
 

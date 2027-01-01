@@ -48,6 +48,7 @@ void GuacParser::reset()
     parsedLength_ = 0;
     lengthDigits_ = 0;
     remainingCodePoints_ = 0;
+    instructionBytes_ = 0;
     utf8Expected_ = 0;
     utf8Seen_ = 0;
     elementBuf_.clear();
@@ -55,6 +56,7 @@ void GuacParser::reset()
     args_.clear();
     hasOpcode_ = false;
     hasError_ = false;
+    stopped_ = false;
 }
 
 void GuacParser::fail(const std::string& msg)
@@ -89,6 +91,7 @@ void GuacParser::emitElement(char terminator)
         opcode_.clear();
         args_.clear();
         hasOpcode_ = false;
+        instructionBytes_ = 0;
         if (onInstruction) {
             onInstruction(std::move(instr));
         }
@@ -97,18 +100,22 @@ void GuacParser::emitElement(char terminator)
 
 void GuacParser::receive(std::string_view utf8Chunk)
 {
-    if (hasError_ || utf8Chunk.empty()) return;
+    if (hasError_ || stopped_ || utf8Chunk.empty()) return;
     const uint64_t gen = generation_;
 
     size_t pos = 0;
     const size_t n = utf8Chunk.size();
-    while (pos < n && !hasError_ && generation_ == gen) {
+    while (pos < n && !hasError_ && !stopped_ && generation_ == gen) {
         const unsigned char b = static_cast<unsigned char>(utf8Chunk[pos]);
 
         switch (state_) {
         case State::ReadingLength:
             ++pos;
             if (b >= '0' && b <= '9') {
+                if (lengthDigits_ >= kMaxLengthDigits) {
+                    fail("Guacamole element length exceeds 10 digits");
+                    return;
+                }
                 parsedLength_ = parsedLength_ * 10u + static_cast<uint64_t>(b - '0');
                 ++lengthDigits_;
                 if (parsedLength_ > kMaxElementCodePoints) {
@@ -121,6 +128,11 @@ void GuacParser::receive(std::string_view utf8Chunk)
                     return;
                 }
                 remainingCodePoints_ = static_cast<size_t>(parsedLength_);
+                if (remainingCodePoints_ > kMaxTotalInstructionBytes
+                    || instructionBytes_ > kMaxTotalInstructionBytes - remainingCodePoints_) {
+                    fail("Guacamole instruction exceeds 32 MiB maximum size");
+                    return;
+                }
                 elementBuf_.clear();
                 if (remainingCodePoints_ == 0) {
                     state_ = State::ReadingTerminator;
@@ -140,12 +152,17 @@ void GuacParser::receive(std::string_view utf8Chunk)
             // Fast path for pure ASCII runs (overwhelmingly common for base64 blobs & opcodes)
             if (utf8Expected_ == 0 && b < 0x80u) {
                 const size_t start = pos;
-                size_t avail = std::min(remainingCodePoints_, n - pos);
+                const size_t avail = std::min(remainingCodePoints_, n - pos);
                 size_t taken = 0;
                 while (taken < avail && static_cast<unsigned char>(utf8Chunk[pos + taken]) < 0x80u) {
                     ++taken;
                 }
+                if (taken > kMaxTotalInstructionBytes - instructionBytes_) {
+                    fail("Guacamole instruction exceeds 32 MiB maximum size");
+                    return;
+                }
                 elementBuf_.append(utf8Chunk.data() + start, taken);
+                instructionBytes_ += taken;
                 pos += taken;
                 remainingCodePoints_ -= taken;
                 if (remainingCodePoints_ == 0) {
@@ -154,8 +171,13 @@ void GuacParser::receive(std::string_view utf8Chunk)
                 break;
             }
 
+            if (instructionBytes_ >= kMaxTotalInstructionBytes) {
+                fail("Guacamole instruction exceeds 32 MiB maximum size");
+                return;
+            }
             ++pos;
             elementBuf_.push_back(static_cast<char>(b));
+            ++instructionBytes_;
             if (utf8Expected_ == 0) {
                 utf8Expected_ = utf8LeadBytes(b);
                 utf8Seen_ = 1;

@@ -4,11 +4,21 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 
+#include <mutex>
+
 namespace omg {
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
+
+// GUID_ContainerFormatWebp ({e094b0e2-67f2-45b3-b0ea-115337ca7cf3})
+constexpr GUID kContainerFormatWebp = {
+    0xe094b0e2u, 0x67f2u, 0x45b3u,
+    {0xb0u, 0xeau, 0x11u, 0x53u, 0x37u, 0xcau, 0x7cu, 0xf3u}
+};
+
+constexpr uint64_t kMaxDecodedPixels = 64ull * 1024ull * 1024ull;
 
 // Keeps COM apartment alive for the entire lifetime of the thread_local IWICImagingFactory
 // so Release() ALWAYS runs before CoUninitialize() on worker thread exit.
@@ -19,7 +29,8 @@ struct WicThreadContext {
     WicThreadContext()
     {
         const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        comOwned = (hr == S_OK);
+        // CoUninitialize must be balanced for BOTH S_OK and S_FALSE (SUCCEEDED(hr)).
+        comOwned = SUCCEEDED(hr);
         if (FAILED(CoCreateInstance(
                 CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
             CoCreateInstance(
@@ -37,6 +48,27 @@ struct WicThreadContext {
 };
 
 } // namespace
+
+bool supportsWebpDecode() noexcept
+{
+    static std::once_flag sOnce;
+    static bool sSupported = false;
+    std::call_once(sOnce, []() noexcept {
+        try {
+            thread_local WicThreadContext ctx;
+            if (!ctx.factory) {
+                sSupported = false;
+                return;
+            }
+            ComPtr<IWICBitmapDecoder> decoder;
+            const HRESULT hr = ctx.factory->CreateDecoder(kContainerFormatWebp, nullptr, &decoder);
+            sSupported = SUCCEEDED(hr) && decoder != nullptr;
+        } catch (...) {
+            sSupported = false;
+        }
+    });
+    return sSupported;
+}
 
 bool decodeEncodedImage(const uint8_t* bytes, size_t len, DecodedImage& out)
 {
@@ -64,6 +96,10 @@ bool decodeEncodedImage(const uint8_t* bytes, size_t len, DecodedImage& out)
 
     UINT w = 0, h = 0;
     if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0 || w > 16384 || h > 16384) {
+        return false;
+    }
+    const uint64_t pixels = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+    if (pixels > kMaxDecodedPixels) {
         return false;
     }
 

@@ -11,9 +11,11 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace omg {
@@ -31,7 +33,8 @@ public:
         int width,
         int height,
         int dpi,
-        bool speedMode);
+        bool speedMode,
+        std::string targetType = "c");
 
     void disconnect() override;
     void sendPointer(int x, int y, uint32_t buttonMask) override;
@@ -41,6 +44,10 @@ public:
     void setSpeedMode(bool speedMode) override;
     SessionStats stats() const override;
     Framebuffer& framebuffer() override { return fb_; }
+
+    void submitRequiredParams(const std::vector<std::pair<std::string, std::string>>& values) override;
+    void cancelRequiredParams() override;
+    bool isUnencrypted() const noexcept override { return unencrypted_.load(); }
 
 private:
     struct PendingImageStream {
@@ -64,11 +71,18 @@ private:
         int h = 0;
     };
 
+    struct LayerPath {
+        std::vector<RectOp> rects;
+        bool pathClosed = false;
+    };
+
     void enqueueSend(std::string wire, bool highPriority);
-    void readerLoop(std::string wsUrl);
+    void readerLoop(std::string wsUrl, std::shared_ptr<std::atomic<bool>> cancelFlag);
     void writerLoop();
     void handleInstruction(GuacInstruction&& instr);
-    void notifyState(SessionState state, const std::string& msg);
+    void stopAllParsers() noexcept;
+    void notifyStateEvent(const SessionStateEvent& ev);
+    void setTunnelState(const std::string& stateLabel);
     static int64_t nowMs() noexcept;
 
     HttpClient& http_;
@@ -79,6 +93,13 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> speedMode_{true};
+    std::atomic<bool> unencrypted_{false};
+    std::atomic<int> nextOutboundStream_{1};
+    std::atomic<uint64_t> rxInstructions_{0};
+    std::atomic<uint64_t> txInstructions_{0};
+
+    std::mutex cancelMu_;
+    std::shared_ptr<std::atomic<bool>> cancelFlag_;
 
     std::mutex wsMu_;
     std::shared_ptr<IWebSocket> ws_;
@@ -92,6 +113,14 @@ private:
     int pendingMoveX_ = 0;
     int pendingMoveY_ = 0;
     uint32_t pendingMoveMask_ = 0;
+    bool sendDisconnectOnExit_ = false;
+
+    std::mutex writerDoneMu_;
+    std::condition_variable writerDoneCv_;
+    bool writerActive_ = false;
+
+    std::mutex requiredMu_;
+    std::vector<std::string> pendingRequiredParams_;
 
     std::thread readerThread_;
     std::thread writerThread_;
@@ -99,9 +128,13 @@ private:
     // Protocol state (accessed only on readerThread_)
     std::unordered_map<int, PendingImageStream> imgStreams_;
     std::unordered_map<int, PendingClipStream> clipStreams_;
-    std::unordered_map<int, RectOp> layerRects_;
-    int nextOutboundStream_ = 1;
-    int64_t lastPingSentMs_ = 0;
+    std::unordered_map<int, LayerPath> layerRects_;
+    std::unordered_map<int, GuacParser> nestedParsers_;
+    int nestDepth_ = 0;
+    std::string tunnelUuid_;
+    std::optional<int64_t> lastAckedSyncTs_;
+    bool reachedConnected_ = false;
+    bool terminalErrorEmitted_ = false;
     int64_t fpsWindowStartMs_ = 0;
     int fpsFrames_ = 0;
 

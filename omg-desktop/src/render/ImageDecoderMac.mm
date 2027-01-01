@@ -5,6 +5,15 @@
 
 namespace omg {
 
+namespace {
+constexpr uint64_t kMaxDecodedPixels = 64ull * 1024ull * 1024ull;
+} // namespace
+
+bool supportsWebpDecode() noexcept
+{
+    return true;
+}
+
 bool decodeEncodedImage(const uint8_t* bytes, size_t len, DecodedImage& out)
 {
     if (!bytes || len == 0 || len > 64u * 1024u * 1024u) {
@@ -25,7 +34,8 @@ bool decodeEncodedImage(const uint8_t* bytes, size_t len, DecodedImage& out)
 
     const size_t w = CGImageGetWidth(image);
     const size_t h = CGImageGetHeight(image);
-    if (w == 0 || h == 0 || w > 16384 || h > 16384) {
+    const uint64_t pixels = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+    if (w == 0 || h == 0 || w > 16384 || h > 16384 || pixels > kMaxDecodedPixels) {
         CGImageRelease(image);
         return false;
     }
