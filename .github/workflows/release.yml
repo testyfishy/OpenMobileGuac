@@ -402,19 +402,17 @@ jobs:
           X86_SHA="$(awk -v f="OMG-Desktop-${VERSION}-win-x86.exe" '$2==f {print $1}' "$sums")"
           MAC_SHA="$(awk -v f="OMG-Desktop-${VERSION}-macos-universal.zip" '$2==f {print $1}' "$sums")"
 
-          cat >> "$notes" <<EOF
-
-## Portable Desktop Clients (Zero-Install C++20)
-
-- **Windows on ARM64 (Surface / Snapdragon):** \`OMG-Desktop-${VERSION}-win-arm64.exe\` (single portable \`.exe\`, zero dependencies)
-  - SHA-256: \`${ARM64_SHA}\`
-- **Windows x64 (Intel / AMD 64-bit):** \`OMG-Desktop-${VERSION}-win-x64.exe\` (single portable \`.exe\`, zero dependencies)
-  - SHA-256: \`${X64_SHA}\`
-- **Windows x86 (32-bit universal Windows):** \`OMG-Desktop-${VERSION}-win-x86.exe\` (single portable \`.exe\`, runs on x86/x64/ARM64)
-  - SHA-256: \`${X86_SHA}\`
-- **macOS Universal (Apple Silicon + Intel):** \`OMG-Desktop-${VERSION}-macos-universal.zip\` (unzip and run \`OMG-Desktop.app\`, Metal CAS + Cocoa)
-  - SHA-256: \`${MAC_SHA}\`
-EOF
+          {
+            printf '\n## Portable Desktop Clients (Zero-Install C++20)\n\n'
+            printf -- '- **Windows on ARM64 (Surface / Snapdragon):** `OMG-Desktop-%s-win-arm64.exe` (single portable `.exe`, zero dependencies)\n' "$VERSION"
+            printf -- '  - SHA-256: `%s`\n' "$ARM64_SHA"
+            printf -- '- **Windows x64 (Intel / AMD 64-bit):** `OMG-Desktop-%s-win-x64.exe` (single portable `.exe`, zero dependencies)\n' "$VERSION"
+            printf -- '  - SHA-256: `%s`\n' "$X64_SHA"
+            printf -- '- **Windows x86 (32-bit universal Windows):** `OMG-Desktop-%s-win-x86.exe` (single portable `.exe`, runs on x86/x64/ARM64)\n' "$VERSION"
+            printf -- '  - SHA-256: `%s`\n' "$X86_SHA"
+            printf -- '- **macOS Universal (Apple Silicon + Intel):** `OMG-Desktop-%s-macos-universal.zip` (unzip and run `OMG-Desktop.app`, Metal CAS + Cocoa)\n' "$VERSION"
+            printf -- '  - SHA-256: `%s`\n' "$MAC_SHA"
+          } >> "$notes"
 
           title="Open Mobile Guac ${VERSION}"
           if [[ "$IS_PRERELEASE" == "true" ]]; then
