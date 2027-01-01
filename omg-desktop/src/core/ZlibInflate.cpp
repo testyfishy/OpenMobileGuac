@@ -75,6 +75,13 @@ bool ZlibInflater::HuffmanTable::build(const uint8_t* lengths, int numSymbols)
         return true;
     }
 
+    // Kraft inequality check: reject over-subscribed Huffman trees
+    int left = 1;
+    for (int bits = 1; bits <= maxBits; ++bits) {
+        left = (left << 1) - static_cast<int>(counts[bits]);
+        if (left < 0) return false;
+    }
+
     uint16_t offsets[16]{};
     uint16_t total = 0;
     for (int bits = 1; bits <= 15; ++bits) {
@@ -209,6 +216,9 @@ bool ZlibInflater::inflate(
     if (!input || inputLen == 0) {
         return true;
     }
+    if (finished_) {
+        return false;
+    }
 
     size_t startPos = 0;
     if (!headerParsed_) {
@@ -234,6 +244,10 @@ bool ZlibInflater::inflate(
     const size_t historySize = window_.size();
     std::vector<uint8_t>& buf = window_;
     const size_t outStart = historySize;
+    auto rollback = [&]() {
+        buf.resize(historySize);
+        return false;
+    };
 
     while (!finished_) {
         if (!br.ensureBits(3)) {
@@ -250,13 +264,13 @@ bool ZlibInflater::inflate(
             br.bitBuf = 0;
             br.bitCount = 0;
 
-            if (br.pos + 4 > br.len) return false;
+            if (br.pos + 4 > br.len) return rollback();
             const uint16_t len = static_cast<uint16_t>(br.data[br.pos] | (br.data[br.pos + 1] << 8));
             const uint16_t nlen = static_cast<uint16_t>(br.data[br.pos + 2] | (br.data[br.pos + 3] << 8));
             br.pos += 4;
-            if (static_cast<uint16_t>(len ^ 0xFFFFu) != nlen) return false;
-            if (br.pos + len > br.len) return false;
-            if ((buf.size() - outStart) + len > maxOutputBytes) return false;
+            if (static_cast<uint16_t>(len ^ 0xFFFFu) != nlen) return rollback();
+            if (br.pos + len > br.len) return rollback();
+            if ((buf.size() - outStart) + len > maxOutputBytes) return rollback();
 
             if (len > 0) {
                 const size_t oldSz = buf.size();
@@ -279,80 +293,80 @@ bool ZlibInflater::inflate(
             litTbl = &fixedLitTable();
             distTbl = &fixedDistTable();
         } else if (btype == 2) {
-            if (!br.ensureBits(14)) return false;
+            if (!br.ensureBits(14)) return rollback();
             const int hlit = static_cast<int>(br.readBits(5)) + 257;
             const int hdist = static_cast<int>(br.readBits(5)) + 1;
             const int hclen = static_cast<int>(br.readBits(4)) + 4;
-            if (hlit > 286 || hdist > 30) return false;
+            if (hlit > 286 || hdist > 32) return rollback();
 
             uint8_t clLens[19]{};
             for (int i = 0; i < hclen; ++i) {
-                if (!br.ensureBits(3)) return false;
+                if (!br.ensureBits(3)) return rollback();
                 clLens[kClOrder[i]] = static_cast<uint8_t>(br.readBits(3));
             }
-            if (!clTable_.build(clLens, 19)) return false;
+            if (!clTable_.build(clLens, 19)) return rollback();
 
             uint8_t allLens[320]{};
             const int totalCodes = hlit + hdist;
             int idx = 0;
             while (idx < totalCodes) {
                 int sym = 0;
-                if (!br.decodeSymbol(clTable_, sym)) return false;
+                if (!br.decodeSymbol(clTable_, sym)) return rollback();
                 if (sym < 16) {
                     allLens[idx++] = static_cast<uint8_t>(sym);
                 } else if (sym == 16) {
-                    if (idx == 0 || !br.ensureBits(2)) return false;
+                    if (idx == 0 || !br.ensureBits(2)) return rollback();
                     const int rep = static_cast<int>(br.readBits(2)) + 3;
-                    if (idx + rep > totalCodes) return false;
+                    if (idx + rep > totalCodes) return rollback();
                     const uint8_t prev = allLens[idx - 1];
                     for (int r = 0; r < rep; ++r) allLens[idx++] = prev;
                 } else if (sym == 17) {
-                    if (!br.ensureBits(3)) return false;
+                    if (!br.ensureBits(3)) return rollback();
                     const int rep = static_cast<int>(br.readBits(3)) + 3;
-                    if (idx + rep > totalCodes) return false;
+                    if (idx + rep > totalCodes) return rollback();
                     for (int r = 0; r < rep; ++r) allLens[idx++] = 0;
                 } else if (sym == 18) {
-                    if (!br.ensureBits(7)) return false;
+                    if (!br.ensureBits(7)) return rollback();
                     const int rep = static_cast<int>(br.readBits(7)) + 11;
-                    if (idx + rep > totalCodes) return false;
+                    if (idx + rep > totalCodes) return rollback();
                     for (int r = 0; r < rep; ++r) allLens[idx++] = 0;
                 } else {
-                    return false;
+                    return rollback();
                 }
             }
 
-            if (!dynLit_.build(allLens, hlit)) return false;
-            if (!dynDist_.build(allLens + hlit, hdist)) return false;
+            if (!dynLit_.build(allLens, hlit)) return rollback();
+            if (!dynDist_.build(allLens + hlit, hdist)) return rollback();
             litTbl = &dynLit_;
             distTbl = &dynDist_;
         } else {
-            return false;
+            return rollback();
         }
 
         while (true) {
             int sym = 0;
-            if (!br.decodeSymbol(*litTbl, sym)) return false;
+            if (!br.decodeSymbol(*litTbl, sym)) return rollback();
             if (sym < 256) {
-                if ((buf.size() - outStart) + 1 > maxOutputBytes) return false;
+                if ((buf.size() - outStart) + 1 > maxOutputBytes) return rollback();
                 buf.push_back(static_cast<uint8_t>(sym));
             } else if (sym == 256) {
                 break;
             } else {
                 const int lenIdx = sym - 257;
-                if (lenIdx < 0 || lenIdx >= 29) return false;
+                if (lenIdx < 0 || lenIdx >= 29) return rollback();
                 const uint8_t extraL = kLenExtra[lenIdx];
-                if (extraL > 0 && !br.ensureBits(extraL)) return false;
+                if (extraL > 0 && !br.ensureBits(extraL)) return rollback();
                 const size_t length = static_cast<size_t>(kLenBase[lenIdx]) + br.readBits(extraL);
 
                 int dSym = 0;
-                if (!br.decodeSymbol(*distTbl, dSym)) return false;
-                if (dSym < 0 || dSym >= 30) return false;
+                if (!br.decodeSymbol(*distTbl, dSym)) return rollback();
+                if (dSym < 0 || dSym >= 30) return rollback();
                 const uint8_t extraD = kDistExtra[dSym];
-                if (extraD > 0 && !br.ensureBits(extraD)) return false;
+                if (extraD > 0 && !br.ensureBits(extraD)) return rollback();
                 const size_t dist = static_cast<size_t>(kDistBase[dSym]) + br.readBits(extraD);
 
-                if (dist == 0 || dist > buf.size()) return false;
-                if ((buf.size() - outStart) + length > maxOutputBytes) return false;
+                if (dist == 0 || dist > buf.size()) return rollback();
+                if ((buf.size() - outStart) + length > maxOutputBytes) return rollback();
 
                 const size_t writePos = buf.size();
                 buf.resize(writePos + length);

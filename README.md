@@ -1,6 +1,6 @@
 # OpenMobileGuac
 
-**A fast, free, open-source mobile remote desktop client for [Apache Guacamole](https://guacamole.apache.org/) and Direct Native VNC on iOS, iPadOS, and Android.**
+**A fast, free, open-source remote desktop client for [Apache Guacamole](https://guacamole.apache.org/) and Direct Native VNC across iOS, iPadOS, Android, Windows, and macOS.**
 
 Built to feel native on phones, foldables, and tablets — with razor-sharp GPU text rendering, keyboard-free on-device voice dictation, zero-latency LAN VNC, and strict local-first privacy.
 

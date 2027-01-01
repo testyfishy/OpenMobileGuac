@@ -47,7 +47,7 @@ private:
         int layer = 0;
         int x = 0;
         int y = 0;
-        int channelMask = 12; // GUAC_COMP_OVER
+        int channelMask = 14; // GUAC_COMP_OVER (0x0E)
         std::string mimetype;
         std::vector<uint8_t> encoded;
     };
@@ -81,7 +81,8 @@ private:
     std::atomic<bool> speedMode_{true};
 
     std::mutex wsMu_;
-    std::unique_ptr<IWebSocket> ws_;
+    std::shared_ptr<IWebSocket> ws_;
+    std::mutex threadMu_;
 
     std::mutex sendMu_;
     std::condition_variable sendCv_;

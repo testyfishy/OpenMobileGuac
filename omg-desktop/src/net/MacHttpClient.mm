@@ -9,14 +9,34 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 
-@interface OmgTlsDelegate : NSObject <NSURLSessionDelegate>
-@property (nonatomic, assign) omg::ConfigStore* store;
-@property (nonatomic, assign) omg::TlsTrustPromptFn* trustPrompt;
+namespace {
+
+struct DelegateShared {
+    std::mutex mu;
+    omg::ConfigStore* store = nullptr;
+    omg::TlsTrustPromptFn trustPrompt;
+    std::atomic<bool> inTlsPrompt{false};
+};
+
+struct WsOpenWaiter {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool opened = false;
+    std::string error;
+};
+
+} // namespace
+
+@interface OmgSessionDelegate : NSObject <NSURLSessionDelegate, NSURLSessionWebSocketDelegate>
+@property (nonatomic, assign) std::shared_ptr<DelegateShared> shared;
+@property (nonatomic, assign) std::shared_ptr<WsOpenWaiter> openWaiter;
 @end
 
-@implementation OmgTlsDelegate
+@implementation OmgSessionDelegate
 
 - (void)URLSession:(NSURLSession*)session
     didReceiveChallenge:(NSURLAuthenticationChallenge*)challenge
@@ -30,12 +50,6 @@
     }
 
     SecTrustRef trust = space.serverTrust;
-    if (SecTrustEvaluateWithError(trust, nil)) {
-        completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:trust]);
-        return;
-    }
-
-    // Extract leaf certificate SHA-256 fingerprint
     NSString* host = space.host ?: @"";
     NSInteger port = space.port > 0 ? space.port : 443;
     std::string hostKey = omg::toLowerAscii(host.UTF8String) + ":" + std::to_string(port);
@@ -52,32 +66,85 @@
     }
     if (chain) CFRelease(chain);
 
-    bool ok = false;
-    bool mismatch = false;
-    if (!fp.empty() && self.store) {
-        const auto st = self.store->checkTlsPin(hostKey, fp);
-        if (st == omg::ConfigStore::PinStatus::Match) {
-            ok = true;
-        } else if (st == omg::ConfigStore::PinStatus::Mismatch) {
-            mismatch = true;
-        }
+    omg::ConfigStore* store = nullptr;
+    omg::TlsTrustPromptFn prompt;
+    if (self.shared) {
+        std::lock_guard<std::mutex> lock(self.shared->mu);
+        store = self.shared->store;
+        prompt = self.shared->trustPrompt;
     }
-    if (!ok && !fp.empty() && self.trustPrompt && *self.trustPrompt) {
-        if ((*self.trustPrompt)(hostKey, fp, mismatch)) {
-            if (self.store) {
-                self.store->trustTlsPin(hostKey, fp);
-                if (!self.store->activePath().empty()) {
-                    self.store->save(self.store->activePath());
-                }
-            }
-            ok = true;
+
+    // Check existing TLS pin FIRST (even if CA-signed, catch unexpected cert rotation!)
+    bool hasExistingPin = false;
+    bool pinMatches = false;
+    if (store && !fp.empty()) {
+        const auto st = store->checkTlsPin(hostKey, fp);
+        hasExistingPin = (st != omg::ConfigStore::PinStatus::Unknown);
+        pinMatches = (st == omg::ConfigStore::PinStatus::Match);
+    }
+
+    if (pinMatches) {
+        completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:trust]);
+        return;
+    }
+
+    if (!hasExistingPin && SecTrustEvaluateWithError(trust, nil)) {
+        completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:trust]);
+        return;
+    }
+
+    bool accepted = false;
+    if (!fp.empty() && prompt) {
+        if (self.shared) self.shared->inTlsPrompt.store(true);
+        accepted = prompt(hostKey, fp, hasExistingPin);
+        if (self.shared) self.shared->inTlsPrompt.store(false);
+        if (accepted && store) {
+            store->trustTlsPin(hostKey, fp);
+            const std::string ap = store->activePath();
+            if (!ap.empty()) store->save(ap);
         }
     }
 
-    if (ok) {
+    if (accepted) {
         completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:trust]);
     } else {
         completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+    }
+}
+
+- (void)URLSession:(NSURLSession*)session
+     webSocketTask:(NSURLSessionWebSocketTask*)webSocketTask
+    didOpenWithProtocol:(NSString*)protocol
+{
+    (void)session;
+    (void)webSocketTask;
+    (void)protocol;
+    if (auto w = self.openWaiter) {
+        std::lock_guard<std::mutex> lock(w->mu);
+        if (!w->done) {
+            w->done = true;
+            w->opened = true;
+            w->cv.notify_all();
+        }
+    }
+}
+
+- (void)URLSession:(NSURLSession*)session
+              task:(NSURLSessionTask*)task
+    didCompleteWithError:(NSError*)error
+{
+    (void)session;
+    (void)task;
+    if (auto w = self.openWaiter) {
+        std::lock_guard<std::mutex> lock(w->mu);
+        if (!w->done) {
+            w->done = true;
+            w->opened = false;
+            w->error = (error && error.localizedDescription)
+                ? error.localizedDescription.UTF8String
+                : "WebSocket connection failed";
+            w->cv.notify_all();
+        }
     }
 }
 
@@ -87,63 +154,95 @@ namespace omg {
 
 namespace {
 
+// All mutable state lives inside a shared_ptr so async NSURLSession completion blocks
+// NEVER dereference freed `this` after ~MacWebSocket().
 class MacWebSocket final : public IWebSocket {
 public:
-    explicit MacWebSocket(NSURLSessionWebSocketTask* task) : task_(task)
+    struct State {
+        NSURLSession* session = nil;
+        NSURLSessionWebSocketTask* task = nil;
+        std::atomic<bool> closed{false};
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::string> inbox;
+    };
+
+    MacWebSocket(NSURLSession* session, NSURLSessionWebSocketTask* task)
+        : state_(std::make_shared<State>())
     {
-        scheduleReceive();
+        state_->session = session;
+        state_->task = task;
+        scheduleReceive(state_);
     }
 
     ~MacWebSocket() override { close(); }
 
     bool sendText(std::string_view text) override
     {
-        if (closed_.load()) return false;
+        auto st = state_;
+        if (!st || st->closed.load()) return false;
         @autoreleasepool {
             NSString* str = [[NSString alloc] initWithBytes:text.data()
                                                      length:text.size()
                                                    encoding:NSUTF8StringEncoding];
             if (!str) return false;
             NSURLSessionWebSocketMessage* msg = [[NSURLSessionWebSocketMessage alloc] initWithString:str];
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            __block bool ok = true;
-            [task_ sendMessage:msg completionHandler:^(NSError* err) {
-                if (err) ok = false;
-                dispatch_semaphore_signal(sem);
+
+            struct SendResult {
+                std::mutex mu;
+                std::condition_variable cv;
+                bool done = false;
+                bool ok = false;
+            };
+            auto res = std::make_shared<SendResult>();
+            [st->task sendMessage:msg completionHandler:^(NSError* err) {
+                std::lock_guard<std::mutex> lock(res->mu);
+                res->done = true;
+                res->ok = (err == nil);
+                res->cv.notify_all();
             }];
-            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
-            return ok && !closed_.load();
+
+            std::unique_lock<std::mutex> lock(res->mu);
+            const bool completed = res->cv.wait_for(lock, std::chrono::seconds(10), [&] {
+                return res->done || st->closed.load();
+            });
+            return completed && res->ok && !st->closed.load();
         }
     }
 
     bool receiveText(std::string& outChunk) override
     {
-        std::unique_lock<std::mutex> lock(mu_);
-        cv_.wait(lock, [&] { return closed_.load() || !inbox_.empty(); });
-        if (inbox_.empty()) return false;
-        outChunk = std::move(inbox_.front());
-        inbox_.pop_front();
+        auto st = state_;
+        if (!st) return false;
+        std::unique_lock<std::mutex> lock(st->mu);
+        st->cv.wait(lock, [&] { return st->closed.load() || !st->inbox.empty(); });
+        if (st->inbox.empty()) return false;
+        outChunk = std::move(st->inbox.front());
+        st->inbox.pop_front();
         return true;
     }
 
     void close() override
     {
-        if (!closed_.exchange(true)) {
+        auto st = state_;
+        if (!st) return;
+        if (!st->closed.exchange(true)) {
             @autoreleasepool {
-                [task_ cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
+                [st->task cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
+                [st->session invalidateAndCancel];
             }
-            cv_.notify_all();
+            st->cv.notify_all();
         }
     }
 
 private:
-    void scheduleReceive()
+    static void scheduleReceive(std::shared_ptr<State> st)
     {
-        if (closed_.load()) return;
-        [task_ receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage* message, NSError* error) {
+        if (!st || st->closed.load()) return;
+        [st->task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage* message, NSError* error) {
             if (error || !message) {
-                this->closed_.store(true);
-                this->cv_.notify_all();
+                st->closed.store(true);
+                st->cv.notify_all();
                 return;
             }
             std::string chunk;
@@ -154,20 +253,16 @@ private:
             }
             if (!chunk.empty()) {
                 {
-                    std::lock_guard<std::mutex> lock(this->mu_);
-                    this->inbox_.push_back(std::move(chunk));
+                    std::lock_guard<std::mutex> lock(st->mu);
+                    st->inbox.push_back(std::move(chunk));
                 }
-                this->cv_.notify_one();
+                st->cv.notify_one();
             }
-            this->scheduleReceive();
+            scheduleReceive(st);
         }];
     }
 
-    NSURLSessionWebSocketTask* task_ = nil;
-    std::atomic<bool> closed_{false};
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::deque<std::string> inbox_;
+    std::shared_ptr<State> state_;
 };
 
 } // namespace
@@ -198,12 +293,14 @@ ParsedUrl parseHttpOrWsUrl(std::string_view url)
 }
 
 struct HttpClient::Impl {
-    OmgTlsDelegate* delegate = nil;
+    std::shared_ptr<DelegateShared> shared = std::make_shared<DelegateShared>();
+    OmgSessionDelegate* delegate = nil;
     NSURLSession* session = nil;
 
     Impl()
     {
-        delegate = [[OmgTlsDelegate alloc] init];
+        delegate = [[OmgSessionDelegate alloc] init];
+        delegate.shared = shared;
         NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         cfg.HTTPAdditionalHeaders = @{
             @"User-Agent": [NSString stringWithFormat:@"OpenMobileGuac-Desktop/%s", OMG_DESKTOP_VERSION]
@@ -213,6 +310,11 @@ struct HttpClient::Impl {
 
     ~Impl()
     {
+        {
+            std::lock_guard<std::mutex> lock(shared->mu);
+            shared->store = nullptr;
+            shared->trustPrompt = nullptr;
+        }
         [session invalidateAndCancel];
         session = nil;
         delegate = nil;
@@ -230,16 +332,27 @@ HttpResponse HttpClient::request(
     std::string_view guacToken,
     int timeoutMs)
 {
-    HttpResponse res;
-    impl_->delegate.store = store_;
-    impl_->delegate.trustPrompt = &trustPrompt_;
+    {
+        std::lock_guard<std::mutex> lock(impl_->shared->mu);
+        impl_->shared->store = store_;
+        impl_->shared->trustPrompt = trustPrompt_;
+    }
+
+    struct ReqState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        HttpResponse resp;
+    };
+    auto st = std::make_shared<ReqState>();
 
     @autoreleasepool {
         NSString* urlStr = [[NSString alloc] initWithBytes:url.data() length:url.size() encoding:NSUTF8StringEncoding];
         NSURL* nsUrl = urlStr ? [NSURL URLWithString:urlStr] : nil;
         if (!nsUrl) {
-            res.errorMessage = "Invalid URL";
-            return res;
+            HttpResponse r;
+            r.errorMessage = "Invalid URL";
+            return r;
         }
 
         NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:nsUrl];
@@ -257,10 +370,9 @@ HttpResponse HttpClient::request(
             req.HTTPBody = [NSData dataWithBytes:body.data() length:body.size()];
         }
 
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        __block HttpResponse out;
         NSURLSessionDataTask* task = [impl_->session dataTaskWithRequest:req
             completionHandler:^(NSData* data, NSURLResponse* response, NSError* error) {
+                HttpResponse out;
                 if (error) {
                     out.errorMessage = error.localizedDescription ? error.localizedDescription.UTF8String : "Network error";
                     if (error.code == NSURLErrorServerCertificateUntrusted
@@ -275,23 +387,46 @@ HttpResponse HttpClient::request(
                         out.body.assign(static_cast<const char*>(data.bytes), data.length);
                     }
                 }
-                dispatch_semaphore_signal(sem);
+                {
+                    std::lock_guard<std::mutex> lock(st->mu);
+                    st->resp = std::move(out);
+                    st->done = true;
+                }
+                st->cv.notify_all();
             }];
         [task resume];
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(timeoutMs + 2000) * NSEC_PER_MSEC));
-        res = std::move(out);
+
+        // Wait cleanly while pausing timeout clock if user is answering an interactive TLS trust prompt
+        int elapsedMs = 0;
+        const int maxWaitMs = timeoutMs + 3000;
+        std::unique_lock<std::mutex> lock(st->mu);
+        while (!st->done && elapsedMs < maxWaitMs) {
+            st->cv.wait_for(lock, std::chrono::milliseconds(100));
+            if (!impl_->shared->inTlsPrompt.load()) {
+                elapsedMs += 100;
+            }
+        }
+        if (!st->done) {
+            [task cancel];
+            HttpResponse r;
+            r.errorMessage = "Request timed out";
+            return r;
+        }
+        return std::move(st->resp);
     }
-    return res;
 }
 
 std::unique_ptr<IWebSocket> HttpClient::openWebSocket(
     std::string_view wsUrl,
     std::string_view subprotocol,
-    int,
+    int timeoutMs,
     std::string& outError)
 {
-    impl_->delegate.store = store_;
-    impl_->delegate.trustPrompt = &trustPrompt_;
+    {
+        std::lock_guard<std::mutex> lock(impl_->shared->mu);
+        impl_->shared->store = store_;
+        impl_->shared->trustPrompt = trustPrompt_;
+    }
 
     @autoreleasepool {
         NSString* urlStr = [[NSString alloc] initWithBytes:wsUrl.data() length:wsUrl.size() encoding:NSUTF8StringEncoding];
@@ -300,15 +435,42 @@ std::unique_ptr<IWebSocket> HttpClient::openWebSocket(
             outError = "Invalid WebSocket URL";
             return nullptr;
         }
+
+        auto waiter = std::make_shared<WsOpenWaiter>();
+        OmgSessionDelegate* wsDelegate = [[OmgSessionDelegate alloc] init];
+        wsDelegate.shared = impl_->shared;
+        wsDelegate.openWaiter = waiter;
+
+        NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        NSURLSession* wsSession = [NSURLSession sessionWithConfiguration:cfg delegate:wsDelegate delegateQueue:nil];
+
         NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:nsUrl];
         if (!subprotocol.empty()) {
             [req setValue:[[NSString alloc] initWithBytes:subprotocol.data() length:subprotocol.size() encoding:NSUTF8StringEncoding]
        forHTTPHeaderField:@"Sec-WebSocket-Protocol"];
         }
-        NSURLSessionWebSocketTask* task = [impl_->session webSocketTaskWithRequest:req];
+
+        NSURLSessionWebSocketTask* task = [wsSession webSocketTaskWithRequest:req];
         task.maximumMessageSize = 16 * 1024 * 1024;
         [task resume];
-        return std::make_unique<MacWebSocket>(task);
+
+        int elapsedMs = 0;
+        std::unique_lock<std::mutex> lock(waiter->mu);
+        while (!waiter->done && elapsedMs < timeoutMs) {
+            waiter->cv.wait_for(lock, std::chrono::milliseconds(100));
+            if (!impl_->shared->inTlsPrompt.load()) {
+                elapsedMs += 100;
+            }
+        }
+        if (!waiter->done || !waiter->opened) {
+            outError = waiter->done ? waiter->error : "WebSocket connection timed out";
+            [task cancel];
+            [wsSession invalidateAndCancel];
+            return nullptr;
+        }
+
+        wsDelegate.openWaiter = nullptr;
+        return std::make_unique<MacWebSocket>(wsSession, task);
     }
 }
 

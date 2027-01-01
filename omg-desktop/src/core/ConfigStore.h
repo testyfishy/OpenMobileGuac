@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -31,9 +32,9 @@ struct AppPreferences {
     bool captureKeyboard = false;
     bool scaleFit = true;
     bool syncClipboard = true;
-    bool macSwapCmdCtrl = true; // On macOS, map Command -> Ctrl for Windows/Linux remote hosts
-    int windowWidth = 1280;
-    int windowHeight = 820;
+    bool macSwapCmdCtrl = true;
+    int windowWidth = 1120;
+    int windowHeight = 720;
 };
 
 class ConfigStore {
@@ -43,9 +44,10 @@ public:
     bool load(const std::string& utf8Path);
     bool save(const std::string& utf8Path) const;
 
-    const std::string& activePath() const noexcept { return activePath_; }
-    bool isPortableLocation() const noexcept { return portableLocation_; }
+    std::string activePath() const;
+    bool isPortableLocation() const noexcept;
 
+    // UI-thread accessors (synchronized internally for cross-thread TLS pin / save safety)
     std::vector<ServerProfile>& profiles() noexcept { return profiles_; }
     const std::vector<ServerProfile>& profiles() const noexcept { return profiles_; }
     ServerProfile* findProfile(std::string_view id);
@@ -61,6 +63,7 @@ public:
     std::optional<std::string> getTlsPin(std::string_view hostKey) const;
 
 private:
+    mutable std::recursive_mutex mu_;
     std::string activePath_;
     bool portableLocation_ = true;
     std::vector<ServerProfile> profiles_;

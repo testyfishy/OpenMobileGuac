@@ -4,71 +4,74 @@
 
 #include <CommonCrypto/CommonCryptor.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <CommonCrypto/CommonHMAC.h>
 #include <Security/Security.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <array>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace omg {
 
 namespace {
 
-// Derives a machine/user-scoped 32-byte AES key (stored in macOS Keychain when available,
-// with a deterministic per-user fallback for headless CI / sandboxed portable runs).
-std::array<uint8_t, 32> deriveLocalMasterKey()
+constexpr uint8_t kEnvelopeVersion = 0x01;
+
+// Loads or atomically creates a 0600 per-user 256-bit random master key once per process.
+// Avoids ad-hoc Keychain prompt spam across updates while never using a predictable static hash.
+const std::array<uint8_t, 32>& cachedMasterKey()
 {
-    std::array<uint8_t, 32> key{};
+    static std::array<uint8_t, 32> gKey{};
+    static std::once_flag gOnce;
+    std::call_once(gOnce, [] {
+        const char* home = std::getenv("HOME");
+        const std::string base = home ? std::string(home) : "/tmp";
+        const std::string appSupport = base + "/Library/Application Support";
+        const std::string dir = appSupport + "/OpenMobileGuac";
+        mkdir(appSupport.c_str(), 0700);
+        mkdir(dir.c_str(), 0700);
+        const std::string keyPath = dir + "/.master.key";
 
-    CFStringRef service = CFSTR("com.openmobileguac.desktop.masterkey");
-    CFStringRef account = CFSTR("default");
-
-    const void* queryKeys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecReturnData, kSecMatchLimit};
-    const void* queryVals[] = {kSecClassGenericPassword, service, account, kCFBooleanTrue, kSecMatchLimitOne};
-    CFDictionaryRef query = CFDictionaryCreate(
-        kCFAllocatorDefault, queryKeys, queryVals, 5, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-
-    CFTypeRef result = nullptr;
-    if (query && SecItemCopyMatching(query, &result) == errSecSuccess && result) {
-        if (CFGetTypeID(result) == CFDataGetTypeID()) {
-            CFDataRef data = static_cast<CFDataRef>(result);
-            if (CFDataGetLength(data) == 32) {
-                std::memcpy(key.data(), CFDataGetBytePtr(data), 32);
-                CFRelease(result);
-                CFRelease(query);
-                return key;
+        // Try reading existing 0600 master key
+        const int rfd = ::open(keyPath.c_str(), O_RDONLY);
+        if (rfd >= 0) {
+            const ssize_t n = ::read(rfd, gKey.data(), gKey.size());
+            ::close(rfd);
+            if (n == static_cast<ssize_t>(gKey.size())) {
+                return;
             }
         }
-        CFRelease(result);
-    }
-    if (query) CFRelease(query);
 
-    // Generate a fresh random 32-byte key and attempt to persist it in Keychain
-    if (SecRandomCopyBytes(kSecRandomDefault, key.size(), key.data()) == errSecSuccess) {
-        CFDataRef keyData = CFDataCreate(kCFAllocatorDefault, key.data(), static_cast<CFIndex>(key.size()));
-        if (keyData) {
-            const void* addKeys[] = {kSecClass, kSecAttrService, kSecAttrAccount, kSecValueData};
-            const void* addVals[] = {kSecClassGenericPassword, service, account, keyData};
-            CFDictionaryRef addDict = CFDictionaryCreate(
-                kCFAllocatorDefault, addKeys, addVals, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-            if (addDict) {
-                OSStatus st = SecItemAdd(addDict, nullptr);
-                CFRelease(addDict);
-                CFRelease(keyData);
-                if (st == errSecSuccess) {
-                    return key;
-                }
+        // Generate fresh 256-bit CSPRNG key and persist atomically with 0600 permissions
+        if (SecRandomCopyBytes(kSecRandomDefault, gKey.size(), gKey.data()) == errSecSuccess) {
+            const int wfd = ::open(keyPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (wfd >= 0) {
+                (void)::write(wfd, gKey.data(), gKey.size());
+                ::fsync(wfd);
+                ::close(wfd);
             } else {
-                CFRelease(keyData);
+                // Another process created it concurrently; re-read
+                const int rfd2 = ::open(keyPath.c_str(), O_RDONLY);
+                if (rfd2 >= 0) {
+                    (void)::read(rfd2, gKey.data(), gKey.size());
+                    ::close(rfd2);
+                }
             }
         }
-    }
+    });
+    return gKey;
+}
 
-    // Deterministic per-user fallback when Keychain is unavailable (e.g. headless CI runner)
-    const std::string seed = std::string("omg-desktop-mac-uid-") + std::to_string(getuid());
-    CC_SHA256(seed.data(), static_cast<CC_LONG>(seed.size()), key.data());
-    return key;
+bool constantTimeEqual(const uint8_t* a, const uint8_t* b, size_t n) noexcept
+{
+    uint8_t diff = 0;
+    for (size_t i = 0; i < n; ++i) diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+    return diff == 0;
 }
 
 } // namespace
@@ -91,68 +94,68 @@ std::string sha256ColonHex(const uint8_t* data, size_t len)
 
 std::optional<std::string> protectSecretToBase64(std::string_view plaintext)
 {
-    if (plaintext.empty()) {
-        return std::string();
-    }
-    const auto key = deriveLocalMasterKey();
+    if (plaintext.empty()) return std::string();
+
+    const auto& key = cachedMasterKey();
     std::array<uint8_t, kCCBlockSizeAES128> iv{};
     if (SecRandomCopyBytes(kSecRandomDefault, iv.size(), iv.data()) != errSecSuccess) {
         return std::nullopt;
     }
 
-    std::vector<uint8_t> buf(iv.size() + plaintext.size() + kCCBlockSizeAES128);
-    std::memcpy(buf.data(), iv.data(), iv.size());
+    // Encrypt-then-MAC format: [0x01][16-byte IV][ciphertext][32-byte HMAC-SHA256]
+    std::vector<uint8_t> buf(1 + iv.size() + plaintext.size() + kCCBlockSizeAES128 + CC_SHA256_DIGEST_LENGTH);
+    buf[0] = kEnvelopeVersion;
+    std::memcpy(buf.data() + 1, iv.data(), iv.size());
 
-    size_t outLen = 0;
+    size_t ctLen = 0;
     const CCCryptorStatus st = CCCrypt(
-        kCCEncrypt,
-        kCCAlgorithmAES,
-        kCCOptionPKCS7Padding,
-        key.data(),
-        key.size(),
-        iv.data(),
-        plaintext.data(),
-        plaintext.size(),
-        buf.data() + iv.size(),
-        buf.size() - iv.size(),
-        &outLen);
-    if (st != kCCSuccess) {
-        return std::nullopt;
-    }
-    buf.resize(iv.size() + outLen);
+        kCCEncrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
+        key.data(), key.size(), iv.data(),
+        plaintext.data(), plaintext.size(),
+        buf.data() + 1 + iv.size(), plaintext.size() + kCCBlockSizeAES128, &ctLen);
+    if (st != kCCSuccess) return std::nullopt;
+
+    const size_t macInputLen = 1 + iv.size() + ctLen;
+    CCHmac(kCCHmacAlgSHA256, key.data(), key.size(), buf.data(), macInputLen, buf.data() + macInputLen);
+    buf.resize(macInputLen + CC_SHA256_DIGEST_LENGTH);
     return base64Encode(buf.data(), buf.size());
 }
 
 std::optional<std::string> unprotectSecretFromBase64(std::string_view b64Ciphertext)
 {
-    if (b64Ciphertext.empty()) {
-        return std::string();
-    }
+    if (b64Ciphertext.empty()) return std::string();
     const auto bytes = base64Decode(b64Ciphertext);
-    if (bytes.size() <= kCCBlockSizeAES128) {
+    const size_t minLen = 1 + kCCBlockSizeAES128 + kCCBlockSizeAES128 + CC_SHA256_DIGEST_LENGTH;
+    if (bytes.size() < minLen || bytes[0] != kEnvelopeVersion) {
         return std::nullopt;
     }
-    const auto key = deriveLocalMasterKey();
-    const size_t cipherLen = bytes.size() - kCCBlockSizeAES128;
-    std::vector<uint8_t> plain(cipherLen + kCCBlockSizeAES128);
+
+    const auto& key = cachedMasterKey();
+    const size_t macOffset = bytes.size() - CC_SHA256_DIGEST_LENGTH;
+    std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> expectedMac{};
+    CCHmac(kCCHmacAlgSHA256, key.data(), key.size(), bytes.data(), macOffset, expectedMac.data());
+    if (!constantTimeEqual(expectedMac.data(), bytes.data() + macOffset, CC_SHA256_DIGEST_LENGTH)) {
+        return std::nullopt;
+    }
+
+    const uint8_t* iv = bytes.data() + 1;
+    const uint8_t* ct = bytes.data() + 1 + kCCBlockSizeAES128;
+    const size_t ctLen = macOffset - (1 + kCCBlockSizeAES128);
+    std::vector<uint8_t> plain(ctLen + kCCBlockSizeAES128);
 
     size_t outLen = 0;
     const CCCryptorStatus st = CCCrypt(
-        kCCDecrypt,
-        kCCAlgorithmAES,
-        kCCOptionPKCS7Padding,
-        key.data(),
-        key.size(),
-        bytes.data(),
-        bytes.data() + kCCBlockSizeAES128,
-        cipherLen,
-        plain.data(),
-        plain.size(),
-        &outLen);
+        kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
+        key.data(), key.size(), iv, ct, ctLen,
+        plain.data(), plain.size(), &outLen);
     if (st != kCCSuccess) {
+        memset_s(plain.data(), plain.size(), 0, plain.size());
         return std::nullopt;
     }
-    return std::string(reinterpret_cast<const char*>(plain.data()), outLen);
+
+    std::string result(reinterpret_cast<const char*>(plain.data()), outLen);
+    memset_s(plain.data(), plain.size(), 0, plain.size());
+    return result;
 }
 
 } // namespace omg

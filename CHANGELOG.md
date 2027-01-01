@@ -11,16 +11,19 @@ not been run on a device yet. See "Untested on device" in [docs/FEATURES.md](doc
 
 ## [Unreleased]
 
-## [3.3.0] - 2027-01-01
+## [3.2.1] - 2027-01-01
 
-### Added
+### Fixed (iOS On-Device Parakeet Streaming & Settings)
 
-- **Ultra-Lightweight Portable Desktop Clients (`omg-desktop/`, Windows ARM64/x64/x86 + macOS Universal):**
-  - **Windows:** Pure C++20 Win32 + Direct3D 11 + WinHTTP + WinSock2 single-file standalone `.exe` compiled with static CRT (`/MT`) and zero external DLL or installer dependencies — built in parallel for **ARM64** (Surface Snapdragon), **x64** (Intel/AMD 64-bit), and **x86** (universal 32-bit Windows).
-  - **macOS:** Native Universal Binary (`arm64` + `x86_64`) portable `OMG-Desktop.app` sharing the exact same C++20 Guacamole & Direct VNC core, powered by **Cocoa + Metal (with AMD FidelityFX CAS pixel shader) + ImageIO + NSURLSession + Keychain/AES-256**, with built-in `Cmd→Ctrl` remapping and bidirectional `NSPasteboard` clipboard sync.
-  - Supports **both Apache Guacamole** (auto-discovery, `/api/tokens` auth, connection tree, priority WebSocket tunnel, mouse coalescing, `SyncGovernor`, WIC PNG/JPEG/WebP decoding) **and Direct VNC (RFB 3.8)** (`TCP_NODELAY`, None & VNCAuth DES, Tight Fill/JPEG/Copy/Palette/Gradient, ZRLE, CopyRect, Raw, RichCursor, ContinuousUpdates, Fence RTT, ExtendedClipboard, and Lossless Text Settle).
-  - **Direct3D 11 flip-model GPU renderer** with partial dirty-rect texture uploads, embedded **AMD FidelityFX CAS** sharpening shader (`Off` / `Crisp` / `Max`), Fit & 1:1 scaling, and automatic GDI fallback.
-  - **Optional low-level keyboard capture (`WH_KEYBOARD_LL`)** forwarding `Alt+Tab`, `Win`, `Ctrl+W`, `Ctrl+T`, and `PrtSc` directly to the remote host (`Ctrl+Alt+Pause` escape hatch), bidirectional clipboard sync, and **portable `omg-desktop.json`** storage next to the `.exe` with Windows DPAPI password encryption and SHA-256 TLS TOFU certificate pinning.
+- **Zero-Lag Parakeet Startup, Seam Echo Dedup & Fuzzy Rollover:** Starts `AVAudioEngine` before CoreML model warm-up (5-minute foreground cache), deduplicates 1–4 word rolling seam overlaps, and preserves cumulative `ClauseCommitter` prefixes across mid-sentence refinements.
+- **Settings Discoverability & Documentation:** Renamed `"Keyboard & keys"` to `"Keys, keyboard & dictation"`, added [docs/dictation.md](docs/dictation.md) tracking upstream `FluidAudio` and `Hex`, and streamlined [README.md](README.md).
+
+### Added (Portable Desktop Clients Addendum — Windows ARM64/x64/x86 & macOS Universal)
+
+- **Ultra-Lightweight Portable Desktop Clients (`omg-desktop/`):**
+  - **Windows (`ARM64` / `x64` / `x86`):** Pure C++20 Win32 + Direct3D 11 + GDI+ anti-aliased dark UI matching flagship OpenMobileGuac (`#12151B` / `#1A1F28` / `#5CC8A8`), embedded multi-res official `.ico` + `VERSIONINFO`, static CRT (`/MT`), zero external DLLs or installer.
+  - **macOS (`Universal arm64 + x86_64`):** Native Cocoa Auto Layout + Metal CAS portable `OMG-Desktop.app` with embedded `.icns`, full `NSMenu` (`Cmd+V`/`Cmd+C`/`Cmd+Q`), Retina backing-pixel Guacamole streams, and `Cmd→Ctrl` remapping.
+  - **Hardened Protocols & Security:** Supports both **Apache Guacamole** (with TOTP/MFA prompts, pre-send TLS SHA-256 certificate pinning, proper `GUAC_COMP_SRC`/`GUAC_COMP_OVER` compositing, and dynamic resize) and **Direct VNC (RFB 3.8)** (Tight, ZRLE, CopyRect, RichCursor, ContinuousUpdates, Fence RTT, ExtendedClipboard, Lossless Text Settle), plus DPAPI / authenticated AES+HMAC portable `omg-desktop.json` storage and Surface-friendly keyboard capture (`Ctrl+Alt+Home` escape).
 
 ## [2.5.1] - 2026-12-19
 

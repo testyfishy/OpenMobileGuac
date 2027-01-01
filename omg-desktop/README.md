@@ -9,8 +9,8 @@ An ultra-lightweight, zero-install, portable C++20 native desktop remote client 
   - **macOS (`Universal arm64 + x86_64`):** Single portable `OMG-Desktop.app` using only Apple system frameworks (`Cocoa`, `Metal`, `MetalKit`, `ImageIO`, `NSURLSession`, `Security`). Runs natively on both Apple Silicon (M-series) and Intel Macs.
 - **Razor-sharp text on HiDPI & Retina displays:** Direct3D 11 (Windows) and Metal (macOS) GPU renderers with partial dirty-rect texture uploads and an embedded **AMD FidelityFX CAS (Contrast-Adaptive Sharpening)** pixel shader (`Off` / `Crisp` / `Max`).
 - **True keyboard control:**
-  - **Windows:** Optional `WH_KEYBOARD_LL` **Keys: Captured** mode forwards `Alt+Tab`, `Win`, `Ctrl+W`, `Ctrl+T`, and `PrtSc` directly to your remote PC (`Ctrl+Alt+Pause` or `Ctrl+Alt+ScrollLock` releases anytime).
-  - **macOS:** Built-in **`Cmd→Ctrl`** toggle maps macOS Command shortcuts naturally to Windows/Linux remote hosts.
+  - **Windows:** Optional `WH_KEYBOARD_LL` **Keys: Captured** mode (installed only during active sessions) forwards `Alt+Tab`, `Win`, `Ctrl+W`, `Ctrl+T`, and `PrtSc` directly to your remote PC (**`Ctrl+Alt+Home`**, **`Ctrl+Alt+Shift+F11`**, or **`Ctrl+Alt+Pause`** releases anytime — works on Surface laptops without Pause/ScrollLock keys).
+  - **macOS:** Built-in **`Cmd→Ctrl`** toggle maps macOS Command shortcuts naturally to Windows/Linux remote hosts, with full macOS Edit menu (`Cmd+V`, `Cmd+C`, `Cmd+A`, `Cmd+Q`).
 - **Both protocols in one tiny binary:**
   - **Apache Guacamole:** Auto-discovers `/guacamole/`, authenticates via `/api/tokens`, lists your connection tree, streams over WebSocket with priority input queues, mouse coalescing, and `SyncGovernor` pacing.
   - **Direct VNC (RFB 3.8):** Native `TCP_NODELAY` engine supporting None & VNCAuth DES, Tight (Fill, hardware WIC/ImageIO JPEG, Copy/Palette/Gradient + 4 zlib streams), ZRLE, CopyRect, Raw, RichCursor, ContinuousUpdates, Fence RTT probing, ExtendedClipboard, and **Lossless Text Settle**.
@@ -27,7 +27,9 @@ Grab the portable binary for your machine from [GitHub Releases](https://github.
 | **Windows x86** (Universal 32-bit Windows) | `OMG-Desktop-*-win-x86.exe` | Runs everywhere (x86, x64, and ARM64) |
 | **macOS Universal** (Apple Silicon + Intel) | `OMG-Desktop-*-macos-universal.zip` | Unzip and double-click `OMG-Desktop.app` (macOS 13+) |
 
-> **macOS first-launch tip:** Since the portable `.app` is ad-hoc signed without an Apple Developer ID notarization ticket, if Gatekeeper warns on first open, right-click `OMG-Desktop.app` → **Open** (or run `xattr -dr com.apple.quarantine OMG-Desktop.app`).
+> **First-launch notes (unsigned portable builds):**
+> - **Windows:** If Microsoft Defender SmartScreen warns on an unsigned portable `.exe`, click **More info → Run anyway** (you can verify integrity via `SHA256SUMS.txt` on the release page).
+> - **macOS:** Since the portable `.app` is ad-hoc signed without an Apple Developer ID notarization ticket, right-click `OMG-Desktop.app` → **Open** on first launch (or run `xattr -dr com.apple.quarantine OMG-Desktop.app`).
 
 ## Building Locally
 

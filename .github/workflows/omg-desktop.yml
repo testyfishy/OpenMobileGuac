@@ -137,11 +137,18 @@ jobs:
           app="omg-desktop/build-macos/OMG-Desktop.app"
           bin="$app/Contents/MacOS/OMG-Desktop"
           test -f "$bin"
+          test -f "$app/Contents/Resources/OMG-Desktop.icns"
           lipo_out="$(lipo -info "$bin")"
           echo "$lipo_out"
           echo "$lipo_out" | grep -q "arm64"
           echo "$lipo_out" | grep -q "x86_64"
+          otool -L "$bin"
+          if otool -L "$bin" | tail -n +2 | grep -vE '^\s*(/System/Library/|/usr/lib/)'; then
+            echo "::error::macOS binary unexpectedly links non-system libraries!"
+            exit 1
+          fi
           codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "$app" "dist/OMG-Desktop-macos-universal.zip"
           ls -lh "dist/OMG-Desktop-macos-universal.zip"

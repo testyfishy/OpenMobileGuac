@@ -1,9 +1,11 @@
 cmake_minimum_required(VERSION 3.22)
 
+set(OMG_DESKTOP_VERSION_VALUE "3.2.1" CACHE STRING "OpenMobileGuac Desktop version (MAJOR.MINOR.PATCH)")
+
 if(APPLE)
-    project(OMGDesktop VERSION 3.3.0 LANGUAGES CXX OBJCXX)
+    project(OMGDesktop VERSION ${OMG_DESKTOP_VERSION_VALUE} LANGUAGES CXX OBJCXX)
 else()
-    project(OMGDesktop VERSION 3.3.0 LANGUAGES CXX)
+    project(OMGDesktop VERSION ${OMG_DESKTOP_VERSION_VALUE} LANGUAGES CXX)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -20,6 +22,10 @@ if(MSVC)
     # Static CRT (/MT) so the resulting .exe is 100% standalone with zero DLL dependencies.
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
+
+set(OMG_VER_MAJOR ${PROJECT_VERSION_MAJOR})
+set(OMG_VER_MINOR ${PROJECT_VERSION_MINOR})
+set(OMG_VER_PATCH ${PROJECT_VERSION_PATCH})
 
 set(OMG_CORE_SOURCES
     src/core/Utf8.h
@@ -90,10 +96,7 @@ if(WIN32)
     if(MSVC)
         target_compile_options(omg_desktop_core PRIVATE
             /W4 /utf-8 /permissive- /Zc:__cplusplus
-            $<$<CONFIG:Release>:/O2 /GL /Gy /Gw>
-        )
-        target_link_options(omg_desktop_core PUBLIC
-            $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
+            $<$<CONFIG:Release>:/O2 /Gy /Gw>
         )
     endif()
 elseif(APPLE)
@@ -113,6 +116,10 @@ elseif(APPLE)
 endif()
 
 if(WIN32)
+    set(OMG_ICO_PATH "${CMAKE_CURRENT_SOURCE_DIR}/assets/omg-desktop.ico")
+    configure_file(src/app.rc.in "${CMAKE_CURRENT_BINARY_DIR}/app.rc" @ONLY)
+    configure_file(src/app.manifest.in "${CMAKE_CURRENT_BINARY_DIR}/app.manifest" @ONLY)
+
     add_executable(OMG-Desktop WIN32
         src/main.cpp
         src/render/D3D11Renderer.h
@@ -125,14 +132,17 @@ if(WIN32)
         src/ui/ClipboardBridge.cpp
         src/ui/MainWindow.h
         src/ui/MainWindow.cpp
-        src/app.manifest
+        "${CMAKE_CURRENT_BINARY_DIR}/app.rc"
+        "${CMAKE_CURRENT_BINARY_DIR}/app.manifest"
     )
     target_link_libraries(OMG-Desktop PRIVATE
         omg_desktop_core
         user32
         gdi32
+        gdiplus
         comctl32
         dwmapi
+        uxtheme
         d3d11
         dxgi
         d3dcompiler
@@ -140,20 +150,25 @@ if(WIN32)
     if(MSVC)
         target_compile_options(OMG-Desktop PRIVATE
             /W4 /utf-8 /permissive- /Zc:__cplusplus
-            $<$<CONFIG:Release>:/O2 /GL /Gy /Gw>
+            $<$<CONFIG:Release>:/O2 /Gy /Gw>
         )
         target_link_options(OMG-Desktop PRIVATE
             /MANIFEST:EMBED
             /SUBSYSTEM:WINDOWS
-            $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
+            $<$<CONFIG:Release>:/OPT:REF /OPT:ICF>
         )
     endif()
 elseif(APPLE)
+    configure_file(src/macos/Info.plist.in "${CMAKE_CURRENT_BINARY_DIR}/Info.plist" @ONLY)
+    set(OMG_ICNS "${CMAKE_CURRENT_SOURCE_DIR}/assets/OMG-Desktop.icns")
+    set_source_files_properties("${OMG_ICNS}" PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+
     add_executable(OMG-Desktop MACOSX_BUNDLE
         src/macos/MetalView.h
         src/macos/MetalView.mm
         src/macos/MacApp.mm
         src/ui/RemoteSession.h
+        "${OMG_ICNS}"
     )
     set_source_files_properties(
         src/macos/MetalView.mm
@@ -161,7 +176,7 @@ elseif(APPLE)
         PROPERTIES COMPILE_FLAGS "-fobjc-arc"
     )
     set_target_properties(OMG-Desktop PROPERTIES
-        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/src/macos/Info.plist"
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_BINARY_DIR}/Info.plist"
         OUTPUT_NAME "OMG-Desktop"
     )
     target_compile_options(OMG-Desktop PRIVATE -Wall -Wextra -O2)

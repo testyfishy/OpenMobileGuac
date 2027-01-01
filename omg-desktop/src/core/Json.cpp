@@ -153,6 +153,8 @@ private:
                     } else {
                         return std::nullopt;
                     }
+                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                    return std::nullopt;
                 }
                 appendUtf8CodePoint(out, cp);
                 break;

@@ -8,6 +8,8 @@
     <string>OpenMobileGuac Desktop</string>
     <key>CFBundleExecutable</key>
     <string>OMG-Desktop</string>
+    <key>CFBundleIconFile</key>
+    <string>OMG-Desktop.icns</string>
     <key>CFBundleIdentifier</key>
     <string>com.openmobileguac.desktop</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -17,9 +19,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>3.3.0</string>
+    <string>@PROJECT_VERSION@</string>
     <key>CFBundleVersion</key>
-    <string>3.3.0</string>
+    <string>@PROJECT_VERSION@</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>

@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag to build and publish (e.g. v2.3.0)
+        description: Existing release tag to build and publish (e.g. v3.2.1)
         type: string
         required: true
+      desktop_ref:
+        description: Optional git ref to build omg-desktop/ and read CHANGELOG.md from (defaults to tag)
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -68,6 +73,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Checkout updated CHANGELOG.md when desktop_ref is specified
+        if: github.event_name == 'workflow_dispatch' && inputs.desktop_ref != ''
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.desktop_ref }}
+          path: .changelog-override
+          sparse-checkout: CHANGELOG.md
           persist-credentials: false
 
       - uses: actions/setup-node@v7
@@ -140,13 +154,20 @@ jobs:
           IS_PRERELEASE=${IS_PRERELEASE}
           EOF
 
-          python3 - "$VERSION" "$TAG" "$ANDROID_VERSION_CODE" "$SHA256" "$apk_name" "$RUNNER_TEMP/release/release-notes.md" <<'PY'
+          CHANGELOG_SRC="CHANGELOG.md"
+          CHANGELOG_LINK_REF="${TAG}"
+          if [[ -f ".changelog-override/CHANGELOG.md" ]]; then
+            CHANGELOG_SRC=".changelog-override/CHANGELOG.md"
+            CHANGELOG_LINK_REF="${{ inputs.desktop_ref }}"
+          fi
+
+          python3 - "$VERSION" "$TAG" "$ANDROID_VERSION_CODE" "$SHA256" "$apk_name" "$RUNNER_TEMP/release/release-notes.md" "$CHANGELOG_SRC" "$CHANGELOG_LINK_REF" <<'PY'
           import re
           import sys
           from pathlib import Path
 
-          version, tag, version_code, sha256, apk_name, out_path = sys.argv[1:7]
-          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          version, tag, version_code, sha256, apk_name, out_path, changelog_src, changelog_ref = sys.argv[1:9]
+          changelog = Path(changelog_src).read_text(encoding="utf-8")
 
           header_re = re.compile(rf"^## \[{re.escape(version)}\].*$", re.MULTILINE)
           m = header_re.search(changelog)
@@ -158,20 +179,21 @@ jobs:
               section_body = changelog[start:end].strip()
 
           notes = [
-              f"**Open Mobile Guac (OMG) {version}** — free, open-source iOS and Android client for **Apache Guacamole** and **Direct Native VNC (RFB 3.8)**.",
+              f"**Open Mobile Guac (OMG) {version}** — free, open-source client for **Apache Guacamole** and **Direct Native VNC (RFB 3.8)** on iOS, Android, Windows, and macOS.",
               "",
               "## Get it",
               "",
               f"- **Android:** download `{apk_name}` below (signed release APK, `versionCode {version_code}`).",
               f"  - SHA-256: `{sha256}`",
-              f"- **iPhone and iPad:** available via TestFlight (App Store listing in preparation). To build it yourself, see [docs/BUILDING.md](https://github.com/testyfishy/OpenMobileGuac/blob/{tag}/docs/BUILDING.md).",
+              f"- **iPhone and iPad:** available via TestFlight (App Store listing in preparation). To build it yourself, see [docs/BUILDING.md](https://github.com/testyfishy/OpenMobileGuac/blob/{changelog_ref}/docs/BUILDING.md).",
+              "<!-- DESKTOP_ASSETS_PLACEHOLDER -->",
               "",
           ]
           if section_body:
               notes.extend([f"## What's new in {version}", "", section_body, ""])
           notes.extend([
               "---",
-              f"Full changelog: [CHANGELOG.md](https://github.com/testyfishy/OpenMobileGuac/blob/{tag}/CHANGELOG.md)",
+              f"Full changelog: [CHANGELOG.md](https://github.com/testyfishy/OpenMobileGuac/blob/{changelog_ref}/CHANGELOG.md)",
           ])
           Path(out_path).write_text("\n".join(notes) + "\n", encoding="utf-8")
           PY
@@ -198,6 +220,7 @@ jobs:
       contents: read
     env:
       TARGET_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      DESKTOP_REF_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.desktop_ref || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -225,12 +248,14 @@ jobs:
           if ($tag -notmatch '^v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$') {
             throw "Invalid release tag: $tag"
           }
+          $desktopRef = if ($env:DESKTOP_REF_INPUT) { $env:DESKTOP_REF_INPUT } else { $tag }
           "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "VERSION=$($Matches[1])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "DESKTOP_REF=$desktopRef" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.DESKTOP_REF }}
           persist-credentials: false
 
       - name: Configure & Build OMG-Desktop (${{ matrix.label }})
@@ -239,7 +264,8 @@ jobs:
           $testsFlag = if ("${{ matrix.run_tests }}" -eq "true") { "ON" } else { "OFF" }
           cmake -S omg-desktop -B "omg-desktop/build-${{ matrix.arch }}" `
             -A "${{ matrix.arch }}" `
-            "-DOMG_DESKTOP_BUILD_TESTS=$testsFlag"
+            "-DOMG_DESKTOP_BUILD_TESTS=$testsFlag" `
+            "-DOMG_DESKTOP_VERSION_VALUE=$($env:VERSION)"
           cmake --build "omg-desktop/build-${{ matrix.arch }}" --config Release --parallel
 
       - name: Run C++20 unit tests (${{ matrix.label }})
@@ -248,7 +274,7 @@ jobs:
         run: |
           ctest --test-dir "omg-desktop/build-${{ matrix.arch }}" -C Release --output-on-failure
 
-      - name: Verify PE architecture & stage portable executable
+      - name: Verify PE architecture, static CRT & stage portable executable
         shell: pwsh
         run: |
           $exe = "omg-desktop/build-${{ matrix.arch }}/Release/OMG-Desktop.exe"
@@ -258,6 +284,17 @@ jobs:
           $hex = ([BitConverter]::ToUInt16($bytes, $peOff + 4)).ToString("X4")
           if ($hex -ne "${{ matrix.pe_machine }}") {
             throw "Unexpected PE architecture 0x$hex (expected 0x${{ matrix.pe_machine }})"
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe |
+            Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+          if ($dumpbin) {
+            $deps = & $dumpbin.FullName /DEPENDENTS $exe | Out-String
+            Write-Host $deps
+            if ($deps -match 'VCRUNTIME|MSVCP\d+') {
+              throw "Binary unexpectedly links dynamic VC++ runtime DLLs!"
+            }
           }
           $outDir = Join-Path $env:RUNNER_TEMP "win-release"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
@@ -279,6 +316,7 @@ jobs:
       contents: read
     env:
       TARGET_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      DESKTOP_REF_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.desktop_ref || '' }}
     steps:
       - name: Resolve release version
         run: |
@@ -287,12 +325,14 @@ jobs:
             echo "::error::Invalid release tag: $TARGET_TAG"
             exit 1
           fi
+          DESKTOP_REF="${DESKTOP_REF_INPUT:-$TARGET_TAG}"
           echo "TAG=$TARGET_TAG" >> "$GITHUB_ENV"
           echo "VERSION=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+          echo "DESKTOP_REF=$DESKTOP_REF" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.DESKTOP_REF }}
           persist-credentials: false
 
       - name: Configure, Build & Test Universal macOS App
@@ -302,17 +342,26 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-            -DOMG_DESKTOP_BUILD_TESTS=ON
+            -DOMG_DESKTOP_BUILD_TESTS=ON \
+            -DOMG_DESKTOP_VERSION_VALUE="$VERSION"
           cmake --build omg-desktop/build-macos --parallel
           ctest --test-dir omg-desktop/build-macos --output-on-failure
 
           app="omg-desktop/build-macos/OMG-Desktop.app"
           bin="$app/Contents/MacOS/OMG-Desktop"
+          test -f "$bin"
+          test -f "$app/Contents/Resources/OMG-Desktop.icns"
           lipo_out="$(lipo -info "$bin")"
           echo "$lipo_out"
           echo "$lipo_out" | grep -q "arm64"
           echo "$lipo_out" | grep -q "x86_64"
+          otool -L "$bin"
+          if otool -L "$bin" | tail -n +2 | grep -vE '^\s*(/System/Library/|/usr/lib/)'; then
+            echo "::error::macOS binary unexpectedly links non-system libraries!"
+            exit 1
+          fi
           codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
 
           mkdir -p "$RUNNER_TEMP/mac-release"
           ditto -c -k --sequesterRsrc --keepParent "$app" \
@@ -402,17 +451,34 @@ jobs:
           X86_SHA="$(awk -v f="OMG-Desktop-${VERSION}-win-x86.exe" '$2==f {print $1}' "$sums")"
           MAC_SHA="$(awk -v f="OMG-Desktop-${VERSION}-macos-universal.zip" '$2==f {print $1}' "$sums")"
 
-          {
-            printf '\n## Portable Desktop Clients (Zero-Install C++20)\n\n'
-            printf -- '- **Windows on ARM64 (Surface / Snapdragon):** `OMG-Desktop-%s-win-arm64.exe` (single portable `.exe`, zero dependencies)\n' "$VERSION"
-            printf -- '  - SHA-256: `%s`\n' "$ARM64_SHA"
-            printf -- '- **Windows x64 (Intel / AMD 64-bit):** `OMG-Desktop-%s-win-x64.exe` (single portable `.exe`, zero dependencies)\n' "$VERSION"
-            printf -- '  - SHA-256: `%s`\n' "$X64_SHA"
-            printf -- '- **Windows x86 (32-bit universal Windows):** `OMG-Desktop-%s-win-x86.exe` (single portable `.exe`, runs on x86/x64/ARM64)\n' "$VERSION"
-            printf -- '  - SHA-256: `%s`\n' "$X86_SHA"
-            printf -- '- **macOS Universal (Apple Silicon + Intel):** `OMG-Desktop-%s-macos-universal.zip` (unzip and run `OMG-Desktop.app`, Metal CAS + Cocoa)\n' "$VERSION"
-            printf -- '  - SHA-256: `%s`\n' "$MAC_SHA"
-          } >> "$notes"
+          python3 - "$notes" "$VERSION" "$ARM64_SHA" "$X64_SHA" "$X86_SHA" "$MAC_SHA" <<'PY'
+          import sys
+          from pathlib import Path
+
+          notes_path, ver, arm64_sha, x64_sha, x86_sha, mac_sha = sys.argv[1:7]
+          block = "\n".join([
+              "",
+              "### Portable Desktop Clients (Zero-Install C++20 Preview)",
+              "",
+              f"- **Windows on ARM64 (Surface / Snapdragon):** `OMG-Desktop-{ver}-win-arm64.exe` (single portable `.exe`, zero runtime DLLs)",
+              f"  - SHA-256: `{arm64_sha}`",
+              f"- **Windows x64 (Intel / AMD 64-bit):** `OMG-Desktop-{ver}-win-x64.exe` (single portable `.exe`, zero runtime DLLs)",
+              f"  - SHA-256: `{x64_sha}`",
+              f"- **Windows x86 (32-bit universal Windows):** `OMG-Desktop-{ver}-win-x86.exe` (single portable `.exe`, runs on x86/x64/ARM64)",
+              f"  - SHA-256: `{x86_sha}`",
+              f"- **macOS Universal (Apple Silicon + Intel):** `OMG-Desktop-{ver}-macos-universal.zip` (unzip and run `OMG-Desktop.app`, Metal CAS + Cocoa)",
+              f"  - SHA-256: `{mac_sha}`",
+              "",
+              "> **First-launch note (unsigned community binaries):** On Windows SmartScreen, choose **More info -> Run anyway**. On macOS Gatekeeper, right-click `OMG-Desktop.app` -> **Open** (or run `xattr -dr com.apple.quarantine OMG-Desktop.app`).",
+          ])
+          text = Path(notes_path).read_text(encoding="utf-8")
+          marker = "<!-- DESKTOP_ASSETS_PLACEHOLDER -->"
+          if marker in text:
+              text = text.replace(marker, block, 1)
+          else:
+              text = text + "\n" + block + "\n"
+          Path(notes_path).write_text(text, encoding="utf-8")
+          PY
 
           title="Open Mobile Guac ${VERSION}"
           if [[ "$IS_PRERELEASE" == "true" ]]; then

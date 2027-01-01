@@ -6,10 +6,11 @@
 #ifdef _WIN32
 #include <ws2tcpip.h>
 #else
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -113,6 +114,10 @@ void RfbDecoder::emitError(const std::string& msg)
 void RfbDecoder::feed(const uint8_t* data, size_t len)
 {
     if (!data || len == 0 || state_ == State::Error) return;
+    if (avail() + len > 64u * 1024u * 1024u) {
+        emitError("RFB receive buffer exceeded 64 MiB safety limit");
+        return;
+    }
     const size_t oldSz = rxBuf_.size();
     rxBuf_.resize(oldSz + len);
     std::memcpy(rxBuf_.data() + oldSz, data, len);
@@ -132,8 +137,11 @@ bool RfbDecoder::step()
             emitError("Remote host is not a VNC (RFB) server");
             return false;
         }
+        const int major = std::atoi(ver.substr(4, 3).c_str());
         const int minor = std::atoi(ver.substr(8, 3).c_str());
-        serverMinor_ = (minor >= 8) ? 8 : (minor >= 7 ? 7 : 3);
+        // RFC 6143 §7.1.1: treat RFB 4.x+ servers as 3.8
+        serverMinor_ = (major > 3 || (major == 3 && minor >= 8)) ? 8
+            : ((major == 3 && minor >= 7) ? 7 : 3);
         const char* reply = (serverMinor_ == 8) ? "RFB 003.008\n"
             : (serverMinor_ == 7 ? "RFB 003.007\n" : "RFB 003.003\n");
         if (cb_.sendBytes) cb_.sendBytes(reinterpret_cast<const uint8_t*>(reply), 12);
@@ -464,8 +472,8 @@ bool RfbDecoder::handleNormalMessage()
         if (avail() < 8) return false;
         const int32_t signedLen = readBeS32(ptr() + 4);
         if (signedLen < 0) {
-            // ExtendedClipboard (-320)
-            const uint32_t extLen = static_cast<uint32_t>(-signedLen);
+            // ExtendedClipboard (-320); unsigned negation avoids UB on INT32_MIN
+            const uint32_t extLen = 0u - static_cast<uint32_t>(signedLen);
             if (extLen < 4 || extLen > 4u * 1024u * 1024u) {
                 emitError("Invalid ExtendedClipboard payload length");
                 return false;
@@ -585,7 +593,11 @@ bool RfbDecoder::parseFramebufferUpdate()
         if (enc == kEncDesktopName) {
             if (avail() < 16) return false;
             const uint32_t nameLen = readBe32(ptr() + 12);
-            if (nameLen > 65536u || avail() < 16u + nameLen) return false;
+            if (nameLen > 65536u) {
+                emitError("DesktopName length exceeds 64 KiB limit");
+                return false;
+            }
+            if (avail() < 16u + nameLen) return false;
             const std::string name(reinterpret_cast<const char*>(ptr() + 16), nameLen);
             consume(16u + nameLen);
             if (cb_.onDesktopName) cb_.onDesktopName(name);
@@ -593,9 +605,20 @@ bool RfbDecoder::parseFramebufferUpdate()
             continue;
         }
         if (enc == kEncRichCursor) {
+            if (w > 256 || h > 256) {
+                emitError("RichCursor dimensions exceed 256x256 limit");
+                return false;
+            }
             if (!decodeRichCursor(x, y, w, h)) return false;
             --rectsRemaining_;
             continue;
+        }
+
+        // Guard pixel rects against 32-bit x86 integer multiplication overflow
+        const uint64_t rectPixels = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || rectPixels > 64ull * 1024ull * 1024ull) {
+            emitError("RFB rectangle dimensions out of bounds");
+            return false;
         }
         if (enc == kEncRaw) {
             if (!decodeRawRect(x, y, w, h)) return false;
@@ -687,7 +710,8 @@ bool RfbDecoder::parseCompactLength(size_t& cursor, uint32_t& outLen) const noex
         if (b1 & 0x80u) {
             if (cursor >= avail()) return false;
             uint32_t b2 = ptr()[cursor++];
-            len |= (b2 & 0x7Fu) << 14;
+            // Per Tight specification, byte 3 uses all 8 bits (max 4,194,303 bytes)
+            len |= b2 << 14;
         }
     }
     outLen = len;
@@ -809,7 +833,7 @@ bool RfbDecoder::decodeTightRect(int x, int y, int w, int h)
                 for (int c = 0; c < w; ++c) {
                     const uint8_t bit = (rawData[static_cast<size_t>(r) * rowBytes + static_cast<size_t>(c / 8)]
                                          >> (7 - (c & 7))) & 1u;
-                    const size_t pIdx = static_cast<size_t>(bit) * 3u;
+                    const size_t pIdx = (static_cast<int>(bit) < numColors ? static_cast<size_t>(bit) : 0u) * 3u;
                     const size_t dIdx = (static_cast<size_t>(r) * static_cast<size_t>(w) + static_cast<size_t>(c)) * 4u;
                     scratchRgba_[dIdx + 0] = palette[pIdx + 0];
                     scratchRgba_[dIdx + 1] = palette[pIdx + 1];
@@ -858,6 +882,10 @@ bool RfbDecoder::decodeZrleRect(int x, int y, int w, int h)
 {
     if (avail() < 16) return false;
     const uint32_t compLen = readBe32(ptr() + 12);
+    if (compLen > 64u * 1024u * 1024u) {
+        emitError("ZRLE compressed payload exceeds 64 MiB limit");
+        return false;
+    }
     if (avail() < 16u + compLen) return false;
 
     scratchInflate_.clear();
@@ -943,7 +971,8 @@ bool RfbDecoder::decodeZrleRect(int x, int y, int w, int h)
                     size_t run = 1;
                     while (pos < n) {
                         const uint8_t lenB = p[pos++];
-                        run += lenB;
+                        const size_t remain = tilePx - written;
+                        run = (lenB >= remain || run > remain - lenB) ? remain : (run + lenB);
                         if (lenB != 255) break;
                     }
                     const size_t end = std::min(tilePx, written + run);
@@ -971,7 +1000,8 @@ bool RfbDecoder::decodeZrleRect(int x, int y, int w, int h)
                     if (code & 0x80u) {
                         while (pos < n) {
                             const uint8_t lenB = p[pos++];
-                            run += lenB;
+                            const size_t remain = tilePx - written;
+                            run = (lenB >= remain || run > remain - lenB) ? remain : (run + lenB);
                             if (lenB != 255) break;
                         }
                     }
@@ -986,6 +1016,9 @@ bool RfbDecoder::decodeZrleRect(int x, int y, int w, int h)
                     written = end;
                 }
                 fb_.blitRgbaOnLayer(0, x + tx, y + ty, tw, th, tileRgba.data());
+            } else {
+                emitError("Unknown ZRLE tile subencoding " + std::to_string(sub));
+                return false;
             }
         }
     }
@@ -1075,12 +1108,9 @@ void DirectVncSession::disconnect()
         if (sock_ != kInvalidSocket) {
 #ifdef _WIN32
             shutdown(sock_, SD_BOTH);
-            closesocket(sock_);
 #else
             shutdown(sock_, SHUT_RDWR);
-            ::close(sock_);
 #endif
-            sock_ = kInvalidSocket;
         }
     }
     if (ioThread_.joinable()) {
@@ -1165,15 +1195,56 @@ void DirectVncSession::ioLoop(std::string host, uint16_t port, std::string passw
         return;
     }
 
+    auto setNonBlocking = [](NativeSocket fd, bool nb) {
+#ifdef _WIN32
+        u_long mode = nb ? 1 : 0;
+        ioctlsocket(fd, FIONBIO, &mode);
+#else
+        const int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(fd, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+#endif
+    };
+
     NativeSocket s = kInvalidSocket;
     for (addrinfo* rp = result; rp != nullptr && running_.load(); rp = rp->ai_next) {
         s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (s == kInvalidSocket) continue;
         int nodelay = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+#ifdef __APPLE__
+        int nosig = 1;
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
         int rcvBuf = 256 * 1024;
         setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvBuf), sizeof(rcvBuf));
-        if (::connect(s, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0) {
+
+        // Cancellable non-blocking connect with 8s timeout (never freezes UI on Back/Close!)
+        setNonBlocking(s, true);
+        int rc = ::connect(s, rp->ai_addr, static_cast<int>(rp->ai_addrlen));
+        bool connected = (rc == 0);
+        if (!connected) {
+            int waitedMs = 0;
+            while (running_.load() && waitedMs < 8000) {
+#ifdef _WIN32
+                WSAPOLLFD pfd{s, POLLOUT, 0};
+                const int pr = WSAPoll(&pfd, 1, 100);
+#else
+                pollfd pfd{s, POLLOUT, 0};
+                const int pr = poll(&pfd, 1, 100);
+#endif
+                if (pr > 0) {
+                    int soErr = 0;
+                    socklen_t len = sizeof(soErr);
+                    getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &len);
+                    connected = (soErr == 0 && (pfd.revents & (POLLERR | POLLHUP)) == 0);
+                    break;
+                }
+                if (pr < 0) break;
+                waitedMs += 100;
+            }
+        }
+        if (connected) {
+            setNonBlocking(s, false);
             break;
         }
 #ifdef _WIN32
@@ -1217,10 +1288,19 @@ void DirectVncSession::ioLoop(std::string host, uint16_t port, std::string passw
         if (callbacks_.onDesktopName && !name.empty()) callbacks_.onDesktopName(name);
         notifyState(SessionState::Connected, "Connected");
     };
-    dcb.onFrameEnd = [this]() {
+    bool awaitingSettleFrame = false;
+    dcb.onFrameEnd = [this, &awaitingSettleFrame]() {
         const int64_t now = nowMs();
         lastFrameActivityMs_ = now;
-        losslessSettled_ = false;
+        if (awaitingSettleFrame) {
+            // Lossless settle frame arrived — now safely restore Speed mode encodings for next motion
+            awaitingSettleFrame = false;
+            if (speedMode_.load() && decoder_) {
+                decoder_->sendEncodings(true, false);
+            }
+        } else {
+            losslessSettled_ = false;
+        }
         ++fpsFrames_;
         const int64_t elapsed = now - fpsWindowStartMs_;
         if (elapsed >= 1000) {
@@ -1263,45 +1343,41 @@ void DirectVncSession::ioLoop(std::string host, uint16_t port, std::string passw
     int64_t lastProbeAt = nowMs();
 
     while (running_.load()) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(s, &rfds);
-        timeval tv{};
-        tv.tv_sec = 0;
-        tv.tv_usec = 100000; // 100 ms tick for Fence RTT probe & Lossless Text Settle
-
-        const int nfds =
 #ifdef _WIN32
-            0;
+        WSAPOLLFD pfd{s, POLLIN, 0};
+        const int ready = WSAPoll(&pfd, 1, 100);
 #else
-            s + 1;
+        pollfd pfd{s, POLLIN, 0};
+        const int ready = poll(&pfd, 1, 100);
 #endif
-        const int ready = select(nfds, &rfds, nullptr, nullptr, &tv);
         if (ready < 0) break;
 
-        if (ready > 0 && FD_ISSET(s, &rfds)) {
-            const auto n = ::recv(s, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
-            if (n <= 0) break;
-            std::lock_guard<std::mutex> lock(sockMu_);
-            if (decoder_) {
-                decoder_->feed(buf.data(), static_cast<size_t>(n));
+        if (ready > 0) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+            if (pfd.revents & POLLIN) {
+                const auto n = ::recv(s, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
+                if (n <= 0) break;
+                std::lock_guard<std::mutex> lock(sockMu_);
+                if (decoder_) {
+                    decoder_->feed(buf.data(), static_cast<size_t>(n));
+                }
             }
         } else {
             const int64_t now = nowMs();
             std::lock_guard<std::mutex> lock(sockMu_);
             if (decoder_ && decoder_->isReady()) {
-                // Periodic Fence RTT probe every 3 seconds
                 if (decoder_->supportsFence() && lastFenceSentMs_ == 0 && (now - lastProbeAt) >= 3000) {
                     lastProbeAt = now;
                     lastFenceSentMs_ = now;
                     decoder_->sendFence(kFenceFlagRequest);
                 }
-                // Lossless Text Settle: once motion stops for 400 ms in Speed mode, upgrade static text to crisp lossless!
+                // Lossless Text Settle: switch to lossless, request crisp settle frame,
+                // then restore lossy encodings inside onFrameEnd once the settle frame arrives.
                 if (speedMode_.load() && !losslessSettled_ && (now - lastFrameActivityMs_) >= 400) {
                     losslessSettled_ = true;
+                    awaitingSettleFrame = true;
                     decoder_->sendEncodings(false, true);
                     decoder_->requestFramebufferUpdate(false);
-                    decoder_->sendEncodings(true, false);
                 }
             }
         }

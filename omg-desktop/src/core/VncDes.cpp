@@ -179,6 +179,11 @@ std::array<uint8_t, 16> vncDesEncryptChallenge(
     const uint64_t b1 = desEncryptBlock(readBe64(challenge.data() + 8), subkeys);
     writeBe64(out.data(), b0);
     writeBe64(out.data() + 8, b1);
+
+    volatile uint8_t* kp = keyBytes.data();
+    for (size_t i = 0; i < keyBytes.size(); ++i) kp[i] = 0;
+    volatile uint64_t* sp = subkeys.data();
+    for (size_t i = 0; i < subkeys.size(); ++i) sp[i] = 0;
     return out;
 }
 

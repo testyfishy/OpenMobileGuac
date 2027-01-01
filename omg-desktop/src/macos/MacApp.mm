@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 
 #import "macos/MetalView.h"
 
@@ -11,9 +12,13 @@
 #include "net/HttpClient.h"
 #include "net/RfbClient.h"
 
+#include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -38,9 +43,41 @@ std::string generateId()
     return buf;
 }
 
+NSColor* omgColor(double r, double g, double b, double a = 1.0)
+{
+    return [NSColor colorWithSRGBRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:a];
+}
+
+// Exact OpenMobileGuac flagship dark palette
+NSColor* kBgWindow() { return omgColor(18, 21, 27); }      // #12151B
+NSColor* kBgCard() { return omgColor(26, 31, 40); }        // #1A1F28
+NSColor* kBgSurface2() { return omgColor(37, 44, 56); }    // #252C38
+NSColor* kBorderColor() { return omgColor(52, 61, 77); }   // #343D4D
+NSColor* kAccentColor() { return omgColor(92, 200, 168); } // #5CC8A8
+NSColor* kAccentSoft() { return omgColor(20, 54, 48); }    // #143630
+NSColor* kSkySoft() { return omgColor(18, 48, 68); }       // #123044
+NSColor* kSkyText() { return omgColor(100, 200, 255); }    // #64C8FF
+NSColor* kAmberSoft() { return omgColor(62, 44, 18); }     // #3E2C12
+NSColor* kAmberText() { return omgColor(251, 191, 36); }   // #FBBF24
+NSColor* kDangerText() { return omgColor(248, 113, 113); } // #F87171
+NSColor* kTextPrimary() { return omgColor(240, 243, 248); }// #F0F3F8
+NSColor* kTextMuted() { return omgColor(168, 178, 196); }  // #A8B2C4
+
+NSView* makeCardView()
+{
+    NSView* v = [[NSView alloc] initWithFrame:NSZeroRect];
+    v.translatesAutoresizingMaskIntoConstraints = NO;
+    v.wantsLayer = YES;
+    v.layer.backgroundColor = kBgCard().CGColor;
+    v.layer.borderColor = kBorderColor().CGColor;
+    v.layer.borderWidth = 1.0;
+    v.layer.cornerRadius = 10.0;
+    return v;
+}
+
 } // namespace
 
-@interface OmgAppDelegate : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate>
+@interface OmgAppDelegate : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate, NSTextFieldDelegate>
 @end
 
 @implementation OmgAppDelegate {
@@ -49,17 +86,26 @@ std::string generateId()
     NSView* _sessionView;
     OmgMetalView* _metalView;
 
-    // Launcher UI
+    // Launcher controls (100% Auto Layout — never clips on 13"/14" MacBooks!)
     NSTableView* _profileTable;
-    NSTableView* _connTable;
+    NSTextField* _lblProfilesEmpty;
+    NSSegmentedControl* _kindSegment;
+    NSTextField* _lblAddr;
+    NSTextField* _lblUser;
+    NSTextField* _lblPass;
     NSTextField* _editName;
     NSTextField* _editAddr;
     NSTextField* _editUser;
     NSSecureTextField* _editPass;
     NSButton* _chkRemember;
-    NSTextField* _editHeader;
     NSButton* _btnConnect;
+    NSButton* _btnDelete;
+    NSTextField* _lblConnsHeader;
     NSTextField* _editFilter;
+    NSScrollView* _connScroll;
+    NSTableView* _connTable;
+    NSTextField* _lblConnsEmpty;
+    NSButton* _btnOpenConn;
     NSTextField* _lblStatus;
 
     // Session toolbar
@@ -82,40 +128,113 @@ std::string generateId()
     omg::GuacConnectionItem _lastGuacConn;
     omg::ServerProfile _lastVncProfile;
 
+    std::thread _authThread;
+    std::atomic<bool> _shuttingDown;
+    std::mutex _tlsMu;
+    std::condition_variable _tlsCv;
+    bool _tlsDone;
+    bool _tlsAccepted;
+
     NSTimer* _uiTimer;
     NSInteger _lastPasteboardCount;
     std::string _lastRemoteClip;
 }
 
+- (void)setupMainMenu
+{
+    // Essential macOS Application + Edit + Window menu so Cmd+V, Cmd+C, Cmd+A, Cmd+Z, Cmd+Q, Cmd+W work!
+    NSMenu* mainMenu = [[NSMenu alloc] init];
+
+    NSMenuItem* appItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:appItem];
+    NSMenu* appMenu = [[NSMenu alloc] initWithTitle:@"OpenMobileGuac Desktop"];
+    [appMenu addItemWithTitle:@"Quit OpenMobileGuac Desktop" action:@selector(terminate:) keyEquivalent:@"q"];
+    appItem.submenu = appMenu;
+
+    NSMenuItem* editItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:editItem];
+    NSMenu* editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [editMenu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    [editMenu addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"Z"];
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    editItem.submenu = editMenu;
+
+    NSMenuItem* winItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:winItem];
+    NSMenu* winMenu = [[NSMenu alloc] initWithTitle:@"Window"];
+    [winMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [winMenu addItemWithTitle:@"Toggle Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
+    [winMenu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
+    winItem.submenu = winMenu;
+
+    NSApp.mainMenu = mainMenu;
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification*)notification
 {
     (void)notification;
+    _shuttingDown.store(false);
+    [self setupMainMenu];
+
     _config.load(omg::ConfigStore::defaultPortablePath());
     _http.setConfigStore(&_config);
-    _http.setTlsTrustPrompt([self](const std::string& hostKey, const std::string& fp, bool isMismatch) -> bool {
-        __block bool accepted = false;
-        dispatch_sync(dispatch_get_main_queue(), ^{
-            NSAlert* alert = [[NSAlert alloc] init];
-            alert.messageText = isMismatch ? @"TLS Certificate Mismatch!" : @"Trust Server Certificate?";
-            alert.informativeText = [NSString stringWithFormat:@"%s\n\nSHA-256:\n%s\n\nTrust and pin in omg-desktop.json?",
-                hostKey.c_str(), fp.c_str()];
-            [alert addButtonWithTitle:@"Trust & Pin"];
-            [alert addButtonWithTitle:@"Cancel"];
-            accepted = ([alert runModal] == NSAlertFirstButtonReturn);
+
+    __weak typeof(self) weakSelf = self;
+    _http.setTlsTrustPrompt([weakSelf](const std::string& hostKey, const std::string& fp, bool isMismatch) -> bool {
+        __strong typeof(self) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_shuttingDown.load()) return false;
+
+        std::unique_lock<std::mutex> lock(strongSelf->_tlsMu);
+        strongSelf->_tlsDone = false;
+        strongSelf->_tlsAccepted = false;
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(self) s = weakSelf;
+            if (!s) return;
+            bool ok = false;
+            if (!s->_shuttingDown.load()) {
+                NSAlert* alert = [[NSAlert alloc] init];
+                alert.messageText = isMismatch ? @"TLS Certificate Mismatch!" : @"Trust Server Certificate?";
+                alert.informativeText = [NSString stringWithFormat:@"%s\n\nSHA-256:\n%s\n\nTrust and pin this certificate in omg-desktop.json?",
+                    hostKey.c_str(), fp.c_str()];
+                [alert addButtonWithTitle:@"Trust & Pin"];
+                [alert addButtonWithTitle:@"Cancel"];
+                ok = ([alert runModal] == NSAlertFirstButtonReturn);
+            }
+            {
+                std::lock_guard<std::mutex> lk(s->_tlsMu);
+                s->_tlsAccepted = ok;
+                s->_tlsDone = true;
+            }
+            s->_tlsCv.notify_all();
         });
-        return accepted;
+
+        strongSelf->_tlsCv.wait(lock, [&] {
+            return strongSelf->_tlsDone || strongSelf->_shuttingDown.load();
+        });
+        return strongSelf->_tlsAccepted && !strongSelf->_shuttingDown.load();
     });
 
-    NSRect frame = NSMakeRect(0, 0, _config.prefs().windowWidth, _config.prefs().windowHeight);
+    // Clamp initial window size cleanly inside the visible screen (13"/14" MacBook safe!)
+    NSScreen* screen = [NSScreen mainScreen];
+    const NSRect vis = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
+    const CGFloat initW = std::min<CGFloat>(_config.prefs().windowWidth, vis.size.width - 40);
+    const CGFloat initH = std::min<CGFloat>(_config.prefs().windowHeight, vis.size.height - 40);
+
     _window = [[NSWindow alloc]
-        initWithContentRect:frame
+        initWithContentRect:NSMakeRect(0, 0, std::max<CGFloat>(880, initW), std::max<CGFloat>(580, initH))
                   styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                              | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                     backing:NSBackingStoreBuffered
                       defer:NO];
     _window.title = @"OpenMobileGuac Desktop";
+    _window.minSize = NSMakeSize(880, 580);
     _window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    _window.backgroundColor = [NSColor colorWithSRGBRed:0.043 green:0.055 blue:0.075 alpha:1.0];
+    _window.backgroundColor = kBgWindow();
     _window.delegate = self;
     [_window center];
 
@@ -132,9 +251,9 @@ std::string generateId()
         [_profileTable selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
         [self loadProfileIntoEditor:&_config.profiles()[0]];
     } else {
-        _editingKind = omg::ProfileKind::Guacamole;
         [self loadProfileIntoEditor:nullptr];
     }
+    [self updateEmptyStates];
 
     _lastPasteboardCount = [NSPasteboard generalPasteboard].changeCount;
     _uiTimer = [NSTimer scheduledTimerWithTimeInterval:0.4 target:self selector:@selector(onTick:) userInfo:nil repeats:YES];
@@ -146,31 +265,54 @@ std::string generateId()
     return YES;
 }
 
+- (void)windowDidResignKey:(NSNotification*)notification
+{
+    (void)notification;
+    if (_metalView) [_metalView releaseAllInputs];
+}
+
 - (void)applicationWillTerminate:(NSNotification*)notification
 {
     (void)notification;
+    _shuttingDown.store(true);
+    {
+        std::lock_guard<std::mutex> lk(_tlsMu);
+        _tlsDone = true;
+        _tlsAccepted = false;
+    }
+    _tlsCv.notify_all();
+
     [_uiTimer invalidate];
     if (_session) {
         _session->disconnect();
         _session.reset();
+    }
+    if (_authThread.joinable()) {
+        _authThread.join();
     }
     _config.prefs().windowWidth = static_cast<int>(_window.frame.size.width);
     _config.prefs().windowHeight = static_cast<int>(_window.frame.size.height);
     _config.save(_config.activePath());
 }
 
-- (NSTextField*)makeLabel:(NSString*)text bold:(BOOL)bold
+- (NSTextField*)makeLabel:(NSString*)text size:(CGFloat)sz bold:(BOOL)bold muted:(BOOL)muted
 {
     NSTextField* lbl = [NSTextField labelWithString:text];
-    lbl.textColor = [NSColor colorWithSRGBRed:0.94 green:0.96 blue:0.98 alpha:1.0];
-    lbl.font = bold ? [NSFont boldSystemFontOfSize:13] : [NSFont systemFontOfSize:12];
+    lbl.translatesAutoresizingMaskIntoConstraints = NO;
+    lbl.textColor = muted ? kTextMuted() : kTextPrimary();
+    lbl.font = bold ? [NSFont boldSystemFontOfSize:sz] : [NSFont systemFontOfSize:sz];
     return lbl;
 }
 
-- (NSButton*)makeButton:(NSString*)title action:(SEL)sel
+- (NSButton*)makeButton:(NSString*)title action:(SEL)sel primary:(BOOL)primary
 {
     NSButton* b = [NSButton buttonWithTitle:title target:self action:sel];
+    b.translatesAutoresizingMaskIntoConstraints = NO;
     b.bezelStyle = NSBezelStyleRounded;
+    if (primary) {
+        b.bezelColor = kAccentColor();
+        b.keyEquivalent = @"\r";
+    }
     return b;
 }
 
@@ -179,226 +321,429 @@ std::string generateId()
     _launcherView = [[NSView alloc] initWithFrame:_window.contentView.bounds];
     _launcherView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
-    NSTextField* brand = [self makeLabel:[NSString stringWithFormat:@"OpenMobileGuac Desktop v%s", OMG_DESKTOP_VERSION] bold:YES];
-    brand.frame = NSMakeRect(16, 770, 280, 24);
-    brand.autoresizingMask = NSViewMinYMargin;
-    [_launcherView addSubview:brand];
+    NSView* sidebarCard = makeCardView();
+    NSView* editorCard = makeCardView();
+    NSView* connsCard = makeCardView();
 
-    NSScrollView* pScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 86, 270, 676)];
-    pScroll.autoresizingMask = NSViewHeightSizable;
+    _lblStatus = [self makeLabel:@"Ready — enter your Guacamole server or Direct VNC host and press Return." size:12 bold:NO muted:YES];
+
+    [_launcherView addSubview:sidebarCard];
+    [_launcherView addSubview:editorCard];
+    [_launcherView addSubview:connsCard];
+    [_launcherView addSubview:_lblStatus];
+
+    // ---- Sidebar Card ----
+    NSTextField* brand = [self makeLabel:@"OpenMobileGuac" size:16 bold:YES muted:NO];
+    NSTextField* brandSub = [self makeLabel:[NSString stringWithFormat:@"Desktop v%s · Portable", OMG_DESKTOP_VERSION] size:11 bold:NO muted:YES];
+
+    NSScrollView* pScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+    pScroll.translatesAutoresizingMaskIntoConstraints = NO;
     pScroll.hasVerticalScroller = YES;
-    pScroll.borderType = NSBezelBorder;
+    pScroll.drawsBackground = NO;
+    pScroll.borderType = NSNoBorder;
 
-    _profileTable = [[NSTableView alloc] initWithFrame:pScroll.bounds];
+    _profileTable = [[NSTableView alloc] initWithFrame:NSZeroRect];
+    _profileTable.backgroundColor = [NSColor clearColor];
+    _profileTable.headerView = nil;
+    _profileTable.rowHeight = 52;
+    _profileTable.intercellSpacing = NSMakeSize(0, 6);
     NSTableColumn* pCol = [[NSTableColumn alloc] initWithIdentifier:@"profile"];
-    pCol.title = @"Saved Servers";
-    pCol.width = 250;
+    pCol.resizingMask = NSTableColumnAutoresizingMask;
     [_profileTable addTableColumn:pCol];
     _profileTable.dataSource = self;
     _profileTable.delegate = self;
     _profileTable.doubleAction = @selector(onSignInOrConnect:);
     _profileTable.target = self;
     pScroll.documentView = _profileTable;
-    [_launcherView addSubview:pScroll];
 
-    NSButton* btnAddG = [self makeButton:@"+ Guac" action:@selector(onNewGuac:)];
-    btnAddG.frame = NSMakeRect(16, 46, 86, 28);
-    [_launcherView addSubview:btnAddG];
+    _lblProfilesEmpty = [self makeLabel:@"No saved servers yet.\nClick + Guac or + VNC below." size:12 bold:NO muted:YES];
+    _lblProfilesEmpty.alignment = NSTextAlignmentCenter;
 
-    NSButton* btnAddV = [self makeButton:@"+ VNC" action:@selector(onNewVnc:)];
-    btnAddV.frame = NSMakeRect(108, 46, 86, 28);
-    [_launcherView addSubview:btnAddV];
+    NSButton* btnAddG = [self makeButton:@"+ Guac" action:@selector(onNewGuac:) primary:NO];
+    NSButton* btnAddV = [self makeButton:@"+ VNC" action:@selector(onNewVnc:) primary:NO];
+    _btnDelete = [self makeButton:@"Delete" action:@selector(onDeleteProfile:) primary:NO];
 
-    NSButton* btnDel = [self makeButton:@"Delete" action:@selector(onDeleteProfile:)];
-    btnDel.frame = NSMakeRect(200, 46, 86, 28);
-    [_launcherView addSubview:btnDel];
+    NSStackView* sideBtns = [NSStackView stackViewWithViews:@[btnAddG, btnAddV, _btnDelete]];
+    sideBtns.translatesAutoresizingMaskIntoConstraints = NO;
+    sideBtns.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    sideBtns.distribution = NSStackViewDistributionFillEqually;
+    sideBtns.spacing = 6;
 
-    // Right column
-    const CGFloat rx = 308;
-    _editHeader = [self makeLabel:@"Apache Guacamole Server" bold:YES];
-    _editHeader.frame = NSMakeRect(rx, 770, 400, 24);
-    _editHeader.autoresizingMask = NSViewMinYMargin;
-    [_launcherView addSubview:_editHeader];
+    [sidebarCard addSubview:brand];
+    [sidebarCard addSubview:brandSub];
+    [sidebarCard addSubview:pScroll];
+    [sidebarCard addSubview:_lblProfilesEmpty];
+    [sidebarCard addSubview:sideBtns];
 
-    NSTextField* lName = [self makeLabel:@"Label" bold:NO];
-    lName.frame = NSMakeRect(rx, 742, 260, 18);
-    lName.autoresizingMask = NSViewMinYMargin;
-    [_launcherView addSubview:lName];
+    [NSLayoutConstraint activateConstraints:@[
+        [brand.topAnchor constraintEqualToAnchor:sidebarCard.topAnchor constant:16],
+        [brand.leadingAnchor constraintEqualToAnchor:sidebarCard.leadingAnchor constant:16],
+        [brand.trailingAnchor constraintEqualToAnchor:sidebarCard.trailingAnchor constant:-16],
 
-    NSTextField* lAddr = [self makeLabel:@"Address (URL or host:5900)" bold:NO];
-    lAddr.frame = NSMakeRect(rx + 280, 742, 340, 18);
-    lAddr.autoresizingMask = NSViewMinYMargin;
-    [_launcherView addSubview:lAddr];
+        [brandSub.topAnchor constraintEqualToAnchor:brand.bottomAnchor constant:2],
+        [brandSub.leadingAnchor constraintEqualToAnchor:brand.leadingAnchor],
+        [brandSub.trailingAnchor constraintEqualToAnchor:brand.trailingAnchor],
 
-    _editName = [[NSTextField alloc] initWithFrame:NSMakeRect(rx, 714, 266, 24)];
-    _editName.autoresizingMask = NSViewMinYMargin;
-    [_launcherView addSubview:_editName];
+        [pScroll.topAnchor constraintEqualToAnchor:brandSub.bottomAnchor constant:12],
+        [pScroll.leadingAnchor constraintEqualToAnchor:sidebarCard.leadingAnchor constant:12],
+        [pScroll.trailingAnchor constraintEqualToAnchor:sidebarCard.trailingAnchor constant:-12],
+        [pScroll.bottomAnchor constraintEqualToAnchor:sideBtns.topAnchor constant:-12],
 
-    _editAddr = [[NSTextField alloc] initWithFrame:NSMakeRect(rx + 280, 714, 420, 24)];
-    _editAddr.autoresizingMask = NSViewMinYMargin | NSViewWidthSizable;
-    [_launcherView addSubview:_editAddr];
+        [_lblProfilesEmpty.centerXAnchor constraintEqualToAnchor:pScroll.centerXAnchor],
+        [_lblProfilesEmpty.centerYAnchor constraintEqualToAnchor:pScroll.centerYAnchor],
+        [_lblProfilesEmpty.widthAnchor constraintLessThanOrEqualToAnchor:pScroll.widthAnchor constant:-16],
 
-    NSTextField* lUser = [self makeLabel:@"Username" bold:NO];
-    lUser.frame = NSMakeRect(rx, 686, 260, 18);
-    lUser.autoresizingMask = NSViewMinYMargin;
-    [_launcherView addSubview:lUser];
+        [sideBtns.leadingAnchor constraintEqualToAnchor:sidebarCard.leadingAnchor constant:12],
+        [sideBtns.trailingAnchor constraintEqualToAnchor:sidebarCard.trailingAnchor constant:-12],
+        [sideBtns.bottomAnchor constraintEqualToAnchor:sidebarCard.bottomAnchor constant:-14],
+    ]];
 
-    NSTextField* lPass = [self makeLabel:@"Password" bold:NO];
-    lPass.frame = NSMakeRect(rx + 280, 686, 260, 18);
-    lPass.autoresizingMask = NSViewMinYMargin;
-    [_launcherView addSubview:lPass];
+    // ---- Editor Card ----
+    NSTextField* editHdr = [self makeLabel:@"Server Connection" size:13 bold:YES muted:NO];
+    _kindSegment = [NSSegmentedControl segmentedControlWithLabels:@[@"Apache Guacamole", @"Direct VNC"]
+                                                     trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                           target:self
+                                                           action:@selector(onKindSegmentChanged:)];
+    _kindSegment.translatesAutoresizingMaskIntoConstraints = NO;
+    _kindSegment.selectedSegment = 0;
 
-    _editUser = [[NSTextField alloc] initWithFrame:NSMakeRect(rx, 658, 266, 24)];
-    _editUser.autoresizingMask = NSViewMinYMargin;
-    [_launcherView addSubview:_editUser];
+    NSTextField* lName = [self makeLabel:@"LABEL" size:10 bold:YES muted:YES];
+    _lblAddr = [self makeLabel:@"SERVER URL" size:10 bold:YES muted:YES];
+    _lblUser = [self makeLabel:@"USERNAME" size:10 bold:YES muted:YES];
+    _lblPass = [self makeLabel:@"PASSWORD" size:10 bold:YES muted:YES];
 
-    _editPass = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(rx + 280, 658, 420, 24)];
-    _editPass.autoresizingMask = NSViewMinYMargin | NSViewWidthSizable;
-    [_launcherView addSubview:_editPass];
+    auto makeField = [&](NSString* ph, BOOL secret) -> NSTextField* {
+        NSTextField* f = secret ? [[NSSecureTextField alloc] initWithFrame:NSZeroRect]
+                                : [[NSTextField alloc] initWithFrame:NSZeroRect];
+        f.translatesAutoresizingMaskIntoConstraints = NO;
+        f.placeholderString = ph;
+        f.target = self;
+        f.action = @selector(onSignInOrConnect:);
+        return f;
+    };
+
+    _editName = makeField(@"e.g. Home Server", NO);
+    _editAddr = makeField(@"e.g. home.example.ts.net:8459", NO);
+    _editUser = makeField(@"Username", NO);
+    _editPass = (NSSecureTextField*)makeField(@"Password", YES);
 
     _chkRemember = [NSButton checkboxWithTitle:@"Remember password (encrypted)" target:nil action:nil];
+    _chkRemember.translatesAutoresizingMaskIntoConstraints = NO;
     _chkRemember.state = NSControlStateValueOn;
-    _chkRemember.frame = NSMakeRect(rx, 622, 260, 22);
-    _chkRemember.autoresizingMask = NSViewMinYMargin;
-    [_launcherView addSubview:_chkRemember];
 
-    NSButton* btnSave = [self makeButton:@"Save Profile" action:@selector(onSaveProfile:)];
-    btnSave.frame = NSMakeRect(rx + 430, 618, 125, 28);
-    btnSave.autoresizingMask = NSViewMinYMargin | NSViewMinXMargin;
-    [_launcherView addSubview:btnSave];
+    NSButton* btnSave = [self makeButton:@"Save" action:@selector(onSaveProfile:) primary:NO];
+    _btnConnect = [self makeButton:@"Sign In" action:@selector(onSignInOrConnect:) primary:YES];
 
-    _btnConnect = [self makeButton:@"Sign In" action:@selector(onSignInOrConnect:)];
-    _btnConnect.frame = NSMakeRect(rx + 565, 618, 135, 28);
-    _btnConnect.autoresizingMask = NSViewMinYMargin | NSViewMinXMargin;
-    [_launcherView addSubview:_btnConnect];
+    [editorCard addSubview:editHdr];
+    [editorCard addSubview:_kindSegment];
+    [editorCard addSubview:lName];
+    [editorCard addSubview:_lblAddr];
+    [editorCard addSubview:_editName];
+    [editorCard addSubview:_editAddr];
+    [editorCard addSubview:_lblUser];
+    [editorCard addSubview:_lblPass];
+    [editorCard addSubview:_editUser];
+    [editorCard addSubview:_editPass];
+    [editorCard addSubview:_chkRemember];
+    [editorCard addSubview:btnSave];
+    [editorCard addSubview:_btnConnect];
 
-    NSTextField* lConns = [self makeLabel:@"Remote Connections (double-click to open)" bold:YES];
-    lConns.frame = NSMakeRect(rx, 578, 360, 22);
-    lConns.autoresizingMask = NSViewMinYMargin;
-    [_launcherView addSubview:lConns];
+    [NSLayoutConstraint activateConstraints:@[
+        [editHdr.topAnchor constraintEqualToAnchor:editorCard.topAnchor constant:16],
+        [editHdr.leadingAnchor constraintEqualToAnchor:editorCard.leadingAnchor constant:16],
+        [_kindSegment.centerYAnchor constraintEqualToAnchor:editHdr.centerYAnchor],
+        [_kindSegment.trailingAnchor constraintEqualToAnchor:editorCard.trailingAnchor constant:-16],
 
-    _editFilter = [[NSTextField alloc] initWithFrame:NSMakeRect(rx + 490, 576, 210, 24)];
-    _editFilter.placeholderString = @"Filter connections...";
-    _editFilter.autoresizingMask = NSViewMinYMargin | NSViewMinXMargin;
-    _editFilter.target = self;
-    _editFilter.action = @selector(onFilterChanged:);
-    [_launcherView addSubview:_editFilter];
+        [lName.topAnchor constraintEqualToAnchor:editHdr.bottomAnchor constant:16],
+        [lName.leadingAnchor constraintEqualToAnchor:editorCard.leadingAnchor constant:16],
+        [lName.widthAnchor constraintEqualToAnchor:editorCard.widthAnchor multiplier:0.42 constant:-22],
 
-    NSScrollView* cScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(rx, 86, 700, 482)];
-    cScroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    cScroll.hasVerticalScroller = YES;
-    cScroll.borderType = NSBezelBorder;
+        [_lblAddr.topAnchor constraintEqualToAnchor:lName.topAnchor],
+        [_lblAddr.leadingAnchor constraintEqualToAnchor:lName.trailingAnchor constant:14],
+        [_lblAddr.trailingAnchor constraintEqualToAnchor:editorCard.trailingAnchor constant:-16],
 
-    _connTable = [[NSTableView alloc] initWithFrame:cScroll.bounds];
+        [_editName.topAnchor constraintEqualToAnchor:lName.bottomAnchor constant:4],
+        [_editName.leadingAnchor constraintEqualToAnchor:lName.leadingAnchor],
+        [_editName.trailingAnchor constraintEqualToAnchor:lName.trailingAnchor],
+
+        [_editAddr.topAnchor constraintEqualToAnchor:_lblAddr.bottomAnchor constant:4],
+        [_editAddr.leadingAnchor constraintEqualToAnchor:_lblAddr.leadingAnchor],
+        [_editAddr.trailingAnchor constraintEqualToAnchor:_lblAddr.trailingAnchor],
+
+        [_lblUser.topAnchor constraintEqualToAnchor:_editName.bottomAnchor constant:12],
+        [_lblUser.leadingAnchor constraintEqualToAnchor:lName.leadingAnchor],
+        [_lblUser.trailingAnchor constraintEqualToAnchor:lName.trailingAnchor],
+
+        [_lblPass.topAnchor constraintEqualToAnchor:_lblUser.topAnchor],
+        [_lblPass.leadingAnchor constraintEqualToAnchor:_lblAddr.leadingAnchor],
+        [_lblPass.trailingAnchor constraintEqualToAnchor:_lblAddr.trailingAnchor],
+
+        [_editUser.topAnchor constraintEqualToAnchor:_lblUser.bottomAnchor constant:4],
+        [_editUser.leadingAnchor constraintEqualToAnchor:_lblUser.leadingAnchor],
+        [_editUser.trailingAnchor constraintEqualToAnchor:_lblUser.trailingAnchor],
+
+        [_editPass.topAnchor constraintEqualToAnchor:_lblPass.bottomAnchor constant:4],
+        [_editPass.leadingAnchor constraintEqualToAnchor:_lblPass.leadingAnchor],
+        [_editPass.trailingAnchor constraintEqualToAnchor:_lblPass.trailingAnchor],
+
+        [_chkRemember.topAnchor constraintEqualToAnchor:_editPass.bottomAnchor constant:14],
+        [_chkRemember.leadingAnchor constraintEqualToAnchor:editorCard.leadingAnchor constant:16],
+        [_chkRemember.bottomAnchor constraintEqualToAnchor:editorCard.bottomAnchor constant:-16],
+
+        [_btnConnect.centerYAnchor constraintEqualToAnchor:_chkRemember.centerYAnchor],
+        [_btnConnect.trailingAnchor constraintEqualToAnchor:editorCard.trailingAnchor constant:-16],
+        [_btnConnect.widthAnchor constraintGreaterThanOrEqualToConstant:110],
+
+        [btnSave.centerYAnchor constraintEqualToAnchor:_chkRemember.centerYAnchor],
+        [btnSave.trailingAnchor constraintEqualToAnchor:_btnConnect.leadingAnchor constant:-8],
+        [btnSave.widthAnchor constraintGreaterThanOrEqualToConstant:76],
+    ]];
+
+    // ---- Connections Card ----
+    _lblConnsHeader = [self makeLabel:@"Remote Connections" size:13 bold:YES muted:NO];
+    _editFilter = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    _editFilter.translatesAutoresizingMaskIntoConstraints = NO;
+    _editFilter.placeholderString = @"Search connections...";
+    _editFilter.delegate = self; // Live filtering via controlTextDidChange:
+
+    _connScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+    _connScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    _connScroll.hasVerticalScroller = YES;
+    _connScroll.drawsBackground = NO;
+    _connScroll.borderType = NSNoBorder;
+
+    _connTable = [[NSTableView alloc] initWithFrame:NSZeroRect];
+    _connTable.backgroundColor = [NSColor clearColor];
+    _connTable.headerView = nil;
+    _connTable.rowHeight = 44;
+    _connTable.intercellSpacing = NSMakeSize(0, 6);
     NSTableColumn* cCol = [[NSTableColumn alloc] initWithIdentifier:@"conn"];
-    cCol.title = @"Connections";
-    cCol.width = 660;
+    cCol.resizingMask = NSTableColumnAutoresizingMask;
     [_connTable addTableColumn:cCol];
     _connTable.dataSource = self;
     _connTable.delegate = self;
     _connTable.doubleAction = @selector(onLaunchGuacConnection:);
     _connTable.target = self;
-    cScroll.documentView = _connTable;
-    [_launcherView addSubview:cScroll];
+    _connScroll.documentView = _connTable;
 
-    NSButton* btnOpen = [self makeButton:@"Open Selected Connection" action:@selector(onLaunchGuacConnection:)];
-    btnOpen.frame = NSMakeRect(rx, 46, 210, 28);
-    [_launcherView addSubview:btnOpen];
+    _lblConnsEmpty = [self makeLabel:@"Sign in to an Apache Guacamole server above to browse your remote desktops." size:12 bold:NO muted:YES];
+    _lblConnsEmpty.alignment = NSTextAlignmentCenter;
+
+    _btnOpenConn = [self makeButton:@"Connect Selected" action:@selector(onLaunchGuacConnection:) primary:NO];
+    _btnOpenConn.bezelColor = kAccentColor();
+    _btnOpenConn.enabled = NO;
 
     NSString* portStr = _config.isPortableLocation()
         ? @"Portable · omg-desktop.json"
         : @"Profile · ~/Library/Application Support/OpenMobileGuac";
-    NSTextField* lPort = [self makeLabel:portStr bold:NO];
-    lPort.textColor = [NSColor secondaryLabelColor];
-    lPort.frame = NSMakeRect(rx + 225, 50, 460, 20);
-    lPort.autoresizingMask = NSViewWidthSizable;
-    [_launcherView addSubview:lPort];
+    NSTextField* lPort = [self makeLabel:portStr size:11 bold:NO muted:YES];
 
-    _lblStatus = [self makeLabel:@"Ready — add your Apache Guacamole server or Direct VNC host." bold:NO];
-    _lblStatus.textColor = [NSColor secondaryLabelColor];
-    _lblStatus.frame = NSMakeRect(16, 12, 1240, 22);
-    _lblStatus.autoresizingMask = NSViewWidthSizable;
-    [_launcherView addSubview:_lblStatus];
+    [connsCard addSubview:_lblConnsHeader];
+    [connsCard addSubview:_editFilter];
+    [connsCard addSubview:_connScroll];
+    [connsCard addSubview:_lblConnsEmpty];
+    [connsCard addSubview:_btnOpenConn];
+    [connsCard addSubview:lPort];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_lblConnsHeader.topAnchor constraintEqualToAnchor:connsCard.topAnchor constant:16],
+        [_lblConnsHeader.leadingAnchor constraintEqualToAnchor:connsCard.leadingAnchor constant:16],
+
+        [_editFilter.centerYAnchor constraintEqualToAnchor:_lblConnsHeader.centerYAnchor],
+        [_editFilter.trailingAnchor constraintEqualToAnchor:connsCard.trailingAnchor constant:-16],
+        [_editFilter.widthAnchor constraintEqualToConstant:220],
+
+        [_connScroll.topAnchor constraintEqualToAnchor:_lblConnsHeader.bottomAnchor constant:12],
+        [_connScroll.leadingAnchor constraintEqualToAnchor:connsCard.leadingAnchor constant:12],
+        [_connScroll.trailingAnchor constraintEqualToAnchor:connsCard.trailingAnchor constant:-12],
+        [_connScroll.bottomAnchor constraintEqualToAnchor:_btnOpenConn.topAnchor constant:-12],
+
+        [_lblConnsEmpty.centerXAnchor constraintEqualToAnchor:_connScroll.centerXAnchor],
+        [_lblConnsEmpty.centerYAnchor constraintEqualToAnchor:_connScroll.centerYAnchor],
+        [_lblConnsEmpty.widthAnchor constraintLessThanOrEqualToAnchor:_connScroll.widthAnchor constant:-32],
+
+        [_btnOpenConn.leadingAnchor constraintEqualToAnchor:connsCard.leadingAnchor constant:16],
+        [_btnOpenConn.bottomAnchor constraintEqualToAnchor:connsCard.bottomAnchor constant:-14],
+
+        [lPort.centerYAnchor constraintEqualToAnchor:_btnOpenConn.centerYAnchor],
+        [lPort.trailingAnchor constraintEqualToAnchor:connsCard.trailingAnchor constant:-16],
+    ]];
+
+    // ---- Top-Level Launcher Auto Layout ----
+    [NSLayoutConstraint activateConstraints:@[
+        [sidebarCard.topAnchor constraintEqualToAnchor:_launcherView.topAnchor constant:16],
+        [sidebarCard.leadingAnchor constraintEqualToAnchor:_launcherView.leadingAnchor constant:16],
+        [sidebarCard.bottomAnchor constraintEqualToAnchor:_lblStatus.topAnchor constant:-10],
+        [sidebarCard.widthAnchor constraintEqualToConstant:275],
+
+        [editorCard.topAnchor constraintEqualToAnchor:_launcherView.topAnchor constant:16],
+        [editorCard.leadingAnchor constraintEqualToAnchor:sidebarCard.trailingAnchor constant:14],
+        [editorCard.trailingAnchor constraintEqualToAnchor:_launcherView.trailingAnchor constant:-16],
+
+        [connsCard.topAnchor constraintEqualToAnchor:editorCard.bottomAnchor constant:14],
+        [connsCard.leadingAnchor constraintEqualToAnchor:editorCard.leadingAnchor],
+        [connsCard.trailingAnchor constraintEqualToAnchor:editorCard.trailingAnchor],
+        [connsCard.bottomAnchor constraintEqualToAnchor:sidebarCard.bottomAnchor],
+
+        [_lblStatus.leadingAnchor constraintEqualToAnchor:_launcherView.leadingAnchor constant:18],
+        [_lblStatus.trailingAnchor constraintEqualToAnchor:_launcherView.trailingAnchor constant:-18],
+        [_lblStatus.bottomAnchor constraintEqualToAnchor:_launcherView.bottomAnchor constant:-12],
+    ]];
 }
 
 - (void)buildSessionUi
 {
-    NSRect bounds = _window.contentView.bounds;
-    _sessionView = [[NSView alloc] initWithFrame:bounds];
+    _sessionView = [[NSView alloc] initWithFrame:_window.contentView.bounds];
     _sessionView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
-    const CGFloat barH = 38;
-    NSView* bar = [[NSView alloc] initWithFrame:NSMakeRect(0, bounds.size.height - barH, bounds.size.width, barH)];
-    bar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
-    [_sessionView addSubview:bar];
+    NSView* bar = [[NSView alloc] initWithFrame:NSZeroRect];
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    bar.wantsLayer = YES;
+    bar.layer.backgroundColor = omgColor(22, 26, 34).CGColor;
 
-    CGFloat x = 8;
-    auto addTb = [&](NSString* title, SEL sel, CGFloat w) -> NSButton* {
-        NSButton* b = [self makeButton:title action:sel];
-        b.frame = NSMakeRect(x, 5, w, 28);
-        [bar addSubview:b];
-        x += w + 6;
-        return b;
-    };
+    NSButton* bBack = [self makeButton:@"← Servers" action:@selector(onBackToServers:) primary:NO];
+    NSButton* bReconn = [self makeButton:@"Reconnect" action:@selector(onReconnect:) primary:NO];
+    _btnSpeed = [self makeButton:@"Speed" action:@selector(onToggleSpeed:) primary:NO];
+    _btnCas = [self makeButton:@"CAS: Crisp" action:@selector(onToggleCas:) primary:NO];
+    _btnSwapCmd = [self makeButton:@"Cmd→Ctrl" action:@selector(onToggleSwapCmd:) primary:NO];
+    _btnScale = [self makeButton:@"Fit" action:@selector(onToggleScale:) primary:NO];
+    NSButton* bCad = [self makeButton:@"Ctrl+Alt+Del" action:@selector(onSendCad:) primary:NO];
+    NSButton* bFs = [self makeButton:@"Fullscreen" action:@selector(onToggleFullscreen:) primary:NO];
 
-    addTb(@"← Servers", @selector(onBackToServers:), 92);
-    addTb(@"Reconnect", @selector(onReconnect:), 88);
-    _btnSpeed = addTb(@"Mode: Speed", @selector(onToggleSpeed:), 108);
-    _btnCas = addTb(@"CAS: Crisp", @selector(onToggleCas:), 92);
-    _btnSwapCmd = addTb(@"Cmd→Ctrl", @selector(onToggleSwapCmd:), 94);
-    _btnScale = addTb(@"Scale: Fit", @selector(onToggleScale:), 88);
-    addTb(@"Ctrl+Alt+Del", @selector(onSendCad:), 102);
+    _btnSpeed.toolTip = @"Toggle Speed (low latency + Lossless Text Settle) vs Quality mode";
+    _btnCas.toolTip = @"Cycle Metal AMD FidelityFX CAS sharpening (Crisp / Max / Off)";
+    _btnSwapCmd.toolTip = @"Map macOS Command key to remote Ctrl for Windows/Linux shortcuts";
+    _btnScale.toolTip = @"Toggle aspect-preserving Fit vs 1:1 native pixels";
 
-    _lblStats = [self makeLabel:@"" bold:NO];
+    _lblStats = [self makeLabel:@"" size:11 bold:NO muted:YES];
     _lblStats.alignment = NSTextAlignmentRight;
     _lblStats.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
-    _lblStats.frame = NSMakeRect(x + 8, 9, std::max<CGFloat>(100, bounds.size.width - x - 18), 20);
-    _lblStats.autoresizingMask = NSViewWidthSizable;
+
+    NSStackView* leftBtns = [NSStackView stackViewWithViews:@[bBack, bReconn, _btnSpeed, _btnCas, _btnSwapCmd, _btnScale, bCad, bFs]];
+    leftBtns.translatesAutoresizingMaskIntoConstraints = NO;
+    leftBtns.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    leftBtns.spacing = 6;
+
+    [bar addSubview:leftBtns];
     [bar addSubview:_lblStats];
 
-    _metalView = [[OmgMetalView alloc]
-        initWithFrame:NSMakeRect(0, 0, bounds.size.width, bounds.size.height - barH)
-               device:MTLCreateSystemDefaultDevice()];
-    _metalView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    _metalView = [[OmgMetalView alloc] initWithFrame:NSZeroRect device:MTLCreateSystemDefaultDevice()];
+    _metalView.translatesAutoresizingMaskIntoConstraints = NO;
+
+    __weak typeof(self) weakSelf = self;
+    _metalView.onResizeBackingSize = ^(int widthPx, int heightPx, int dpi) {
+        __strong typeof(self) s = weakSelf;
+        if (s && s->_session) {
+            s->_session->sendResize(widthPx, heightPx, dpi);
+        }
+    };
+
+    [_sessionView addSubview:bar];
     [_sessionView addSubview:_metalView];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.topAnchor constraintEqualToAnchor:_sessionView.topAnchor],
+        [bar.leadingAnchor constraintEqualToAnchor:_sessionView.leadingAnchor],
+        [bar.trailingAnchor constraintEqualToAnchor:_sessionView.trailingAnchor],
+        [bar.heightAnchor constraintEqualToConstant:42],
+
+        [leftBtns.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:10],
+        [leftBtns.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+
+        [_lblStats.leadingAnchor constraintGreaterThanOrEqualToAnchor:leftBtns.trailingAnchor constant:10],
+        [_lblStats.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-12],
+        [_lblStats.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+
+        [_metalView.topAnchor constraintEqualToAnchor:bar.bottomAnchor],
+        [_metalView.leadingAnchor constraintEqualToAnchor:_sessionView.leadingAnchor],
+        [_metalView.trailingAnchor constraintEqualToAnchor:_sessionView.trailingAnchor],
+        [_metalView.bottomAnchor constraintEqualToAnchor:_sessionView.bottomAnchor],
+    ]];
+}
+
+- (void)setStatus:(const std::string&)text isError:(BOOL)isError
+{
+    _lblStatus.stringValue = toNS(text);
+    _lblStatus.textColor = isError ? kDangerText() : kTextMuted();
+}
+
+- (void)updateEmptyStates
+{
+    const bool hasProfiles = !_config.profiles().empty();
+    _lblProfilesEmpty.hidden = hasProfiles;
+    _btnDelete.enabled = hasProfiles;
+
+    const bool isVnc = (_editingKind == omg::ProfileKind::DirectVnc);
+    _lblUser.hidden = isVnc;
+    _editUser.hidden = isVnc;
+    _editFilter.hidden = isVnc;
+    _btnOpenConn.hidden = isVnc;
+
+    const bool hasConns = !isVnc && !_filteredConns.empty();
+    _connScroll.hidden = !hasConns;
+    _lblConnsEmpty.hidden = hasConns;
+    _btnOpenConn.enabled = hasConns;
+
+    _lblConnsHeader.stringValue = isVnc ? @"Direct VNC Mode (RFB 3.8)" : @"Remote Connections";
+    if (isVnc) {
+        _lblConnsEmpty.stringValue = @"Direct VNC connects straight over TCP (TCP_NODELAY) with Tight/ZRLE,\nLossless Text Settle, and Metal CAS sharpening.\n\nEnter your VNC host:port above and click Connect VNC.";
+    } else if (_allConns.empty()) {
+        _lblConnsEmpty.stringValue = @"Sign in to an Apache Guacamole server above to browse your remote desktops.";
+    } else {
+        _lblConnsEmpty.stringValue = @"No connections match your search filter.";
+    }
+}
+
+- (void)applyEditingKind:(omg::ProfileKind)kind
+{
+    _editingKind = kind;
+    const bool isVnc = (kind == omg::ProfileKind::DirectVnc);
+    _kindSegment.selectedSegment = isVnc ? 1 : 0;
+    _lblAddr.stringValue = isVnc ? @"VNC HOST & PORT" : @"SERVER URL";
+    _editAddr.placeholderString = isVnc ? @"e.g. 192.168.1.50:5900" : @"e.g. home.example.ts.net:8459";
+    _lblPass.stringValue = isVnc ? @"VNC PASSWORD (OPTIONAL, MAX 8 CHARS)" : @"PASSWORD";
+    _btnConnect.title = isVnc ? @"Connect VNC" : @"Sign In";
+    [self updateEmptyStates];
 }
 
 - (void)loadProfileIntoEditor:(const omg::ServerProfile*)p
 {
     if (!p) {
-        _editingKind = omg::ProfileKind::Guacamole;
-        _editHeader.stringValue = @"New Apache Guacamole Server";
         _editName.stringValue = @"";
         _editAddr.stringValue = @"";
         _editUser.stringValue = @"";
         _editPass.stringValue = @"";
         _chkRemember.state = NSControlStateValueOn;
-        _btnConnect.title = @"Sign In";
+        [self applyEditingKind:omg::ProfileKind::Guacamole];
         return;
     }
-    _editingKind = p->kind;
-    _editHeader.stringValue = (p->kind == omg::ProfileKind::DirectVnc)
-        ? @"Direct VNC Host (RFB 3.8)"
-        : @"Apache Guacamole Server";
     _editName.stringValue = toNS(p->name);
     _editAddr.stringValue = toNS(p->address);
     _editUser.stringValue = toNS(p->username);
     _editPass.stringValue = toNS(p->password);
     _chkRemember.state = p->rememberPassword ? NSControlStateValueOn : NSControlStateValueOff;
-    _btnConnect.title = (p->kind == omg::ProfileKind::DirectVnc) ? @"Connect VNC" : @"Sign In";
+    [self applyEditingKind:p->kind];
 }
 
 - (void)updateSessionToolbar
 {
     const auto& p = _config.prefs();
-    _btnSpeed.title = p.speedMode ? @"Mode: Speed" : @"Mode: Quality";
+    _btnSpeed.title = p.speedMode ? @"Speed" : @"Quality";
     _btnCas.title = p.casSharpness == 2 ? @"CAS: Max" : (p.casSharpness == 1 ? @"CAS: Crisp" : @"CAS: Off");
     _btnSwapCmd.title = p.macSwapCmdCtrl ? @"Cmd→Ctrl: On" : @"Cmd→Ctrl: Off";
-    _btnScale.title = p.scaleFit ? @"Scale: Fit" : @"Scale: 1:1";
+    _btnScale.title = p.scaleFit ? @"Fit" : @"1:1";
     _metalView.casLevel = p.casSharpness;
     _metalView.scaleFit = p.scaleFit;
     _metalView.swapCmdCtrl = p.macSwapCmdCtrl;
     _metalView.needsDisplay = YES;
+}
+
+- (void)onKindSegmentChanged:(id)sender
+{
+    (void)sender;
+    [self applyEditingKind:(_kindSegment.selectedSegment == 1)
+                               ? omg::ProfileKind::DirectVnc
+                               : omg::ProfileKind::Guacamole];
 }
 
 - (void)onNewGuac:(id)sender
@@ -407,9 +752,9 @@ std::string generateId()
     _selectedProfileId.clear();
     omg::ServerProfile blank;
     blank.kind = omg::ProfileKind::Guacamole;
-    blank.name = "Home Guacamole";
     [self loadProfileIntoEditor:&blank];
-    _lblStatus.stringValue = @"Enter your Guacamole URL and credentials, then click Sign In.";
+    [self setStatus:"Enter your Guacamole URL and credentials, then press Return." isError:NO];
+    [_window makeFirstResponder:_editAddr];
 }
 
 - (void)onNewVnc:(id)sender
@@ -418,10 +763,9 @@ std::string generateId()
     _selectedProfileId.clear();
     omg::ServerProfile blank;
     blank.kind = omg::ProfileKind::DirectVnc;
-    blank.name = "Dell Precision (VNC)";
-    blank.address = "192.168.1.50:5900";
     [self loadProfileIntoEditor:&blank];
-    _lblStatus.stringValue = @"Enter host:5900 and optional VNC password, then click Connect VNC.";
+    [self setStatus:"Enter your VNC host:port and optional password, then press Return." isError:NO];
+    [_window makeFirstResponder:_editAddr];
 }
 
 - (void)onSaveProfile:(id)sender
@@ -429,7 +773,8 @@ std::string generateId()
     (void)sender;
     const std::string addr = omg::trim(fromNS(_editAddr.stringValue));
     if (addr.empty()) {
-        _lblStatus.stringValue = @"Please enter a server address first.";
+        [self setStatus:"Please enter a server address first." isError:YES];
+        [_window makeFirstResponder:_editAddr];
         return;
     }
     omg::ServerProfile p;
@@ -438,20 +783,31 @@ std::string generateId()
     p.name = omg::trim(fromNS(_editName.stringValue));
     if (p.name.empty()) p.name = addr;
     p.address = addr;
-    p.username = omg::trim(fromNS(_editUser.stringValue));
+    p.username = (_editingKind == omg::ProfileKind::DirectVnc) ? "" : omg::trim(fromNS(_editUser.stringValue));
     p.password = fromNS(_editPass.stringValue);
     p.rememberPassword = (_chkRemember.state == NSControlStateValueOn);
     _config.upsertProfile(p);
     _selectedProfileId = p.id;
     _config.save(_config.activePath());
     [_profileTable reloadData];
-    _lblStatus.stringValue = toNS("Saved profile '" + p.name + "' to portable config.");
+    [self updateEmptyStates];
+    [self setStatus:("Saved profile '" + p.name + "' to portable config.") isError:NO];
 }
 
 - (void)onDeleteProfile:(id)sender
 {
     (void)sender;
     if (_selectedProfileId.empty()) return;
+    const omg::ServerProfile* p = _config.findProfile(_selectedProfileId);
+    const std::string label = p ? p->name : _selectedProfileId;
+
+    NSAlert* confirm = [[NSAlert alloc] init];
+    confirm.messageText = @"Delete Saved Server?";
+    confirm.informativeText = toNS("Remove '" + label + "' from omg-desktop.json?");
+    [confirm addButtonWithTitle:@"Delete"];
+    [confirm addButtonWithTitle:@"Cancel"];
+    if ([confirm runModal] != NSAlertFirstButtonReturn) return;
+
     _config.removeProfile(_selectedProfileId);
     _config.save(_config.activePath());
     _selectedProfileId.clear();
@@ -462,6 +818,99 @@ std::string generateId()
     } else {
         [self loadProfileIntoEditor:nullptr];
     }
+    [self updateEmptyStates];
+}
+
+- (void)startSignInWithExtraFields:(const std::vector<std::pair<std::string, std::string>>&)extraFields
+{
+    omg::ServerProfile* p = _config.findProfile(_selectedProfileId);
+    if (!p) return;
+
+    if (_authThread.joinable()) {
+        _authThread.join();
+    }
+
+    const omg::ServerProfile snap = *p;
+    [self setStatus:("Signing in to " + snap.address + "...") isError:NO];
+    _btnConnect.enabled = NO;
+
+    __weak typeof(self) weakSelf = self;
+    _authThread = std::thread([weakSelf, snap, extraFields]() {
+        __strong typeof(self) s = weakSelf;
+        if (!s || s->_shuttingDown.load()) return;
+
+        std::string err;
+        const std::string resolved = omg::resolveGuacServerUrl(s->_http, snap.address, err);
+        omg::GuacAuthSession auth;
+        std::vector<omg::GuacConnectionItem> conns;
+        bool ok = false;
+        bool needsMfa = false;
+        std::vector<omg::GuacMfaField> mfaFields;
+
+        if (resolved.empty()) {
+            err = "Server probe failed: " + err;
+        } else {
+            std::vector<std::pair<std::string, std::string>> fields = {
+                {"username", snap.username},
+                {"password", snap.password},
+            };
+            for (const auto& kv : extraFields) fields.push_back(kv);
+
+            const auto loginRes = omg::guacLogin(s->_http, resolved, fields);
+            if (!loginRes.ok) {
+                err = loginRes.errorMessage;
+                needsMfa = loginRes.needsMoreInput;
+                mfaFields = loginRes.expectedFields;
+            } else {
+                const auto treeRes = omg::guacFetchConnections(s->_http, loginRes.session);
+                if (!treeRes.ok) {
+                    err = treeRes.errorMessage;
+                } else {
+                    ok = true;
+                    auth = loginRes.session;
+                    conns = treeRes.items;
+                }
+            }
+        }
+
+        if (s->_shuttingDown.load()) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(self) ms = weakSelf;
+            if (!ms || ms->_shuttingDown.load()) return;
+            ms->_btnConnect.enabled = YES;
+            if (!ok) {
+                if (needsMfa && !mfaFields.empty()) {
+                    std::vector<std::pair<std::string, std::string>> entered;
+                    for (const auto& f : mfaFields) {
+                        if (f.name == "username" || f.name == "password") continue;
+                        NSAlert* alert = [[NSAlert alloc] init];
+                        alert.messageText = @"Two-Factor Verification";
+                        alert.informativeText = toNS("Enter verification code (" + f.name + "):");
+                        NSTextField* input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+                        alert.accessoryView = input;
+                        [alert addButtonWithTitle:@"Verify"];
+                        [alert addButtonWithTitle:@"Cancel"];
+                        if ([alert runModal] == NSAlertFirstButtonReturn) {
+                            entered.emplace_back(f.name, omg::trim(fromNS(input.stringValue)));
+                        } else {
+                            [ms setStatus:"Verification cancelled." isError:YES];
+                            return;
+                        }
+                    }
+                    if (!entered.empty()) {
+                        [ms startSignInWithExtraFields:entered];
+                        return;
+                    }
+                }
+                [ms setStatus:("Sign-in error: " + err) isError:YES];
+                return;
+            }
+            ms->_activeAuth = auth;
+            ms->_allConns = conns;
+            [ms applyConnectionFilter];
+            [ms setStatus:("Signed in as " + ms->_activeAuth.username + " — double-click a connection to open.") isError:NO];
+        });
+    });
 }
 
 - (void)onSignInOrConnect:(id)sender
@@ -474,53 +923,14 @@ std::string generateId()
         [self startDirectVnc:*p];
         return;
     }
-
-    const omg::ServerProfile snap = *p;
-    _lblStatus.stringValue = toNS("Connecting to " + snap.address + "...");
-    _btnConnect.enabled = NO;
-
-    std::thread([self, snap]() {
-        std::string err;
-        const std::string resolved = omg::resolveGuacServerUrl(_http, snap.address, err);
-        omg::GuacAuthSession auth;
-        std::vector<omg::GuacConnectionItem> conns;
-        bool ok = false;
-        if (resolved.empty()) {
-            err = "Server probe failed: " + err;
-        } else {
-            const auto loginRes = omg::guacLogin(
-                _http, resolved, {{"username", snap.username}, {"password", snap.password}});
-            if (!loginRes.ok) {
-                err = loginRes.errorMessage;
-            } else {
-                const auto treeRes = omg::guacFetchConnections(_http, loginRes.session);
-                if (!treeRes.ok) {
-                    err = treeRes.errorMessage;
-                } else {
-                    ok = true;
-                    auth = loginRes.session;
-                    conns = treeRes.items;
-                }
-            }
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            _btnConnect.enabled = YES;
-            if (!ok) {
-                _lblStatus.stringValue = toNS("Sign-in error: " + err);
-                return;
-            }
-            _activeAuth = auth;
-            _allConns = conns;
-            [self applyConnectionFilter];
-            _lblStatus.stringValue = toNS("Signed in as " + _activeAuth.username + " — double-click a connection to open.");
-        });
-    }).detach();
+    [self startSignInWithExtraFields:{}];
 }
 
-- (void)onFilterChanged:(id)sender
+- (void)controlTextDidChange:(NSNotification*)notification
 {
-    (void)sender;
-    [self applyConnectionFilter];
+    if (notification.object == _editFilter) {
+        [self applyConnectionFilter];
+    }
 }
 
 - (void)applyConnectionFilter
@@ -534,45 +944,71 @@ std::string generateId()
         }
     }
     [_connTable reloadData];
+    if (!_filteredConns.empty()) {
+        [_connTable selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    }
+    [self updateEmptyStates];
 }
 
 - (omg::SessionCallbacks)makeSessionCallbacks
 {
+    __weak typeof(self) weakSelf = self;
     omg::SessionCallbacks cbs;
-    cbs.onFrameReady = [self]() {
+    cbs.onFrameReady = [weakSelf]() {
         dispatch_async(dispatch_get_main_queue(), ^{
-            _metalView.needsDisplay = YES;
+            __strong typeof(self) s = weakSelf;
+            if (s) s->_metalView.needsDisplay = YES;
         });
     };
-    cbs.onStateChanged = [self](omg::SessionState state, const std::string& msg) {
+    cbs.onStateChanged = [weakSelf](omg::SessionState state, const std::string& msg) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            _lblStats.stringValue = toNS(msg);
+            __strong typeof(self) s = weakSelf;
+            if (!s || s->_shuttingDown.load()) return;
+            s->_lblStats.stringValue = toNS(msg);
             if (state == omg::SessionState::Error) {
+                [s onBackToServers:nil];
+                [s setStatus:("Error: " + msg) isError:YES];
                 NSAlert* a = [[NSAlert alloc] init];
                 a.messageText = @"Connection Error";
                 a.informativeText = toNS(msg);
                 [a runModal];
-                [self onBackToServers:nil];
-                _lblStatus.stringValue = toNS("Error: " + msg);
             }
         });
     };
-    cbs.onClipboard = [self](const std::string& text) {
+    cbs.onClipboard = [weakSelf](const std::string& text) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!_config.prefs().syncClipboard) return;
-            _lastRemoteClip = text;
+            __strong typeof(self) s = weakSelf;
+            if (!s || !s->_config.prefs().syncClipboard) return;
+            s->_lastRemoteClip = text;
             NSPasteboard* pb = [NSPasteboard generalPasteboard];
             [pb clearContents];
             [pb setString:toNS(text) forType:NSPasteboardTypeString];
-            _lastPasteboardCount = pb.changeCount;
+            s->_lastPasteboardCount = pb.changeCount;
         });
     };
-    cbs.onDesktopName = [self](const std::string& name) {
+    cbs.onDesktopName = [weakSelf](const std::string& name) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!name.empty()) _window.title = toNS("OMG Desktop — " + name);
+            __strong typeof(self) s = weakSelf;
+            if (s && !name.empty()) s->_window.title = toNS("OMG Desktop — " + name);
         });
     };
     return cbs;
+}
+
+- (void)connectGuacWithBackingResolution
+{
+    // Pass true Retina backing pixels + true DPI so Guacamole streams at native crisp resolution!
+    const double scale = _window ? _window.backingScaleFactor : 2.0;
+    const int cw = std::max(640, static_cast<int>(std::round(_metalView.bounds.size.width * scale)));
+    const int ch = std::max(480, static_cast<int>(std::round(_metalView.bounds.size.height * scale)));
+    const int dpi = static_cast<int>(std::round(96.0 * scale));
+
+    auto guac = std::make_unique<omg::GuacSession>(_http, [self makeSessionCallbacks]);
+    guac->connect(
+        _activeAuth.baseUrl, _activeAuth.authToken, _lastGuacConn.id, _lastGuacConn.dataSource,
+        cw, ch, dpi, _config.prefs().speedMode);
+    _session = std::move(guac);
+    _metalView.session = _session.get();
 }
 
 - (void)onLaunchGuacConnection:(id)sender
@@ -584,15 +1020,7 @@ std::string generateId()
     _lastSessionKind = omg::ProfileKind::Guacamole;
     _lastGuacConn = _filteredConns[static_cast<size_t>(row)];
     [self enterSessionViewWithTitle:_lastGuacConn.name];
-
-    const int cw = std::max(640, static_cast<int>(_metalView.bounds.size.width));
-    const int ch = std::max(480, static_cast<int>(_metalView.bounds.size.height));
-    auto guac = std::make_unique<omg::GuacSession>(_http, [self makeSessionCallbacks]);
-    guac->connect(
-        _activeAuth.baseUrl, _activeAuth.authToken, _lastGuacConn.id, _lastGuacConn.dataSource,
-        cw, ch, 144, _config.prefs().speedMode);
-    _session = std::move(guac);
-    _metalView.session = _session.get();
+    [self connectGuacWithBackingResolution];
 }
 
 - (void)startDirectVnc:(const omg::ServerProfile&)profile
@@ -615,7 +1043,9 @@ std::string generateId()
     }
     _metalView.session = nullptr;
     [_metalView resetSessionState];
+    _sessionView.frame = _window.contentView.bounds;
     _window.contentView = _sessionView;
+    [_sessionView layoutSubtreeIfNeeded];
     _window.title = toNS("OMG Desktop — " + title);
     [self updateSessionToolbar];
     [_window makeFirstResponder:_metalView];
@@ -629,6 +1059,7 @@ std::string generateId()
         _session.reset();
     }
     _metalView.session = nullptr;
+    _launcherView.frame = _window.contentView.bounds;
     _window.contentView = _launcherView;
     _window.title = @"OpenMobileGuac Desktop";
 }
@@ -640,14 +1071,7 @@ std::string generateId()
         [self startDirectVnc:_lastVncProfile];
     } else if (!_lastGuacConn.id.empty() && !_activeAuth.authToken.empty()) {
         [self enterSessionViewWithTitle:_lastGuacConn.name];
-        const int cw = std::max(640, static_cast<int>(_metalView.bounds.size.width));
-        const int ch = std::max(480, static_cast<int>(_metalView.bounds.size.height));
-        auto guac = std::make_unique<omg::GuacSession>(_http, [self makeSessionCallbacks]);
-        guac->connect(
-            _activeAuth.baseUrl, _activeAuth.authToken, _lastGuacConn.id, _lastGuacConn.dataSource,
-            cw, ch, 144, _config.prefs().speedMode);
-        _session = std::move(guac);
-        _metalView.session = _session.get();
+        [self connectGuacWithBackingResolution];
     }
 }
 
@@ -684,6 +1108,12 @@ std::string generateId()
     [self updateSessionToolbar];
 }
 
+- (void)onToggleFullscreen:(id)sender
+{
+    (void)sender;
+    [_window toggleFullScreen:nil];
+}
+
 - (void)onSendCad:(id)sender
 {
     (void)sender;
@@ -714,7 +1144,9 @@ std::string generateId()
             NSString* s = [pb stringForType:NSPasteboardTypeString];
             if (s && s.length > 0) {
                 const std::string text = fromNS(s);
-                if (text != _lastRemoteClip) {
+                if (text == _lastRemoteClip) {
+                    _lastRemoteClip.clear();
+                } else {
                     _lastRemoteClip.clear();
                     _session->sendClipboard(text);
                 }
@@ -723,7 +1155,7 @@ std::string generateId()
     }
 }
 
-// NSTableViewDataSource / Delegate
+// NSTableViewDataSource / Delegate with flagship dark card rows + colored protocol pills
 - (NSInteger)numberOfRowsInTableView:(NSTableView*)tv
 {
     if (tv == _profileTable) return static_cast<NSInteger>(_config.profiles().size());
@@ -733,25 +1165,87 @@ std::string generateId()
 - (NSView*)tableView:(NSTableView*)tv viewForTableColumn:(NSTableColumn*)col row:(NSInteger)row
 {
     (void)col;
-    NSTextField* cell = [tv makeViewWithIdentifier:@"cell" owner:self];
-    if (!cell) {
-        cell = [NSTextField labelWithString:@""];
-        cell.identifier = @"cell";
-        cell.lineBreakMode = NSLineBreakByTruncatingTail;
-    }
+    NSView* container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 200, 44)];
+    container.wantsLayer = YES;
+    container.layer.backgroundColor = kBgSurface2().CGColor;
+    container.layer.borderColor = kBorderColor().CGColor;
+    container.layer.borderWidth = 1.0;
+    container.layer.cornerRadius = 8.0;
+
+    NSString* badgeStr = @"GUAC";
+    NSColor* badgeBg = kAccentSoft();
+    NSColor* badgeFg = kAccentColor();
+    NSString* titleStr = @"";
+    NSString* subStr = @"";
+
     if (tv == _profileTable) {
         const auto& p = _config.profiles()[static_cast<size_t>(row)];
-        const std::string tag = (p.kind == omg::ProfileKind::DirectVnc) ? "[VNC]  " : "[Guac] ";
-        cell.stringValue = toNS(tag + (p.name.empty() ? p.address : p.name));
+        const bool isVnc = (p.kind == omg::ProfileKind::DirectVnc);
+        badgeStr = isVnc ? @"VNC" : @"GUAC";
+        badgeBg = isVnc ? kSkySoft() : kAccentSoft();
+        badgeFg = isVnc ? kSkyText() : kAccentColor();
+        titleStr = toNS(p.name.empty() ? p.address : p.name);
+        subStr = toNS(p.address);
     } else {
         const auto& c = _filteredConns[static_cast<size_t>(row)];
-        std::string proto = c.protocol;
-        for (char& ch : proto) {
-            if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
-        }
-        cell.stringValue = toNS("[" + proto + "]  " + c.name);
+        const std::string pr = omg::toLowerAscii(c.protocol);
+        std::string up = pr;
+        for (char& ch : up) if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+        badgeStr = toNS(up);
+        if (pr == "rdp") { badgeBg = kSkySoft(); badgeFg = kSkyText(); }
+        else if (pr == "ssh" || pr == "telnet") { badgeBg = kAmberSoft(); badgeFg = kAmberText(); }
+        titleStr = toNS(c.name);
+        subStr = toNS(c.groupPath);
     }
-    return cell;
+
+    NSTextField* badge = [NSTextField labelWithString:badgeStr];
+    badge.translatesAutoresizingMaskIntoConstraints = NO;
+    badge.alignment = NSTextAlignmentCenter;
+    badge.font = [NSFont boldSystemFontOfSize:10];
+    badge.textColor = badgeFg;
+    badge.wantsLayer = YES;
+    badge.layer.backgroundColor = badgeBg.CGColor;
+    badge.layer.cornerRadius = 5.0;
+
+    NSTextField* title = [NSTextField labelWithString:titleStr];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    title.font = [NSFont boldSystemFontOfSize:12];
+    title.textColor = kTextPrimary();
+    title.lineBreakMode = NSLineBreakByTruncatingTail;
+
+    [container addSubview:badge];
+    [container addSubview:title];
+
+    if (subStr.length > 0) {
+        NSTextField* sub = [NSTextField labelWithString:subStr];
+        sub.translatesAutoresizingMaskIntoConstraints = NO;
+        sub.font = [NSFont systemFontOfSize:10];
+        sub.textColor = kTextMuted();
+        sub.lineBreakMode = NSLineBreakByTruncatingTail;
+        [container addSubview:sub];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [badge.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:10],
+            [badge.centerYAnchor constraintEqualToAnchor:container.centerYAnchor],
+            [badge.widthAnchor constraintEqualToConstant:44],
+            [title.leadingAnchor constraintEqualToAnchor:badge.trailingAnchor constant:10],
+            [title.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-10],
+            [title.topAnchor constraintEqualToAnchor:container.topAnchor constant:7],
+            [sub.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
+            [sub.trailingAnchor constraintEqualToAnchor:title.trailingAnchor],
+            [sub.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:2],
+        ]];
+    } else {
+        [NSLayoutConstraint activateConstraints:@[
+            [badge.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:10],
+            [badge.centerYAnchor constraintEqualToAnchor:container.centerYAnchor],
+            [badge.widthAnchor constraintEqualToConstant:44],
+            [title.leadingAnchor constraintEqualToAnchor:badge.trailingAnchor constant:10],
+            [title.trailingAnchor constraintEqualToAnchor:container.trailingAnchor constant:-10],
+            [title.centerYAnchor constraintEqualToAnchor:container.centerYAnchor],
+        ]];
+    }
+    return container;
 }
 
 - (void)tableViewSelectionDidChange:(NSNotification*)notification

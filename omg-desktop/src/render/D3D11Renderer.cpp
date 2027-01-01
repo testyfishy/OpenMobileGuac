@@ -12,7 +12,12 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
-struct alignas(16) CasConstants {
+struct alignas(16) DrawConstants {
+    // NDC rect: (left, top, width, height) in [-1, 1] space so viewport stays [0,0,swapW,swapH]
+    float rectLeft;
+    float rectTop;
+    float rectWidth;
+    float rectHeight;
     float texelSizeX;
     float texelSizeY;
     float sharpness;
@@ -20,27 +25,29 @@ struct alignas(16) CasConstants {
 };
 
 constexpr char kShaderSrc[] = R"(
+cbuffer DrawCB : register(b0) {
+    float4 gRect;       // (left, top, width, height) in NDC
+    float2 gTexelSize;
+    float  gSharpness;
+    float  gPad;
+};
+
 struct VSOut {
     float4 pos : SV_POSITION;
     float2 uv  : TEXCOORD0;
 };
 
 VSOut VSMain(uint id : SV_VertexID) {
+    // Triangle strip quad: 0=(0,0), 1=(1,0), 2=(0,1), 3=(1,1)
+    float2 uv = float2(id & 1, (id >> 1) & 1);
     VSOut o;
-    float2 uv = float2((id << 1) & 2, id & 2);
     o.uv = uv;
-    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    o.pos = float4(gRect.x + uv.x * gRect.z, gRect.y - uv.y * gRect.w, 0.0, 1.0);
     return o;
 }
 
 Texture2D    gTex : register(t0);
 SamplerState gSmp : register(s0);
-
-cbuffer CasCB : register(b0) {
-    float2 gTexelSize;
-    float  gSharpness;
-    float  gPad;
-};
 
 // AMD FidelityFX Contrast-Adaptive Sharpening (CAS) tuned for crisp remote desktop text.
 float4 PSCas(VSOut i) : SV_TARGET {
@@ -72,6 +79,25 @@ float4 PSCursor(VSOut i) : SV_TARGET {
     return gTex.Sample(gSmp, i.uv);
 }
 )";
+
+DrawConstants makeQuadConstants(
+    float px, float py, float pw, float ph,
+    int surfW, int surfH,
+    int texW, int texH,
+    float sharpness) noexcept
+{
+    const float sw = static_cast<float>(std::max(1, surfW));
+    const float sh = static_cast<float>(std::max(1, surfH));
+    DrawConstants c{};
+    c.rectLeft = (px / sw) * 2.0f - 1.0f;
+    c.rectTop = 1.0f - (py / sh) * 2.0f;
+    c.rectWidth = (pw / sw) * 2.0f;
+    c.rectHeight = (ph / sh) * 2.0f;
+    c.texelSizeX = 1.0f / static_cast<float>(std::max(1, texW));
+    c.texelSizeY = 1.0f / static_cast<float>(std::max(1, texH));
+    c.sharpness = sharpness;
+    return c;
+}
 
 } // namespace
 
@@ -125,40 +151,22 @@ bool D3D11Renderer::initialize(HWND hwnd, int width, int height)
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
     HRESULT hr = D3D11CreateDeviceAndSwapChain(
-        nullptr,
-        D3D_DRIVER_TYPE_HARDWARE,
-        nullptr,
-        flags,
-        levels,
-        static_cast<UINT>(std::size(levels)),
-        D3D11_SDK_VERSION,
-        &scd,
-        &swapChain_,
-        &device_,
-        nullptr,
-        &ctx_);
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+        levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+        &scd, &swapChain_, &device_, nullptr, &ctx_);
 
     if (FAILED(hr)) {
         scd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
         scd.BufferCount = 1;
         hr = D3D11CreateDeviceAndSwapChain(
-            nullptr,
-            D3D_DRIVER_TYPE_HARDWARE,
-            nullptr,
-            flags,
-            levels,
-            static_cast<UINT>(std::size(levels)),
-            D3D11_SDK_VERSION,
-            &scd,
-            &swapChain_,
-            &device_,
-            nullptr,
-            &ctx_);
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+            levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+            &scd, &swapChain_, &device_, nullptr, &ctx_);
     }
 
     if (FAILED(hr)) {
         shutdown();
-        return false; // GDI fallback will take over transparently
+        return false;
     }
 
     ComPtr<ID3D11Texture2D> backBuf;
@@ -182,7 +190,7 @@ bool D3D11Renderer::initialize(HWND hwnd, int width, int height)
 
     D3D11_BLEND_DESC bd{};
     bd.RenderTarget[0].BlendEnable = TRUE;
-    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE; // Premultiplied BGRA cursor
+    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
     bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
     bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
     bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
@@ -192,7 +200,7 @@ bool D3D11Renderer::initialize(HWND hwnd, int width, int height)
     device_->CreateBlendState(&bd, &blendAlpha_);
 
     D3D11_BUFFER_DESC cbd{};
-    cbd.ByteWidth = sizeof(CasConstants);
+    cbd.ByteWidth = sizeof(DrawConstants);
     cbd.Usage = D3D11_USAGE_DEFAULT;
     cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     device_->CreateBuffer(&cbd, nullptr, &constantBuf_);
@@ -224,32 +232,30 @@ bool D3D11Renderer::createShaders()
 
 void D3D11Renderer::resizeSwapChain(int width, int height)
 {
-    const int w = std::max(1, width);
-    const int h = std::max(1, height);
-    if (w == swapW_ && h == swapH_) return;
-    swapW_ = w;
-    swapH_ = h;
+    if (width <= 0 || height <= 0) return; // Ignore minimize (0x0)
+    if (width == swapW_ && height == swapH_) return;
+    swapW_ = width;
+    swapH_ = height;
 
     if (!d3dReady_ || !swapChain_) return;
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     rtv_.Reset();
 
-    if (FAILED(swapChain_->ResizeBuffers(0, static_cast<UINT>(w), static_cast<UINT>(h), DXGI_FORMAT_UNKNOWN, 0))) {
-        initialize(hwnd_, w, h);
+    if (FAILED(swapChain_->ResizeBuffers(0, static_cast<UINT>(width), static_cast<UINT>(height), DXGI_FORMAT_UNKNOWN, 0))) {
+        initialize(hwnd_, width, height);
         return;
     }
 
     ComPtr<ID3D11Texture2D> backBuf;
-    if (SUCCEEDED(swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuf)))) {
-        device_->CreateRenderTargetView(backBuf.Get(), nullptr, &rtv_);
+    if (FAILED(swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuf)))
+        || FAILED(device_->CreateRenderTargetView(backBuf.Get(), nullptr, &rtv_))) {
+        d3dReady_ = false;
     }
 }
 
 bool D3D11Renderer::ensureRemoteTexture(int w, int h)
 {
-    if (remoteTex_ && remoteW_ == w && remoteH_ == h) {
-        return true;
-    }
+    if (remoteTex_ && remoteW_ == w && remoteH_ == h) return true;
     remoteSrv_.Reset();
     remoteTex_.Reset();
 
@@ -277,9 +283,7 @@ bool D3D11Renderer::ensureRemoteTexture(int w, int h)
 
 bool D3D11Renderer::ensureCursorTexture(int w, int h)
 {
-    if (cursorTex_ && cursorTexW_ == w && cursorTexH_ == h) {
-        return true;
-    }
+    if (cursorTex_ && cursorTexW_ == w && cursorTexH_ == h) return true;
     cursorSrv_.Reset();
     cursorTex_.Reset();
 
@@ -360,37 +364,33 @@ void D3D11Renderer::render(Framebuffer& fb, HWND hwnd, int topInsetPx)
 
     updateViewport(swapW_, swapH_, topInsetPx, remoteW_, remoteH_);
 
-    const float clearColor[4] = {0.043f, 0.055f, 0.075f, 1.0f}; // #0B0E13 slate dark
+    // Flagship OMG calibrated dark slate #12151B
+    const float clearColor[4] = {0.071f, 0.082f, 0.106f, 1.0f};
     ctx_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
     ctx_->ClearRenderTargetView(rtv_.Get(), clearColor);
 
-    if (remoteSrv_ && remoteW_ > 0 && remoteH_ > 0) {
-        D3D11_VIEWPORT vp{};
-        vp.TopLeftX = viewport_.x;
-        vp.TopLeftY = viewport_.y;
-        vp.Width = viewport_.w;
-        vp.Height = viewport_.h;
-        vp.MinDepth = 0.0f;
-        vp.MaxDepth = 1.0f;
-        ctx_->RSSetViewports(1, &vp);
+    // Always use full non-negative viewport; position desktop & cursor via NDC rect constants
+    D3D11_VIEWPORT fullVp{0.0f, 0.0f, static_cast<float>(swapW_), static_cast<float>(swapH_), 0.0f, 1.0f};
+    ctx_->RSSetViewports(1, &fullVp);
 
-        CasConstants cb{};
-        cb.texelSizeX = 1.0f / static_cast<float>(remoteW_);
-        cb.texelSizeY = 1.0f / static_cast<float>(remoteH_);
-        cb.sharpness = (casLevel_ == 2) ? 0.90f : (casLevel_ == 1 ? 0.55f : 0.0f);
+    if (remoteSrv_ && remoteW_ > 0 && remoteH_ > 0) {
+        const float sharp = (casLevel_ == 2) ? 0.90f : (casLevel_ == 1 ? 0.55f : 0.0f);
+        const DrawConstants cb = makeQuadConstants(
+            viewport_.x, viewport_.y, viewport_.w, viewport_.h,
+            swapW_, swapH_, remoteW_, remoteH_, sharp);
         ctx_->UpdateSubresource(constantBuf_.Get(), 0, nullptr, &cb, 0, 0);
 
-        ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         ctx_->IASetInputLayout(nullptr);
         ctx_->VSSetShader(vs_.Get(), nullptr, 0);
+        ctx_->VSSetConstantBuffers(0, 1, constantBuf_.GetAddressOf());
         ctx_->PSSetShader(psCas_.Get(), nullptr, 0);
         ctx_->PSSetConstantBuffers(0, 1, constantBuf_.GetAddressOf());
         ctx_->PSSetShaderResources(0, 1, remoteSrv_.GetAddressOf());
         ctx_->PSSetSamplers(0, 1, samplerLinear_.GetAddressOf());
         ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
-        ctx_->Draw(3, 0);
+        ctx_->Draw(4, 0);
 
-        // Hardware-blended remote cursor overlay (zero main-thread software composite!)
         const auto cur = fb.cursorSnapshot();
         if (cur.visible && cur.width > 0 && cur.height > 0 && !cur.bgra.empty()) {
             if (cur.revision != uploadedCursorRevision_) {
@@ -403,18 +403,17 @@ void D3D11Renderer::render(Framebuffer& fb, HWND hwnd, int topInsetPx)
             if (cursorSrv_) {
                 const float scaleX = viewport_.w / static_cast<float>(remoteW_);
                 const float scaleY = viewport_.h / static_cast<float>(remoteH_);
-                D3D11_VIEWPORT cvp{};
-                cvp.TopLeftX = viewport_.x + static_cast<float>(cur.x - cur.hotspotX) * scaleX;
-                cvp.TopLeftY = viewport_.y + static_cast<float>(cur.y - cur.hotspotY) * scaleY;
-                cvp.Width = std::max(1.0f, static_cast<float>(cur.width) * scaleX);
-                cvp.Height = std::max(1.0f, static_cast<float>(cur.height) * scaleY);
-                cvp.MinDepth = 0.0f;
-                cvp.MaxDepth = 1.0f;
-                ctx_->RSSetViewports(1, &cvp);
+                const DrawConstants ccb = makeQuadConstants(
+                    viewport_.x + static_cast<float>(cur.x - cur.hotspotX) * scaleX,
+                    viewport_.y + static_cast<float>(cur.y - cur.hotspotY) * scaleY,
+                    std::max(1.0f, static_cast<float>(cur.width) * scaleX),
+                    std::max(1.0f, static_cast<float>(cur.height) * scaleY),
+                    swapW_, swapH_, cur.width, cur.height, 0.0f);
+                ctx_->UpdateSubresource(constantBuf_.Get(), 0, nullptr, &ccb, 0, 0);
                 ctx_->PSSetShader(psCursor_.Get(), nullptr, 0);
                 ctx_->PSSetShaderResources(0, 1, cursorSrv_.GetAddressOf());
                 ctx_->OMSetBlendState(blendAlpha_.Get(), nullptr, 0xFFFFFFFFu);
-                ctx_->Draw(3, 0);
+                ctx_->Draw(4, 0);
                 ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
             }
         }
@@ -433,48 +432,41 @@ void D3D11Renderer::renderGdiFallback(Framebuffer& fb, HWND hwnd, int topInsetPx
     const int cw = std::max(1, static_cast<int>(rc.right - rc.left));
     const int ch = std::max(1, static_cast<int>(rc.bottom - rc.top));
 
-    int rw = 0, rh = 0;
-    if (!fb.copyPrimaryBgra(rw, rh, gdiScratch_)) {
-        return;
-    }
-    remoteW_ = rw;
-    remoteH_ = rh;
-    updateViewport(cw, ch, topInsetPx, rw, rh);
-
     HDC hdc = GetDC(hwnd);
     if (!hdc) return;
 
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = rw;
-    bmi.bmiHeader.biHeight = -rh; // top-down DIB
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
+    HBRUSH bg = CreateSolidBrush(RGB(18, 21, 27));
+    FillRect(hdc, &rc, bg);
+    DeleteObject(bg);
 
-    SetStretchBltMode(hdc, HALFTONE);
-    StretchDIBits(
-        hdc,
-        static_cast<int>(viewport_.x),
-        static_cast<int>(viewport_.y),
-        static_cast<int>(viewport_.w),
-        static_cast<int>(viewport_.h),
-        0, 0, rw, rh,
-        gdiScratch_.data(),
-        &bmi,
-        DIB_RGB_COLORS,
-        SRCCOPY);
+    int rw = 0, rh = 0;
+    if (fb.copyPrimaryBgra(rw, rh, gdiScratch_)) {
+        remoteW_ = rw;
+        remoteH_ = rh;
+        updateViewport(cw, ch, topInsetPx, rw, rh);
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = rw;
+        bmi.bmiHeader.biHeight = -rh;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        SetStretchBltMode(hdc, HALFTONE);
+        StretchDIBits(
+            hdc,
+            static_cast<int>(viewport_.x), static_cast<int>(viewport_.y),
+            static_cast<int>(viewport_.w), static_cast<int>(viewport_.h),
+            0, 0, rw, rh, gdiScratch_.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+    }
     ReleaseDC(hwnd, hdc);
 }
 
 bool D3D11Renderer::screenToRemote(int clientX, int clientY, int& outRemoteX, int& outRemoteY) const noexcept
 {
-    if (remoteW_ <= 0 || remoteH_ <= 0 || viewport_.w <= 0.0f || viewport_.h <= 0.0f) {
-        return false;
-    }
-    if (clientY < topInsetPx_) {
-        return false;
-    }
+    if (remoteW_ <= 0 || remoteH_ <= 0 || viewport_.w <= 0.0f || viewport_.h <= 0.0f) return false;
+    if (clientY < topInsetPx_) return false;
     const float relX = (static_cast<float>(clientX) - viewport_.x) / viewport_.w;
     const float relY = (static_cast<float>(clientY) - viewport_.y) / viewport_.h;
     outRemoteX = std::clamp(static_cast<int>(std::floor(relX * static_cast<float>(remoteW_))), 0, remoteW_ - 1);

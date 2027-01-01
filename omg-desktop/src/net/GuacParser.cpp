@@ -71,6 +71,10 @@ void GuacParser::emitElement(char terminator)
         opcode_ = std::move(elementBuf_);
         hasOpcode_ = true;
     } else {
+        if (args_.size() >= 4096) {
+            fail("Guacamole instruction exceeds maximum argument count");
+            return;
+        }
         args_.push_back(std::move(elementBuf_));
     }
     elementBuf_.clear();

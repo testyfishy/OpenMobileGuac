@@ -29,6 +29,12 @@ int64_t parseInt64Arg(const std::vector<std::string>& args, size_t idx, int64_t 
 
 constexpr size_t kMaxClipBytes = 512u * 1024u;
 constexpr size_t kClipChunkBytes = 4096u;
+constexpr size_t kMaxImageStreamBytes = 32u * 1024u * 1024u;
+constexpr size_t kMaxImageStreams = 64u;
+constexpr size_t kMaxClipStreams = 16u;
+// libguac protocol-types.h: GUAC_COMP_SRC = 0x0C (12, overwrite), GUAC_COMP_OVER = 0x0E (14, alpha blend)
+constexpr int kGuacCompSrc = 0x0C;
+constexpr int kGuacCompOver = 0x0E;
 
 } // namespace
 
@@ -93,24 +99,32 @@ bool GuacSession::connect(
 void GuacSession::disconnect()
 {
     const bool wasRunning = running_.exchange(false);
-    if (wasRunning) {
-        enqueueSend(serializeGuacInstruction("disconnect"), true);
-    }
-    sendCv_.notify_all();
-
+    std::shared_ptr<IWebSocket> wsCopy;
     {
         std::lock_guard<std::mutex> lock(wsMu_);
-        if (ws_) {
-            ws_->close();
-            ws_.reset();
-        }
+        wsCopy = ws_;
+        ws_.reset();
+    }
+    if (wasRunning && wsCopy) {
+        // Send wire disconnect before closing socket (best-effort)
+        wsCopy->sendText(serializeGuacInstruction("disconnect"));
+    }
+    sendCv_.notify_all();
+    if (wsCopy) {
+        wsCopy->close();
     }
 
-    if (writerThread_.joinable()) {
-        writerThread_.join();
-    }
+    // Join readerThread_ FIRST so it cannot spawn writerThread_ after we check writerThread_.joinable()
     if (readerThread_.joinable()) {
         readerThread_.join();
+    }
+    std::thread writerToJoin;
+    {
+        std::lock_guard<std::mutex> lock(threadMu_);
+        writerToJoin = std::move(writerThread_);
+    }
+    if (writerToJoin.joinable()) {
+        writerToJoin.join();
     }
 
     std::lock_guard<std::mutex> lock(sendMu_);
@@ -241,14 +255,14 @@ void GuacSession::writerLoop()
 
         if (frame.empty()) continue;
 
-        IWebSocket* wsPtr = nullptr;
+        std::shared_ptr<IWebSocket> wsCopy;
         {
             std::lock_guard<std::mutex> lock(wsMu_);
-            wsPtr = ws_.get();
+            wsCopy = ws_;
         }
-        if (!wsPtr) break;
+        if (!wsCopy) break;
 
-        if (!wsPtr->sendText(frame)) {
+        if (!wsCopy->sendText(frame)) {
             break;
         }
     }
@@ -257,16 +271,19 @@ void GuacSession::writerLoop()
 void GuacSession::readerLoop(std::string wsUrl)
 {
     std::string openErr;
-    auto sock = http_.openWebSocket(wsUrl, "guacamole", 10000, openErr);
-    if (!sock) {
-        running_.store(false);
-        notifyState(SessionState::Error, openErr.empty() ? "Connection failed" : openErr);
+    std::shared_ptr<IWebSocket> sock = http_.openWebSocket(wsUrl, "guacamole", 10000, openErr);
+    if (!sock || !running_.load()) {
+        if (sock) sock->close();
+        const bool wasRunning = running_.exchange(false);
+        if (wasRunning) {
+            notifyState(SessionState::Error, openErr.empty() ? "Connection failed" : openErr);
+        }
         return;
     }
 
     {
         std::lock_guard<std::mutex> lock(wsMu_);
-        ws_ = std::move(sock);
+        ws_ = sock;
     }
 
     {
@@ -275,7 +292,12 @@ void GuacSession::readerLoop(std::string wsUrl)
     }
 
     notifyState(SessionState::Connected, "Connected");
-    writerThread_ = std::thread(&GuacSession::writerLoop, this);
+    {
+        std::lock_guard<std::mutex> lock(threadMu_);
+        if (running_.load()) {
+            writerThread_ = std::thread(&GuacSession::writerLoop, this);
+        }
+    }
 
     parser_.reset();
     parser_.onInstruction = [this](GuacInstruction&& instr) {
@@ -288,14 +310,7 @@ void GuacSession::readerLoop(std::string wsUrl)
 
     std::string chunk;
     while (running_.load()) {
-        IWebSocket* wsPtr = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(wsMu_);
-            wsPtr = ws_.get();
-        }
-        if (!wsPtr) break;
-
-        if (!wsPtr->receiveText(chunk)) {
+        if (!sock->receiveText(chunk)) {
             break;
         }
         if (!chunk.empty()) {
@@ -306,12 +321,10 @@ void GuacSession::readerLoop(std::string wsUrl)
 
     const bool expected = !running_.exchange(false);
     sendCv_.notify_all();
+    sock->close();
     {
         std::lock_guard<std::mutex> lock(wsMu_);
-        if (ws_) {
-            ws_->close();
-            ws_.reset();
-        }
+        if (ws_ == sock) ws_.reset();
     }
     if (!expected) {
         notifyState(SessionState::Disconnected, "Disconnected from Guacamole server");
@@ -378,9 +391,10 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
 
     if (op == "img") {
         // img,stream,mask,layer,mimetype,x,y
+        if (imgStreams_.size() >= kMaxImageStreams) return;
         const int stream = parseIntArg(args, 0, -1);
         PendingImageStream s;
-        s.channelMask = parseIntArg(args, 1, 12);
+        s.channelMask = parseIntArg(args, 1, kGuacCompOver);
         s.layer = parseIntArg(args, 2, 0);
         s.mimetype = (args.size() > 3) ? args[3] : "image/png";
         s.x = parseIntArg(args, 4, 0);
@@ -391,7 +405,7 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
 
     if (op == "png" || op == "jpeg") {
         // legacy png/jpeg,mask,layer,x,y,base64
-        const int mask = parseIntArg(args, 0, 12);
+        const int mask = parseIntArg(args, 0, kGuacCompOver);
         const int layer = parseIntArg(args, 1, 0);
         const int x = parseIntArg(args, 2, 0);
         const int y = parseIntArg(args, 3, 0);
@@ -399,14 +413,14 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
             const auto bytes = base64Decode(args[4]);
             DecodedImage img;
             if (decodeEncodedImage(bytes.data(), bytes.size(), img)) {
-                // mask 14 = GUAC_COMP_SRC (overwrite), 12 = GUAC_COMP_OVER
-                fb_.drawImageOnLayer(layer, x, y, img, mask != 14);
+                fb_.drawImageOnLayer(layer, x, y, img, mask != kGuacCompSrc);
             }
         }
         return;
     }
 
     if (op == "clipboard") {
+        if (clipStreams_.size() >= kMaxClipStreams) return;
         const int stream = parseIntArg(args, 0, -1);
         PendingClipStream cs;
         cs.mimetype = (args.size() > 1) ? args[1] : "text/plain";
@@ -419,7 +433,9 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
         const int stream = parseIntArg(args, 0, -1);
         if (args.size() < 2) return;
         if (auto it = imgStreams_.find(stream); it != imgStreams_.end()) {
-            appendBase64Decoded(args[1], it->second.encoded);
+            if (it->second.encoded.size() < kMaxImageStreamBytes) {
+                appendBase64Decoded(args[1], it->second.encoded);
+            }
         } else if (auto cit = clipStreams_.find(stream); cit != clipStreams_.end()) {
             if (cit->second.bytes.size() < kMaxClipBytes) {
                 appendBase64Decoded(args[1], cit->second.bytes);
@@ -439,7 +455,7 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
                     it->second.x,
                     it->second.y,
                     img,
-                    it->second.channelMask != 14);
+                    it->second.channelMask != kGuacCompSrc);
             }
             imgStreams_.erase(it);
         } else if (auto cit = clipStreams_.find(stream); cit != clipStreams_.end()) {
@@ -467,30 +483,34 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
 
     if (op == "cfill") {
         // cfill,mask,layer,r,g,b,a
+        const int mask = parseIntArg(args, 0, kGuacCompOver);
         const int layer = parseIntArg(args, 1, 0);
         const uint8_t r = static_cast<uint8_t>(std::clamp(parseIntArg(args, 2, 0), 0, 255));
         const uint8_t g = static_cast<uint8_t>(std::clamp(parseIntArg(args, 3, 0), 0, 255));
         const uint8_t b = static_cast<uint8_t>(std::clamp(parseIntArg(args, 4, 0), 0, 255));
         const uint8_t a = static_cast<uint8_t>(std::clamp(parseIntArg(args, 5, 255), 0, 255));
         if (auto it = layerRects_.find(layer); it != layerRects_.end()) {
-            fb_.fillRectOnLayer(layer, it->second.x, it->second.y, it->second.w, it->second.h, r, g, b, a);
+            fb_.fillRectOnLayer(layer, it->second.x, it->second.y, it->second.w, it->second.h,
+                                r, g, b, a, mask != kGuacCompSrc);
             layerRects_.erase(it);
         }
         return;
     }
 
-    if (op == "copy") {
-        // copy,srcLayer,sx,sy,w,h,mask,dstLayer,dx,dy
+    if (op == "copy" || op == "transfer") {
+        // copy:     srcLayer,sx,sy,w,h,mask,dstLayer,dx,dy
+        // transfer: srcLayer,sx,sy,w,h,function,dstLayer,dx,dy
         const int srcLayer = parseIntArg(args, 0, 0);
         const int sx = parseIntArg(args, 1, 0);
         const int sy = parseIntArg(args, 2, 0);
         const int w = parseIntArg(args, 3, 0);
         const int h = parseIntArg(args, 4, 0);
-        const int mask = parseIntArg(args, 5, 14);
+        const int mask = parseIntArg(args, 5, kGuacCompSrc);
         const int dstLayer = parseIntArg(args, 6, 0);
         const int dx = parseIntArg(args, 7, 0);
         const int dy = parseIntArg(args, 8, 0);
-        fb_.copyRect(srcLayer, sx, sy, w, h, dstLayer, dx, dy, mask != 14);
+        const bool blend = (op == "copy") ? (mask != kGuacCompSrc) : false;
+        fb_.copyRect(srcLayer, sx, sy, w, h, dstLayer, dx, dy, blend);
         return;
     }
 

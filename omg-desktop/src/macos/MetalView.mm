@@ -7,7 +7,11 @@
 
 namespace {
 
-struct CasUniforms {
+struct DrawUniforms {
+    float rectLeft;
+    float rectTop;
+    float rectWidth;
+    float rectHeight;
     float texelSizeX;
     float texelSizeY;
     float sharpness;
@@ -18,30 +22,31 @@ static const char kMetalShaderSrc[] = R"(
 #include <metal_stdlib>
 using namespace metal;
 
-struct VSOut {
-    float4 pos [[position]];
-    float2 uv;
-};
-
-vertex VSOut vsMain(uint vid [[vertex_id]]) {
-    VSOut o;
-    float2 uv = float2((vid << 1) & 2, vid & 2);
-    o.uv = uv;
-    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
-    return o;
-}
-
-struct CasUniforms {
+struct DrawUniforms {
+    float4 rect;       // (left, top, width, height) in NDC
     float2 texelSize;
     float  sharpness;
     float  pad;
 };
 
+struct VSOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+vertex VSOut vsMain(uint vid [[vertex_id]], constant DrawUniforms& u [[buffer(0)]]) {
+    float2 uv = float2(vid & 1, (vid >> 1) & 1);
+    VSOut o;
+    o.uv = uv;
+    o.pos = float4(u.rect.x + uv.x * u.rect.z, u.rect.y - uv.y * u.rect.w, 0.0, 1.0);
+    return o;
+}
+
 fragment float4 fsCas(
     VSOut in [[stage_in]],
     texture2d<float> tex [[texture(0)]],
     sampler smp [[sampler(0)]],
-    constant CasUniforms& u [[buffer(0)]])
+    constant DrawUniforms& u [[buffer(0)]])
 {
     float3 e = tex.sample(smp, in.uv).rgb;
     if (u.sharpness <= 0.001) {
@@ -73,6 +78,25 @@ fragment float4 fsCursor(
 }
 )";
 
+DrawUniforms makeQuad(
+    double px, double py, double pw, double ph,
+    double surfW, double surfH,
+    int texW, int texH,
+    float sharpness) noexcept
+{
+    const double sw = std::max(1.0, surfW);
+    const double sh = std::max(1.0, surfH);
+    DrawUniforms u{};
+    u.rectLeft = static_cast<float>((px / sw) * 2.0 - 1.0);
+    u.rectTop = static_cast<float>(1.0 - (py / sh) * 2.0);
+    u.rectWidth = static_cast<float>((pw / sw) * 2.0);
+    u.rectHeight = static_cast<float>((ph / sh) * 2.0);
+    u.texelSizeX = 1.0f / static_cast<float>(std::max(1, texW));
+    u.texelSizeY = 1.0f / static_cast<float>(std::max(1, texH));
+    u.sharpness = sharpness;
+    return u;
+}
+
 } // namespace
 
 @implementation OmgMetalView {
@@ -88,7 +112,7 @@ fragment float4 fsCursor(
     int _cursorH;
     uint64_t _fbRevision;
     uint64_t _cursorRevision;
-    MTLViewport _vp;
+    double _drawX, _drawY, _drawW, _drawH;
     uint32_t _buttonMask;
     NSEventModifierFlags _prevModifiers;
 }
@@ -99,7 +123,8 @@ fragment float4 fsCursor(
     if (self) {
         self.delegate = self;
         self.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
-        self.clearColor = MTLClearColorMake(0.043, 0.055, 0.075, 1.0);
+        // Flagship OMG calibrated slate #12151B
+        self.clearColor = MTLClearColorMake(0.071, 0.082, 0.106, 1.0);
         self.enableSetNeedsDisplay = YES;
         self.paused = YES;
         self.scaleFit = YES;
@@ -165,10 +190,38 @@ fragment float4 fsCursor(
     _remoteW = 0;
     _remoteH = 0;
     _buttonMask = 0;
+    _prevModifiers = 0;
     self.needsDisplay = YES;
 }
 
+- (void)releaseAllInputs
+{
+    if (self.session) {
+        if (_buttonMask != 0) {
+            _buttonMask = 0;
+            const auto cur = self.session->framebuffer().cursorSnapshot();
+            self.session->sendPointer(cur.x, cur.y, 0);
+        }
+        self.session->sendKey(omg::keysym::ShiftL, false);
+        self.session->sendKey(omg::keysym::ShiftR, false);
+        self.session->sendKey(omg::keysym::AltL, false);
+        self.session->sendKey(omg::keysym::AltR, false);
+        self.session->sendKey(omg::keysym::ControlL, false);
+        self.session->sendKey(omg::keysym::ControlR, false);
+        self.session->sendKey(omg::keysym::SuperL, false);
+        self.session->sendKey(omg::keysym::SuperR, false);
+    }
+    _prevModifiers = 0;
+    _buttonMask = 0;
+}
+
 - (BOOL)acceptsFirstResponder { return YES; }
+
+- (BOOL)resignFirstResponder
+{
+    [self releaseAllInputs];
+    return [super resignFirstResponder];
+}
 
 - (void)ensureRemoteTextureW:(int)w H:(int)h
 {
@@ -202,8 +255,14 @@ fragment float4 fsCursor(
 - (void)mtkView:(MTKView*)view drawableSizeWillChange:(CGSize)size
 {
     (void)view;
-    (void)size;
     self.needsDisplay = YES;
+    if (self.onResizeBackingSize && size.width >= 320 && size.height >= 240) {
+        const double scale = self.window ? self.window.backingScaleFactor : 2.0;
+        self.onResizeBackingSize(
+            static_cast<int>(std::round(size.width)),
+            static_cast<int>(std::round(size.height)),
+            static_cast<int>(std::round(96.0 * scale)));
+    }
 }
 
 - (void)drawInMTKView:(MTKView*)view
@@ -243,31 +302,34 @@ fragment float4 fsCursor(
     if (_remoteW > 0 && _remoteH > 0) {
         if (self.scaleFit) {
             const double scale = std::min(dw / _remoteW, dh / _remoteH);
-            const double vw = std::floor(_remoteW * scale);
-            const double vh = std::floor(_remoteH * scale);
-            _vp = {std::floor((dw - vw) * 0.5), std::floor((dh - vh) * 0.5), std::max(1.0, vw), std::max(1.0, vh), 0.0, 1.0};
+            _drawW = std::max(1.0, std::floor(_remoteW * scale));
+            _drawH = std::max(1.0, std::floor(_remoteH * scale));
+            _drawX = std::floor((dw - _drawW) * 0.5);
+            _drawY = std::floor((dh - _drawH) * 0.5);
         } else {
-            const double vw = static_cast<double>(_remoteW);
-            const double vh = static_cast<double>(_remoteH);
-            _vp = {std::floor((dw - vw) * 0.5), std::floor((dh - vh) * 0.5), vw, vh, 0.0, 1.0};
+            _drawW = static_cast<double>(_remoteW);
+            _drawH = static_cast<double>(_remoteH);
+            _drawX = std::floor((dw - _drawW) * 0.5);
+            _drawY = std::floor((dh - _drawH) * 0.5);
         }
     }
 
     id<MTLCommandBuffer> cmd = [_queue commandBuffer];
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:view.currentRenderPassDescriptor];
 
+    // Always use full non-negative viewport; position desktop & cursor via NDC rect uniforms
+    MTLViewport fullVp{0.0, 0.0, dw, dh, 0.0, 1.0};
+    [enc setViewport:fullVp];
+
     if (_remoteTex && _remoteW > 0 && _remoteH > 0) {
-        [enc setViewport:_vp];
+        const float sharp = (self.casLevel == 2) ? 0.90f : (self.casLevel == 1 ? 0.55f : 0.0f);
+        DrawUniforms u = makeQuad(_drawX, _drawY, _drawW, _drawH, dw, dh, _remoteW, _remoteH, sharp);
         [enc setRenderPipelineState:_casPipeline];
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
         [enc setFragmentTexture:_remoteTex atIndex:0];
         [enc setFragmentSamplerState:_sampler atIndex:0];
-
-        CasUniforms u{};
-        u.texelSizeX = 1.0f / static_cast<float>(_remoteW);
-        u.texelSizeY = 1.0f / static_cast<float>(_remoteH);
-        u.sharpness = (self.casLevel == 2) ? 0.90f : (self.casLevel == 1 ? 0.55f : 0.0f);
-        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 
         if (self.session && _cursorPipeline) {
             const auto cur = self.session->framebuffer().cursorSnapshot();
@@ -283,18 +345,18 @@ fragment float4 fsCursor(
                     }
                 }
                 if (_cursorTex) {
-                    const double sx = _vp.width / _remoteW;
-                    const double sy = _vp.height / _remoteH;
-                    MTLViewport cvp{
-                        _vp.originX + (cur.x - cur.hotspotX) * sx,
-                        _vp.originY + (cur.y - cur.hotspotY) * sy,
+                    const double sx = _drawW / _remoteW;
+                    const double sy = _drawH / _remoteH;
+                    DrawUniforms cu = makeQuad(
+                        _drawX + (cur.x - cur.hotspotX) * sx,
+                        _drawY + (cur.y - cur.hotspotY) * sy,
                         std::max(1.0, cur.width * sx),
                         std::max(1.0, cur.height * sy),
-                        0.0, 1.0};
-                    [enc setViewport:cvp];
+                        dw, dh, cur.width, cur.height, 0.0f);
                     [enc setRenderPipelineState:_cursorPipeline];
+                    [enc setVertexBytes:&cu length:sizeof(cu) atIndex:0];
                     [enc setFragmentTexture:_cursorTex atIndex:0];
-                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
                 }
             }
         }
@@ -307,14 +369,16 @@ fragment float4 fsCursor(
 
 - (BOOL)eventToRemote:(NSEvent*)event outX:(int*)outX outY:(int*)outY
 {
-    if (_remoteW <= 0 || _remoteH <= 0 || _vp.width <= 0.0 || _vp.height <= 0.0) return NO;
+    if (_remoteW <= 0 || _remoteH <= 0 || _drawW <= 0.0 || _drawH <= 0.0) return NO;
     const NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    const CGFloat backingScale = self.window ? self.window.backingScaleFactor : 2.0;
-    const double px = pt.x * backingScale;
-    // AppKit Y=0 is bottom; Metal Y=0 is top
-    const double py = (self.bounds.size.height - pt.y) * backingScale;
-    const double rx = (px - _vp.originX) / _vp.width;
-    const double ry = (py - _vp.originY) / _vp.height;
+    const double bw = std::max(1.0, static_cast<double>(self.bounds.size.width));
+    const double bh = std::max(1.0, static_cast<double>(self.bounds.size.height));
+    const double sx = static_cast<double>(self.drawableSize.width) / bw;
+    const double sy = static_cast<double>(self.drawableSize.height) / bh;
+    const double px = pt.x * sx;
+    const double py = (bh - pt.y) * sy;
+    const double rx = (px - _drawX) / _drawW;
+    const double ry = (py - _drawY) / _drawH;
     *outX = std::clamp(static_cast<int>(std::floor(rx * _remoteW)), 0, _remoteW - 1);
     *outY = std::clamp(static_cast<int>(std::floor(ry * _remoteH)), 0, _remoteH - 1);
     return YES;
@@ -342,8 +406,18 @@ fragment float4 fsCursor(
     [self sendPointerForEvent:e];
 }
 - (void)mouseUp:(NSEvent*)e { _buttonMask &= ~1u; [self sendPointerForEvent:e]; }
-- (void)otherMouseDown:(NSEvent*)e { _buttonMask |= 2u; [self sendPointerForEvent:e]; }
-- (void)otherMouseUp:(NSEvent*)e { _buttonMask &= ~2u; [self sendPointerForEvent:e]; }
+- (void)otherMouseDown:(NSEvent*)e
+{
+    if (e.buttonNumber != 2) return; // Gate strictly on Middle button (ignore Back/Forward)
+    _buttonMask |= 2u;
+    [self sendPointerForEvent:e];
+}
+- (void)otherMouseUp:(NSEvent*)e
+{
+    if (e.buttonNumber != 2) return;
+    _buttonMask &= ~2u;
+    [self sendPointerForEvent:e];
+}
 - (void)rightMouseDown:(NSEvent*)e { _buttonMask |= 4u; [self sendPointerForEvent:e]; }
 - (void)rightMouseUp:(NSEvent*)e { _buttonMask &= ~4u; [self sendPointerForEvent:e]; }
 
@@ -368,13 +442,33 @@ fragment float4 fsCursor(
 {
     if (!self.session) return;
     uint32_t cp = 0;
+    // Use charactersIgnoringModifiers for letters with Shift/CapsLock handling,
+    // and full UTF-32 extraction for non-BMP Unicode characters.
     NSString* chars = e.charactersIgnoringModifiers;
     if (chars && chars.length > 0) {
-        unichar ch = [chars characterAtIndex:0];
-        if ((e.modifierFlags & NSEventModifierFlagShift) == 0 && ch >= 'A' && ch <= 'Z') {
-            ch = static_cast<unichar>(ch - 'A' + 'a');
+        uint32_t rawCp = 0;
+        NSData* utf32 = [chars dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
+        if (utf32 && utf32.length >= 4) {
+            std::memcpy(&rawCp, utf32.bytes, 4);
         }
-        cp = static_cast<uint32_t>(ch);
+        const bool shift = (e.modifierFlags & NSEventModifierFlagShift) != 0;
+        const bool caps = (e.modifierFlags & NSEventModifierFlagCapsLock) != 0;
+        if (rawCp >= 'a' && rawCp <= 'z') {
+            cp = (shift ^ caps) ? (rawCp - 'a' + 'A') : rawCp;
+        } else if (rawCp >= 'A' && rawCp <= 'Z') {
+            cp = (shift ^ caps) ? rawCp : (rawCp - 'A' + 'a');
+        } else {
+            // For shifted symbols (!@#), prefer e.characters when Ctrl/Cmd isn't held
+            NSString* liveChars = e.characters;
+            if ((e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) == 0
+                && liveChars && liveChars.length > 0) {
+                NSData* l32 = [liveChars dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
+                if (l32 && l32.length >= 4) {
+                    std::memcpy(&cp, l32.bytes, 4);
+                }
+            }
+            if (cp == 0) cp = rawCp;
+        }
     }
     const uint32_t sym = omg::macKeyCodeToKeysym(e.keyCode, cp, self.swapCmdCtrl);
     if (sym != 0) {
@@ -392,15 +486,26 @@ fragment float4 fsCursor(
     const NSEventModifierFlags diff = cur ^ _prevModifiers;
     _prevModifiers = cur;
 
-    auto syncMod = [&](NSEventModifierFlags flag, uint32_t sym) {
+    if (diff & NSEventModifierFlagCapsLock) {
+        self.session->sendKey(omg::keysym::CapsLock, true);
+        self.session->sendKey(omg::keysym::CapsLock, false);
+    }
+
+    auto syncKey = [&](NSEventModifierFlags flag, uint16_t rightCode, uint32_t leftSym, uint32_t rightSym) {
         if (diff & flag) {
+            const uint32_t sym = (e.keyCode == rightCode) ? rightSym : leftSym;
             self.session->sendKey(sym, (cur & flag) != 0);
         }
     };
-    syncMod(NSEventModifierFlagShift, omg::keysym::ShiftL);
-    syncMod(NSEventModifierFlagOption, omg::keysym::AltL);
-    syncMod(NSEventModifierFlagCommand, self.swapCmdCtrl ? omg::keysym::ControlL : omg::keysym::SuperL);
-    syncMod(NSEventModifierFlagControl, self.swapCmdCtrl ? omg::keysym::SuperL : omg::keysym::ControlL);
+    syncKey(NSEventModifierFlagShift, 0x3C, omg::keysym::ShiftL, omg::keysym::ShiftR);
+    syncKey(NSEventModifierFlagOption, 0x3D, omg::keysym::AltL, omg::keysym::AltR);
+    if (self.swapCmdCtrl) {
+        syncKey(NSEventModifierFlagCommand, 0x36, omg::keysym::ControlL, omg::keysym::ControlR);
+        syncKey(NSEventModifierFlagControl, 0x3E, omg::keysym::SuperL, omg::keysym::SuperR);
+    } else {
+        syncKey(NSEventModifierFlagCommand, 0x36, omg::keysym::SuperL, omg::keysym::SuperR);
+        syncKey(NSEventModifierFlagControl, 0x3E, omg::keysym::ControlL, omg::keysym::ControlR);
+    }
 }
 
 @end

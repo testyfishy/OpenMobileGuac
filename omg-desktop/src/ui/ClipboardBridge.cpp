@@ -6,6 +6,10 @@
 
 namespace omg {
 
+namespace {
+constexpr size_t kMaxClipboardBytes = 512u * 1024u;
+}
+
 ClipboardBridge::~ClipboardBridge()
 {
     detach();
@@ -36,22 +40,33 @@ void ClipboardBridge::onClipboardUpdate()
 
     const DWORD seq = GetClipboardSequenceNumber();
     if (seq == lastSeqNum_) return;
-    lastSeqNum_ = seq;
 
-    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return;
-    if (!OpenClipboard(hwnd_)) return;
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+        lastSeqNum_ = seq;
+        return;
+    }
+    if (!OpenClipboard(hwnd_)) {
+        return; // Leave lastSeqNum_ unchanged so next notification retries
+    }
+    lastSeqNum_ = seq;
 
     std::string text;
     HANDLE hData = GetClipboardData(CF_UNICODETEXT);
     if (hData) {
+        const size_t hBytes = GlobalSize(hData);
         if (const auto* wptr = static_cast<const wchar_t*>(GlobalLock(hData))) {
-            text = toUtf8(wptr);
+            const size_t maxChars = std::min(hBytes / sizeof(wchar_t), kMaxClipboardBytes);
+            size_t len = 0;
+            while (len < maxChars && wptr[len] != L'\0') ++len;
+            text = toUtf8(std::wstring_view(wptr, len));
             GlobalUnlock(hData);
         }
     }
     CloseClipboard();
 
-    if (text.empty() || text == lastAppliedFromRemote_) {
+    if (text.empty()) return;
+    if (text == lastAppliedFromRemote_) {
+        lastAppliedFromRemote_.clear();
         return;
     }
     lastAppliedFromRemote_.clear();
@@ -61,7 +76,10 @@ void ClipboardBridge::onClipboardUpdate()
 void ClipboardBridge::applyRemoteText(const std::string& utf8Text)
 {
     if (!enabled_ || !hwnd_) return;
-    const std::wstring wide = toWide(utf8Text);
+    const std::string capped = (utf8Text.size() > kMaxClipboardBytes)
+        ? utf8Text.substr(0, kMaxClipboardBytes)
+        : utf8Text;
+    const std::wstring wide = toWide(capped);
     const size_t bytes = (wide.size() + 1) * sizeof(wchar_t);
 
     HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
@@ -82,7 +100,7 @@ void ClipboardBridge::applyRemoteText(const std::string& utf8Text)
     if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
         GlobalFree(hMem);
     } else {
-        lastAppliedFromRemote_ = utf8Text;
+        lastAppliedFromRemote_ = capped;
     }
     CloseClipboard();
     lastSeqNum_ = GetClipboardSequenceNumber();

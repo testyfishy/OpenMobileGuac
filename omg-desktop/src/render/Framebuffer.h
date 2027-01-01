@@ -47,7 +47,9 @@ public:
 
     void drawImageOnLayer(int layerIdx, int x, int y, const DecodedImage& img, bool alphaBlend = true);
     void blitRgbaOnLayer(int layerIdx, int x, int y, int w, int h, const uint8_t* rgba);
-    void fillRectOnLayer(int layerIdx, int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255);
+    void fillRectOnLayer(
+        int layerIdx, int x, int y, int w, int h,
+        uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255, bool alphaBlend = true);
     void copyRect(int srcLayer, int sx, int sy, int w, int h, int dstLayer, int dx, int dy, bool alphaBlend = false);
 
     void setCursorFromLayer(int hotspotX, int hotspotY, int srcLayer, int sx, int sy, int w, int h);

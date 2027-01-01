@@ -21,6 +21,16 @@ constexpr DWORD kIgnoreCertFlags =
     | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID
     | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
 
+std::string sanitizeHeaderValue(std::string_view v)
+{
+    std::string out;
+    out.reserve(v.size());
+    for (char c : v) {
+        if (c != '\r' && c != '\n' && c != '\0') out.push_back(c);
+    }
+    return out;
+}
+
 std::string formatWin32Error(DWORD err)
 {
     char buf[128];
@@ -38,6 +48,33 @@ std::string queryPeerCertSha256(HINTERNET reqHandle)
     std::string fp = sha256ColonHex(cert->pbCertEncoded, cert->cbCertEncoded);
     CertFreeCertificateContext(cert);
     return fp;
+}
+
+// Pre-transmission TLS pin verification context (fires BEFORE WinHTTP writes HTTP headers/body!)
+struct PreSendPinContext {
+    ConfigStore* store = nullptr;
+    std::string hostKey;
+    bool pinFailed = false;
+};
+
+void CALLBACK preSendStatusCallback(
+    HINTERNET hInternet,
+    DWORD_PTR dwContext,
+    DWORD dwInternetStatus,
+    LPVOID,
+    DWORD)
+{
+    if (dwInternetStatus != WINHTTP_CALLBACK_STATUS_SENDING_REQUEST || dwContext == 0) {
+        return;
+    }
+    auto* ctx = reinterpret_cast<PreSendPinContext*>(dwContext);
+    if (!ctx->store) return;
+    const std::string fp = queryPeerCertSha256(hInternet);
+    if (fp.empty() || ctx->store->checkTlsPin(ctx->hostKey, fp) != ConfigStore::PinStatus::Match) {
+        ctx->pinFailed = true;
+        // Abort request BEFORE any headers/credentials leave the wire!
+        WinHttpCloseHandle(hInternet);
+    }
 }
 
 class WinHttpWebSocket final : public IWebSocket {
@@ -84,16 +121,18 @@ public:
 
     void close() override
     {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (ws_) {
-            WinHttpWebSocketClose(ws_, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
-            WinHttpCloseHandle(ws_);
+        // Close handles non-blockingly so UI disconnect never freezes on half-open sockets
+        HINTERNET wsToClose = nullptr;
+        HINTERNET connToClose = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            wsToClose = ws_;
+            connToClose = conn_;
             ws_ = nullptr;
-        }
-        if (conn_) {
-            WinHttpCloseHandle(conn_);
             conn_ = nullptr;
         }
+        if (wsToClose) WinHttpCloseHandle(wsToClose);
+        if (connToClose) WinHttpCloseHandle(connToClose);
     }
 
 private:
@@ -211,7 +250,8 @@ HttpResponse HttpClient::request(
         if (trustPrompt_ && trustPrompt_(pu.hostKey, fp, mismatch)) {
             if (store_) {
                 store_->trustTlsPin(pu.hostKey, fp);
-                if (!store_->activePath().empty()) store_->save(store_->activePath());
+                const std::string ap = store_->activePath();
+                if (!ap.empty()) store_->save(ap);
             }
             return true;
         }
@@ -234,28 +274,49 @@ HttpResponse HttpClient::request(
         }
 
         WinHttpSetTimeouts(req, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+
+        // Disable automatic redirects so credentials/tokens are never forwarded to another host
+        DWORD redirPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirPolicy, sizeof(redirPolicy));
+
+        PreSendPinContext pinCtx{store_, pu.hostKey, false};
         if (pu.secure && (allowPinnedTls || probeCertOnly)) {
             DWORD flags = kIgnoreCertFlags;
             WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &flags, sizeof(flags));
+            if (allowPinnedTls && !probeCertOnly) {
+                WinHttpSetStatusCallback(req, &preSendStatusCallback, WINHTTP_CALLBACK_FLAG_SEND_REQUEST, 0);
+            }
         }
 
         std::wstring headers;
         if (!probeCertOnly) {
-            if (!contentType.empty()) headers += L"Content-Type: " + toWide(contentType) + L"\r\n";
-            if (!guacToken.empty()) headers += L"Guacamole-Token: " + toWide(guacToken) + L"\r\n";
+            const std::string cleanCt = sanitizeHeaderValue(contentType);
+            const std::string cleanTok = sanitizeHeaderValue(guacToken);
+            if (!cleanCt.empty()) headers += L"Content-Type: " + toWide(cleanCt) + L"\r\n";
+            if (!cleanTok.empty()) headers += L"Guacamole-Token: " + toWide(cleanTok) + L"\r\n";
         }
 
         const LPVOID bodyPtr = (!probeCertOnly && !body.empty()) ? const_cast<char*>(body.data()) : WINHTTP_NO_REQUEST_DATA;
         const DWORD bodyLen = (!probeCertOnly && !body.empty()) ? static_cast<DWORD>(body.size()) : 0;
+        const DWORD_PTR ctxArg = (pu.secure && allowPinnedTls && !probeCertOnly)
+            ? reinterpret_cast<DWORD_PTR>(&pinCtx)
+            : 0;
 
         BOOL ok = WinHttpSendRequest(
             req,
             headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
             static_cast<DWORD>(headers.size()),
-            bodyPtr, bodyLen, bodyLen, 0);
-        if (ok) ok = WinHttpReceiveResponse(req, nullptr);
+            bodyPtr, bodyLen, bodyLen, ctxArg);
+        if (ok && !pinCtx.pinFailed) ok = WinHttpReceiveResponse(req, nullptr);
+
+        if (pinCtx.pinFailed) {
+            // Handle was already closed by preSendStatusCallback before transmitting credentials
+            WinHttpCloseHandle(conn);
+            return ERROR_WINHTTP_SECURE_FAILURE;
+        }
         if (!ok) {
             const DWORD err = GetLastError();
+            WinHttpSetStatusCallback(req, nullptr, 0, 0);
             WinHttpCloseHandle(req);
             WinHttpCloseHandle(conn);
             return err;
@@ -271,15 +332,6 @@ HttpResponse HttpClient::request(
             WinHttpCloseHandle(req);
             WinHttpCloseHandle(conn);
             return trusted ? ERROR_SUCCESS : ERROR_WINHTTP_SECURE_FAILURE;
-        }
-
-        if (pu.secure && allowPinnedTls) {
-            const std::string fp = queryPeerCertSha256(req);
-            if (!store_ || store_->checkTlsPin(pu.hostKey, fp) != ConfigStore::PinStatus::Match) {
-                WinHttpCloseHandle(req);
-                WinHttpCloseHandle(conn);
-                return ERROR_WINHTTP_SECURE_FAILURE;
-            }
         }
 
         DWORD statusCode = 0;
@@ -300,6 +352,7 @@ HttpResponse HttpClient::request(
             res.body.resize(prev + read);
         }
 
+        WinHttpSetStatusCallback(req, nullptr, 0, 0);
         WinHttpCloseHandle(req);
         WinHttpCloseHandle(conn);
         return ERROR_SUCCESS;
@@ -357,55 +410,46 @@ std::unique_ptr<IWebSocket> HttpClient::openWebSocket(
         }
 
         WinHttpSetTimeouts(req, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+        DWORD redirPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirPolicy, sizeof(redirPolicy));
+
+        PreSendPinContext pinCtx{store_, pu.hostKey, false};
         if (pu.secure && allowPinnedTls) {
             DWORD flags = kIgnoreCertFlags;
             WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &flags, sizeof(flags));
+            WinHttpSetStatusCallback(req, &preSendStatusCallback, WINHTTP_CALLBACK_FLAG_SEND_REQUEST, 0);
         }
 
         if (!WinHttpSetOption(req, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0)) {
             const DWORD err = GetLastError();
+            WinHttpSetStatusCallback(req, nullptr, 0, 0);
             WinHttpCloseHandle(req);
             WinHttpCloseHandle(conn);
             return err;
         }
 
         std::wstring headers;
-        if (!subprotocol.empty()) {
-            headers = L"Sec-WebSocket-Protocol: " + toWide(subprotocol) + L"\r\n";
+        const std::string cleanSub = sanitizeHeaderValue(subprotocol);
+        if (!cleanSub.empty()) {
+            headers = L"Sec-WebSocket-Protocol: " + toWide(cleanSub) + L"\r\n";
         }
 
+        const DWORD_PTR ctxArg = (pu.secure && allowPinnedTls) ? reinterpret_cast<DWORD_PTR>(&pinCtx) : 0;
         BOOL ok = WinHttpSendRequest(
             req, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
-            static_cast<DWORD>(headers.size()), WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-        if (ok) ok = WinHttpReceiveResponse(req, nullptr);
+            static_cast<DWORD>(headers.size()), WINHTTP_NO_REQUEST_DATA, 0, 0, ctxArg);
+        if (ok && !pinCtx.pinFailed) ok = WinHttpReceiveResponse(req, nullptr);
+
+        if (pinCtx.pinFailed) {
+            WinHttpCloseHandle(conn);
+            return ERROR_WINHTTP_SECURE_FAILURE;
+        }
         if (!ok) {
             const DWORD err = GetLastError();
+            WinHttpSetStatusCallback(req, nullptr, 0, 0);
             WinHttpCloseHandle(req);
             WinHttpCloseHandle(conn);
             return err;
-        }
-
-        if (pu.secure && allowPinnedTls) {
-            const std::string fp = queryPeerCertSha256(req);
-            bool okPin = false;
-            bool mismatch = false;
-            if (store_) {
-                const auto st = store_->checkTlsPin(pu.hostKey, fp);
-                okPin = (st == ConfigStore::PinStatus::Match);
-                mismatch = (st == ConfigStore::PinStatus::Mismatch);
-            }
-            if (!okPin && trustPrompt_ && trustPrompt_(pu.hostKey, fp, mismatch)) {
-                if (store_) {
-                    store_->trustTlsPin(pu.hostKey, fp);
-                    if (!store_->activePath().empty()) store_->save(store_->activePath());
-                }
-                okPin = true;
-            }
-            if (!okPin) {
-                WinHttpCloseHandle(req);
-                WinHttpCloseHandle(conn);
-                return ERROR_WINHTTP_SECURE_FAILURE;
-            }
         }
 
         DWORD statusCode = 0;
@@ -414,12 +458,14 @@ std::unique_ptr<IWebSocket> HttpClient::openWebSocket(
             req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusLen, WINHTTP_NO_HEADER_INDEX);
         if (statusCode != 101) {
+            WinHttpSetStatusCallback(req, nullptr, 0, 0);
             WinHttpCloseHandle(req);
             WinHttpCloseHandle(conn);
             outError = "WebSocket upgrade rejected (HTTP " + std::to_string(statusCode) + ")";
             return ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
         }
 
+        WinHttpSetStatusCallback(req, nullptr, 0, 0);
         HINTERNET ws = WinHttpWebSocketCompleteUpgrade(req, 0);
         WinHttpCloseHandle(req);
         if (!ws) {
@@ -435,8 +481,13 @@ std::unique_ptr<IWebSocket> HttpClient::openWebSocket(
 
     const bool hasPin = pu.secure && store_ && store_->getTlsPin(pu.hostKey).has_value();
     DWORD err = tryUpgrade(hasPin);
-    if (err == ERROR_WINHTTP_SECURE_FAILURE && pu.secure && !hasPin) {
-        err = tryUpgrade(true);
+    if (err == ERROR_WINHTTP_SECURE_FAILURE && pu.secure) {
+        // Probe leaf cert cleanly via empty HEAD before prompting user, then retry upgrade pinned
+        const std::string probeUrl = "https://" + pu.hostKey + "/";
+        const HttpResponse probe = request("HEAD", probeUrl, "", "", "", 5000);
+        if (!probe.tlsUntrusted && store_ && store_->getTlsPin(pu.hostKey).has_value()) {
+            err = tryUpgrade(true);
+        }
     }
 
     if (err != ERROR_SUCCESS) {

@@ -180,7 +180,9 @@ void Framebuffer::blitRgbaOnLayer(int layerIdx, int x, int y, int w, int h, cons
     markDirtyLocked(layerIdx, startX, startY, endX - startX, endY - startY);
 }
 
-void Framebuffer::fillRectOnLayer(int layerIdx, int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+void Framebuffer::fillRectOnLayer(
+    int layerIdx, int x, int y, int w, int h,
+    uint8_t r, uint8_t g, uint8_t b, uint8_t a, bool alphaBlend)
 {
     if (w <= 0 || h <= 0) return;
     std::lock_guard<std::mutex> lock(mu_);
@@ -193,28 +195,28 @@ void Framebuffer::fillRectOnLayer(int layerIdx, int x, int y, int w, int h, uint
     const int endY = std::min(dst.height, y + h);
     if (endX <= startX || endY <= startY) return;
 
-    const uint32_t px = static_cast<uint32_t>(b)
-        | (static_cast<uint32_t>(g) << 8)
-        | (static_cast<uint32_t>(r) << 16)
+    const uint8_t pb8 = static_cast<uint8_t>((static_cast<uint32_t>(b) * a + 127u) / 255u);
+    const uint8_t pg8 = static_cast<uint8_t>((static_cast<uint32_t>(g) * a + 127u) / 255u);
+    const uint8_t pr8 = static_cast<uint8_t>((static_cast<uint32_t>(r) * a + 127u) / 255u);
+    const uint32_t px = static_cast<uint32_t>(pb8)
+        | (static_cast<uint32_t>(pg8) << 8)
+        | (static_cast<uint32_t>(pr8) << 16)
         | (static_cast<uint32_t>(a) << 24);
 
     for (int row = startY; row < endY; ++row) {
         uint8_t* d = dst.bgra.data()
             + (static_cast<size_t>(row) * static_cast<size_t>(dst.width) + static_cast<size_t>(startX)) * 4u;
         const int cols = endX - startX;
-        if (a == 255) {
+        if (!alphaBlend || a == 255) {
             uint32_t* d32 = reinterpret_cast<uint32_t*>(d);
             std::fill_n(d32, cols, px);
         } else if (a > 0) {
             const uint32_t inv = 255u - a;
-            const uint32_t pb = (static_cast<uint32_t>(b) * a + 127u) / 255u;
-            const uint32_t pg = (static_cast<uint32_t>(g) * a + 127u) / 255u;
-            const uint32_t pr = (static_cast<uint32_t>(r) * a + 127u) / 255u;
             for (int c = 0; c < cols; ++c) {
-                d[0] = static_cast<uint8_t>(std::min<uint32_t>(255u, pb + (d[0] * inv + 127u) / 255u));
-                d[1] = static_cast<uint8_t>(std::min<uint32_t>(255u, pg + (d[1] * inv + 127u) / 255u));
-                d[2] = static_cast<uint8_t>(std::min<uint32_t>(255u, pr + (d[2] * inv + 127u) / 255u));
-                d[3] = 255;
+                d[0] = static_cast<uint8_t>(std::min<uint32_t>(255u, pb8 + (d[0] * inv + 127u) / 255u));
+                d[1] = static_cast<uint8_t>(std::min<uint32_t>(255u, pg8 + (d[1] * inv + 127u) / 255u));
+                d[2] = static_cast<uint8_t>(std::min<uint32_t>(255u, pr8 + (d[2] * inv + 127u) / 255u));
+                d[3] = static_cast<uint8_t>(std::min<uint32_t>(255u, a + (d[3] * inv + 127u) / 255u));
                 d += 4;
             }
         }

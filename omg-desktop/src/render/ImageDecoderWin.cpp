@@ -8,41 +8,53 @@ namespace omg {
 
 using Microsoft::WRL::ComPtr;
 
+namespace {
+
+// Keeps COM apartment alive for the entire lifetime of the thread_local IWICImagingFactory
+// so Release() ALWAYS runs before CoUninitialize() on worker thread exit.
+struct WicThreadContext {
+    bool comOwned = false;
+    ComPtr<IWICImagingFactory> factory;
+
+    WicThreadContext()
+    {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        comOwned = (hr == S_OK);
+        if (FAILED(CoCreateInstance(
+                CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
+            CoCreateInstance(
+                CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+        }
+    }
+
+    ~WicThreadContext()
+    {
+        factory.Reset();
+        if (comOwned) {
+            CoUninitialize();
+        }
+    }
+};
+
+} // namespace
+
 bool decodeEncodedImage(const uint8_t* bytes, size_t len, DecodedImage& out)
 {
     if (!bytes || len == 0 || len > 64u * 1024u * 1024u) {
         return false;
     }
 
-    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool uninitCom = (comHr == S_OK);
-    struct ComGuard {
-        bool active;
-        ~ComGuard()
-        {
-            if (active) CoUninitialize();
-        }
-    } guard{uninitCom};
-
-    thread_local ComPtr<IWICImagingFactory> factory;
-    if (!factory) {
-        if (FAILED(CoCreateInstance(
-                CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
-            if (FAILED(CoCreateInstance(
-                    CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
-                return false;
-            }
-        }
-    }
+    thread_local WicThreadContext ctx;
+    if (!ctx.factory) return false;
 
     ComPtr<IWICStream> stream;
-    if (FAILED(factory->CreateStream(&stream))) return false;
+    if (FAILED(ctx.factory->CreateStream(&stream))) return false;
     if (FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(bytes), static_cast<DWORD>(len)))) {
         return false;
     }
 
     ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(factory->CreateDecoderFromStream(
+    if (FAILED(ctx.factory->CreateDecoderFromStream(
             stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder))) {
         return false;
     }
@@ -56,7 +68,7 @@ bool decodeEncodedImage(const uint8_t* bytes, size_t len, DecodedImage& out)
     }
 
     ComPtr<IWICFormatConverter> converter;
-    if (FAILED(factory->CreateFormatConverter(&converter))) return false;
+    if (FAILED(ctx.factory->CreateFormatConverter(&converter))) return false;
     if (FAILED(converter->Initialize(
             frame.Get(),
             GUID_WICPixelFormat32bppPBGRA,
