@@ -8,6 +8,8 @@ on:
       - "**.test.ts"
       - "**.test.tsx"
       - "app/src/bench/**"
+      - "omg-desktop/**"
+      - ".github/workflows/omg-desktop.yml"
       - ".github/workflows/android.yml"
       - ".github/workflows/release.yml"
   pull_request:
@@ -16,6 +18,8 @@ on:
       - "**.test.ts"
       - "**.test.tsx"
       - "app/src/bench/**"
+      - "omg-desktop/**"
+      - ".github/workflows/omg-desktop.yml"
       - ".github/workflows/android.yml"
       - ".github/workflows/release.yml"
   workflow_dispatch:

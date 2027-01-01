@@ -15,6 +15,11 @@ on:
         type: string
         required: false
         default: ""
+      macos_runner:
+        description: macOS runner label for Universal desktop build
+        type: choice
+        default: macos-26-intel
+        options: [macos-26-intel, macos-latest, macos-26]
 
 permissions:
   contents: read
@@ -310,7 +315,7 @@ jobs:
 
   build-macos-desktop:
     name: Build macOS Desktop (Universal ARM64 + x86_64)
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     timeout-minutes: 25
     permissions:
       contents: read

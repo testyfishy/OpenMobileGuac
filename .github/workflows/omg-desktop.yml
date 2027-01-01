@@ -11,6 +11,12 @@ on:
       - 'omg-desktop/**'
       - '.github/workflows/omg-desktop.yml'
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: macOS runner label
+        type: choice
+        default: macos-26-intel
+        options: [macos-26-intel, macos-latest, macos-26]
 
 permissions:
   contents: read
@@ -108,7 +114,7 @@ jobs:
 
   build-macos:
     name: Build macOS Universal (ARM64 + x86_64)
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
