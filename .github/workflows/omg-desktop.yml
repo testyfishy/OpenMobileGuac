@@ -1,0 +1,128 @@
+name: OMG Desktop (Windows ARM64 + x64)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'omg-desktop/**'
+      - '.github/workflows/omg-desktop.yml'
+  pull_request:
+    paths:
+      - 'omg-desktop/**'
+      - '.github/workflows/omg-desktop.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: omg-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Windows ${{ matrix.label }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            label: x64
+            pe_machine: "8664"
+            run_tests: true
+            artifact: OMG-Desktop-win-x64.exe
+          - arch: ARM64
+            label: ARM64
+            pe_machine: "AA64"
+            run_tests: false
+            artifact: OMG-Desktop-win-arm64.exe
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Ensure ARM64 MSVC build tools (if needed)
+        if: matrix.arch == 'ARM64'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          $arm64Bin = Get-ChildItem "$vsPath\VC\Tools\MSVC" -Recurse -Filter cl.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'Hostx64\\arm64' } | Select-Object -First 1
+          if ($arm64Bin) {
+            Write-Host "MSVC ARM64 toolset already installed: $($arm64Bin.FullName)"
+          } else {
+            Write-Host "Installing Microsoft.VisualStudio.Component.VC.Tools.ARM64..."
+            $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+            $p = Start-Process -FilePath $installer -ArgumentList @(
+              "modify", "--installPath", "`"$vsPath`"",
+              "--add", "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
+              "--quiet", "--norestart"
+            ) -Wait -PassThru
+            if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
+              throw "vs_installer failed with exit code $($p.ExitCode)"
+            }
+          }
+
+      - name: Configure CMake (${{ matrix.label }})
+        shell: pwsh
+        run: |
+          $testsFlag = if ("${{ matrix.run_tests }}" -eq "true") { "ON" } else { "OFF" }
+          cmake -S omg-desktop -B "omg-desktop/build-${{ matrix.arch }}" `
+            -G "Visual Studio 17 2022" -A "${{ matrix.arch }}" `
+            "-DOMG_DESKTOP_BUILD_TESTS=$testsFlag"
+
+      - name: Build Release (${{ matrix.label }})
+        shell: pwsh
+        run: |
+          cmake --build "omg-desktop/build-${{ matrix.arch }}" --config Release --parallel
+
+      - name: Run C++20 unit tests (x64)
+        if: matrix.run_tests
+        shell: pwsh
+        run: |
+          ctest --test-dir "omg-desktop/build-${{ matrix.arch }}" -C Release --output-on-failure
+
+      - name: Verify PE architecture & standalone zero-CRT-DLL linkage
+        shell: pwsh
+        run: |
+          $exe = "omg-desktop/build-${{ matrix.arch }}/Release/OMG-Desktop.exe"
+          if (-not (Test-Path $exe)) { throw "Missing executable: $exe" }
+          $sizeKb = [math]::Round((Get-Item $exe).Length / 1024, 1)
+          Write-Host "Built $exe ($sizeKb KB)"
+
+          # Verify PE Machine Header (0x8664 = AMD64, 0xAA64 = ARM64)
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+          $hex = $machine.ToString("X4")
+          Write-Host "PE Machine header: 0x$hex (expected 0x${{ matrix.pe_machine }})"
+          if ($hex -ne "${{ matrix.pe_machine }}") {
+            throw "Unexpected PE architecture 0x$hex (expected 0x${{ matrix.pe_machine }})"
+          }
+
+          # Verify static CRT (no VCRUNTIME/MSVCP DLL dependency)
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe |
+            Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+          if ($dumpbin) {
+            $deps = & $dumpbin.FullName /DEPENDENTS $exe | Out-String
+            Write-Host $deps
+            if ($deps -match 'VCRUNTIME|MSVCP\d+') {
+              throw "Binary unexpectedly links dynamic VC++ runtime DLLs!"
+            }
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item $exe "dist/${{ matrix.artifact }}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 30

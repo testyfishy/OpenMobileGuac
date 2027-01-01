@@ -6,9 +6,9 @@ Built to feel native on phones, foldables, and tablets — with razor-sharp GPU 
 
 [![Latest Release](https://img.shields.io/github/v/release/testyfishy/OpenMobileGuac?label=Release&color=2563eb)](https://github.com/testyfishy/OpenMobileGuac/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-16a34a.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/Platforms-iOS%2017%2B%20%7C%20iPadOS%2017%2B%20%7C%20Android%208%2B-0f172a.svg)](#get-openmobileguac)
+[![Platforms](https://img.shields.io/badge/Platforms-iOS%2017%2B%20%7C%20iPadOS%2017%2B%20%7C%20Android%208%2B%20%7C%20Windows%20ARM64%2Fx64-0f172a.svg)](#get-openmobileguac)
 
-[Download Android APK](https://github.com/testyfishy/OpenMobileGuac/releases/latest) · [TestFlight / iOS](#get-openmobileguac) · [Documentation](#documentation) · [Changelog](CHANGELOG.md) · [Privacy Policy](PRIVACY.md)
+[Download Windows (ARM64 / x64)](https://github.com/testyfishy/OpenMobileGuac/releases/latest) · [Download Android APK](https://github.com/testyfishy/OpenMobileGuac/releases/latest) · [TestFlight / iOS](#get-openmobileguac) · [Documentation](#documentation) · [Changelog](CHANGELOG.md) · [Privacy Policy](PRIVACY.md)
 
 ---
 
@@ -27,6 +27,7 @@ Built to feel native on phones, foldables, and tablets — with razor-sharp GPU 
 
 | Platform | Distribution | Requirements | Build Provenance |
 | --- | --- | --- | --- |
+| **Windows Desktop (ARM64 & x64)** | Single-file portable C++20 `.exe` (`OMG-Desktop-*-win-arm64.exe` & `OMG-Desktop-*-win-x64.exe`) on [GitHub Releases](https://github.com/testyfishy/OpenMobileGuac/releases/latest) — zero install, zero DLLs ([omg-desktop/README.md](omg-desktop/README.md)) | Windows 10/11 (ARM64 or x64) | [`.github/workflows/omg-desktop.yml`](.github/workflows/omg-desktop.yml) & [`release.yml`](.github/workflows/release.yml) |
 | **Android** | Signed release APK (`OpenMobileGuac-*.apk`) on [GitHub Releases](https://github.com/testyfishy/OpenMobileGuac/releases/latest), plus rolling debug APKs on [`nightly`](https://github.com/testyfishy/OpenMobileGuac/releases/tag/nightly) | Android 8.0+ (API 26) | [`.github/workflows/release.yml`](.github/workflows/release.yml) & [`android.yml`](.github/workflows/android.yml) |
 | **iOS & iPadOS** | **TestFlight** (App Store listing in preparation), or build & sign from source ([docs/BUILDING.md](docs/BUILDING.md)) | iOS / iPadOS 17.0+ | [`.github/workflows/ios.yml`](.github/workflows/ios.yml) (each build number maps to a public CI run & commit) |
 | **Desktop Browser (Dev / Demo)** | Run locally with Vite to try the Demo server or proxy a Guacamole host | Node.js 22+ | Local source |
@@ -50,6 +51,7 @@ All architecture details, protocol notes, security audits, checklists, and maint
 
 | Topic | Guide |
 | --- | --- |
+| **Windows Desktop Client (C++20 ARM64 & x64)** | [omg-desktop/README.md](omg-desktop/README.md) — Zero-install single-`.exe` Direct3D 11 CAS + Guacamole & Direct VNC desktop client, controls, and MSVC build instructions |
 | **On-Device Voice Dictation & Hex / FluidAudio Sync** | [docs/dictation.md](docs/dictation.md) — iOS Apple + Parakeet TDT v3 CoreML (~450 ms LocalAgreement-2), Android offline speech, `ClauseCommitter`, `HexTextCleaner`, and upstream upgrade checklist |
 | **Features & Guacamole Parity** | [docs/FEATURES.md](docs/FEATURES.md) & [docs/GUACAMOLE-PARITY.md](docs/GUACAMOLE-PARITY.md) — Full feature matrix, test coverage status, and Guacamole 1.6.0 web-client comparison |
 | **Building & Local Development** | [docs/BUILDING.md](docs/BUILDING.md) — Toolchain minimums, local iOS / Android signing, and dev-server Guacamole proxying |

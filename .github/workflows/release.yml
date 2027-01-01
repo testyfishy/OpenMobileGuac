@@ -190,9 +190,105 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  build-windows-desktop:
+    name: Build Windows Desktop (${{ matrix.label }})
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      TARGET_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            label: x64
+            pe_machine: "8664"
+            run_tests: true
+            suffix: win-x64
+          - arch: ARM64
+            label: ARM64
+            pe_machine: "AA64"
+            run_tests: false
+            suffix: win-arm64
+    steps:
+      - name: Resolve release version
+        shell: pwsh
+        run: |
+          $tag = $env:TARGET_TAG
+          if ($tag -notmatch '^v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$') {
+            throw "Invalid release tag: $tag"
+          }
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VERSION=$($Matches[1])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Ensure ARM64 MSVC build tools (if needed)
+        if: matrix.arch == 'ARM64'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          $arm64Bin = Get-ChildItem "$vsPath\VC\Tools\MSVC" -Recurse -Filter cl.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'Hostx64\\arm64' } | Select-Object -First 1
+          if (-not $arm64Bin) {
+            $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+            $p = Start-Process -FilePath $installer -ArgumentList @(
+              "modify", "--installPath", "`"$vsPath`"",
+              "--add", "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
+              "--quiet", "--norestart"
+            ) -Wait -PassThru
+            if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
+              throw "vs_installer failed with exit code $($p.ExitCode)"
+            }
+          }
+
+      - name: Configure & Build OMG-Desktop (${{ matrix.label }})
+        shell: pwsh
+        run: |
+          $testsFlag = if ("${{ matrix.run_tests }}" -eq "true") { "ON" } else { "OFF" }
+          cmake -S omg-desktop -B "omg-desktop/build-${{ matrix.arch }}" `
+            -G "Visual Studio 17 2022" -A "${{ matrix.arch }}" `
+            "-DOMG_DESKTOP_BUILD_TESTS=$testsFlag"
+          cmake --build "omg-desktop/build-${{ matrix.arch }}" --config Release --parallel
+
+      - name: Run C++20 unit tests (x64)
+        if: matrix.run_tests
+        shell: pwsh
+        run: |
+          ctest --test-dir "omg-desktop/build-${{ matrix.arch }}" -C Release --output-on-failure
+
+      - name: Verify PE architecture & stage portable executable
+        shell: pwsh
+        run: |
+          $exe = "omg-desktop/build-${{ matrix.arch }}/Release/OMG-Desktop.exe"
+          if (-not (Test-Path $exe)) { throw "Missing executable: $exe" }
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+          $hex = ([BitConverter]::ToUInt16($bytes, $peOff + 4)).ToString("X4")
+          if ($hex -ne "${{ matrix.pe_machine }}") {
+            throw "Unexpected PE architecture 0x$hex (expected 0x${{ matrix.pe_machine }})"
+          }
+          $outDir = Join-Path $env:RUNNER_TEMP "win-release"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $outName = "OMG-Desktop-$($env:VERSION)-${{ matrix.suffix }}.exe"
+          Copy-Item $exe (Join-Path $outDir $outName)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows-${{ matrix.suffix }}
+          path: ${{ runner.temp }}/win-release
+          if-no-files-found: error
+          retention-days: 30
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, build-windows-desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -201,6 +297,16 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: release-assets
+          path: ${{ runner.temp }}/release
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-windows-win-arm64
+          path: ${{ runner.temp }}/release
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-windows-win-x64
           path: ${{ runner.temp }}/release
 
       - name: Create or update GitHub Release
@@ -224,11 +330,28 @@ jobs:
           fi
 
           apk="$RUNNER_TEMP/release/OpenMobileGuac-${VERSION}.apk"
+          win_arm64="$RUNNER_TEMP/release/OMG-Desktop-${VERSION}-win-arm64.exe"
+          win_x64="$RUNNER_TEMP/release/OMG-Desktop-${VERSION}-win-x64.exe"
           sums="$RUNNER_TEMP/release/SHA256SUMS.txt"
           notes="$RUNNER_TEMP/release/release-notes.md"
           test -f "$apk"
-          test -f "$sums"
+          test -f "$win_arm64"
+          test -f "$win_x64"
           test -f "$notes"
+
+          (cd "$RUNNER_TEMP/release" && sha256sum "OpenMobileGuac-${VERSION}.apk" "OMG-Desktop-${VERSION}-win-arm64.exe" "OMG-Desktop-${VERSION}-win-x64.exe" > SHA256SUMS.txt)
+          ARM64_SHA="$(awk -v f="OMG-Desktop-${VERSION}-win-arm64.exe" '$2==f {print $1}' "$sums")"
+          X64_SHA="$(awk -v f="OMG-Desktop-${VERSION}-win-x64.exe" '$2==f {print $1}' "$sums")"
+
+          cat >> "$notes" <<EOF
+
+## Windows Portable Desktop Client (Zero-Install C++20)
+
+- **Windows on ARM64 (Surface / Snapdragon):** download \`OMG-Desktop-${VERSION}-win-arm64.exe\` below (single portable \`.exe\`, zero dependencies)
+  - SHA-256: \`${ARM64_SHA}\`
+- **Windows x64 (Intel / AMD):** download \`OMG-Desktop-${VERSION}-win-x64.exe\` below (single portable \`.exe\`, zero dependencies)
+  - SHA-256: \`${X64_SHA}\`
+EOF
 
           title="Open Mobile Guac ${VERSION}"
           if [[ "$IS_PRERELEASE" == "true" ]]; then
@@ -239,11 +362,11 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "$title" --notes-file "$notes" "${flags[@]}"
-            gh release upload "$TAG" "$apk" "$sums" --clobber
+            gh release upload "$TAG" "$apk" "$win_arm64" "$win_x64" "$sums" --clobber
           else
             if [[ "$IS_PRERELEASE" == "true" ]]; then
-              gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes" --prerelease "$apk" "$sums"
+              gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes" --prerelease "$apk" "$win_arm64" "$win_x64" "$sums"
             else
-              gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes" --latest "$apk" "$sums"
+              gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes" --latest "$apk" "$win_arm64" "$win_x64" "$sums"
             fi
           fi
