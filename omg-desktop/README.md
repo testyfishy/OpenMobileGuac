@@ -4,17 +4,32 @@ An ultra-lightweight, zero-install, portable C++20 native desktop remote client 
 
 ## Why a Native Portable Desktop Client?
 
-- **Zero install, zero external dependencies:**
-  - **Windows (`ARM64` / `x64` / `x86`):** Single standalone `.exe` compiled with static CRT (`/MT`) using only inbox Windows 10/11 APIs (`Direct3D 11`, `WIC`, `WinHTTP`, `WinSock2`, `DPAPI`). No Qt, no Electron, no Chromium, no VC++ redistributable.
+- **Zero install, zero external dependencies, zero sidecar files:**
+  - **Windows (`ARM64` / `x64` / `x86`):** Single standalone `.exe` compiled with static CRT (`/MT`) using only inbox Windows 10/11 APIs (`Direct3D 11`, `WIC`, `WinHTTP`, `WinSock2`, `DPAPI`, `CNG`). No Qt, no Electron, no Chromium, no VC++ redistributable, and no plaintext sidecar files dropped beside the `.exe`.
   - **macOS (`Universal arm64 + x86_64`):** Single portable `OMG-Desktop.app` using only Apple system frameworks (`Cocoa`, `Metal`, `MetalKit`, `ImageIO`, `NSURLSession`, `Security`). Runs natively on both Apple Silicon (M-series) and Intel Macs.
 - **Razor-sharp text on HiDPI & Retina displays:** Direct3D 11 (Windows) and Metal (macOS) GPU renderers with partial dirty-rect texture uploads and an embedded **AMD FidelityFX CAS (Contrast-Adaptive Sharpening)** pixel shader (`Off` / `Crisp` / `Max`).
 - **True keyboard control:**
   - **Windows:** Optional `WH_KEYBOARD_LL` **Keys: Captured** mode (installed only during active sessions) forwards `Alt+Tab`, `Win`, `Ctrl+W`, `Ctrl+T`, and `PrtSc` directly to your remote PC (**`Ctrl+Alt+Home`**, **`Ctrl+Alt+Shift+F11`**, or **`Ctrl+Alt+Pause`** releases anytime — works on Surface laptops without Pause/ScrollLock keys).
   - **macOS:** Built-in **`Cmd→Ctrl`** toggle maps macOS Command shortcuts naturally to Windows/Linux remote hosts, with full macOS Edit menu (`Cmd+V`, `Cmd+C`, `Cmd+A`, `Cmd+Q`).
-- **Both protocols in one tiny binary:**
-  - **Apache Guacamole:** Auto-discovers `/guacamole/`, authenticates via `/api/tokens`, lists your connection tree, streams over WebSocket with priority input queues, mouse coalescing, and `SyncGovernor` pacing.
+- **Full Apache Guacamole & Direct VNC parity in one tiny binary:**
+  - **Apache Guacamole:** Auto-discovers `/guacamole/`, authenticates via `/api/tokens` (including TOTP/MFA), lists your connection tree, streams over WebSocket with priority input queues, mouse coalescing, `SyncGovernor` pacing, and full runtime **`required` credential prompts** (VNC password, RDP username/domain/password, SSH passphrase/private key, SFTP/gateway params) with optional encrypted per-connection remember and anti-loop protection.
   - **Direct VNC (RFB 3.8):** Native `TCP_NODELAY` engine supporting None & VNCAuth DES, Tight (Fill, hardware WIC/ImageIO JPEG, Copy/Palette/Gradient + 4 zlib streams), ZRLE, CopyRect, Raw, RichCursor, ContinuousUpdates, Fence RTT probing, ExtendedClipboard, and **Lossless Text Settle**.
-- **Portable encrypted config:** Saves profiles, preferences, and SHA-256 TLS certificate pins in `omg-desktop.json` right next to the `.exe` or `.app` (with passwords encrypted via **Windows DPAPI** or **macOS Keychain/AES-256**), automatically falling back to `%LOCALAPPDATA%\OpenMobileGuac` or `~/Library/Application Support/OpenMobileGuac` if run from a read-only folder.
+- **Live In-Session Status/Error Overlay & Redacted Diagnostics Log:**
+  - Clear dark in-session status overlay (`Connecting`, `Waiting`, `Prompting`, `Error`) with structured Guacamole status mapping (distinguishing remote host auth failure from expired Guacamole tokens), one-click **Retry** / **Re-sign in**, and dark TLS TOFU certificate approval modals.
+  - Built-in **Diagnostics Log** (500-entry ring buffer) that automatically redacts secrets (`token=`, `password=`, `Guacamole-Token:`, `Authorization:`, JSON secrets, PEM keys, JWTs) at log ingestion and supports one-click copy/export with hostnames & IPs redacted.
+
+## Zero-Sidecar Encrypted Vault & Security Hardening
+
+- **Single-app zero-sidecar encrypted storage:**
+  - **Windows:** All profiles, credentials, remembered Guacamole `required` parameters, preferences, and SHA-256 TLS certificate pins are stored in a single authenticated encrypted blob in `HKCU\Software\OpenMobileGuac\VaultV1` (`REG_BINARY`), encrypted with **CNG AES-256-GCM** using a CSPRNG data key wrapped by **Windows DPAPI** (Current User scope + application entropy).
+  - **macOS:** Stored in `NSUserDefaults` (`OMGVaultV1`) using **HKDF-SHA256 separated AES-256-CBC + HMAC-SHA256 (Encrypt-then-MAC)** backed by a single 32-byte Master KEK stored in the **macOS Keychain**.
+  - **Automatic legacy migration:** On first launch, any legacy `omg-desktop.json` (and macOS `.master.key`) is automatically imported into the encrypted OS vault, verified by a decryption round-trip, and then securely overwritten with zeros and deleted.
+- **Protocol, clipboard & process hardening:**
+  - **No silent protocol downgrades:** Bare hostnames probe `https://` only (unencrypted `http://` fallback requires explicit user confirmation), and Direct VNC refuses silent downgrade to `None (1)` whenever a password is configured.
+  - **Token revocation & memory hygiene:** Revokes active Guacamole auth tokens (`DELETE /api/tokens/<token>`) on sign-out and exit, and zeroes secrets in memory via `SecureString` / `secureWipe`.
+  - **Password-manager clipboard filtering:** Skips concealed/transient clipboard entries (Windows `ExcludeClipboardContentFromMonitorProcessing` / `Clipboard Viewer Ignore`; macOS `org.nspasteboard.ConcealedType` / `TransientType` / `AutoGeneratedType`), and marks remote-to-local Windows pastes to exclude Windows Clipboard History and Cloud Clipboard.
+  - **Windows binary & process hardening:** `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`, `SetDllDirectoryW(L"")`, DEP, High-Entropy ASLR (`/DYNAMICBASE /HIGHENTROPYVA`), `/NXCOMPAT`, Control Flow Guard (`/GUARD:CF`), `/CETCOMPAT` (x64), strict handle checks, `NoRemoteImages`, and extension-point disable.
+  - **macOS process & transport hardening:** Disables core dumps (`RLIMIT_CORE=0`), compiles with `-fstack-protector-strong -D_FORTIFY_SOURCE=2`, and blocks HTTP redirects (`willPerformHTTPRedirection` returns `nil`, matching Windows `WINHTTP_OPTION_REDIRECT_POLICY_NEVER`) so credentials and `Guacamole-Token` headers never leak cross-host.
 
 ## Downloads
 
