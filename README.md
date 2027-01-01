@@ -46,6 +46,21 @@ To proxy a live Guacamole server from the local dev server or build signed iOS /
 
 ---
 
+## Where Your Encrypted Data Lives
+
+OpenMobileGuac is strictly local-first with zero cloud accounts or telemetry. Saved server profiles, credentials, remembered VNC/RDP/SSH passcodes, and pinned TLS certificates stay on your device inside each operating system's per-user protected storage — **never embedded inside the desktop `.exe` / `.app` binary and never dropped as stray plaintext files beside it**:
+
+| Platform | Per-User Protected Storage Location | Encryption & Keys | How to Wipe / Reset |
+| --- | --- | --- | --- |
+| **Windows Desktop** | Per-user Registry: `HKEY_CURRENT_USER\Software\OpenMobileGuac\VaultV1` | **CNG AES-256-GCM** encrypted vault with key wrapped by **Windows DPAPI** (Current User + app entropy) | `reg delete HKCU\Software\OpenMobileGuac /f` |
+| **macOS Desktop** | **Key:** macOS Keychain (`com.openmobileguac.desktop.vault`)<br>**Vault:** `~/Library/Preferences/com.openmobileguac.desktop.plist` (`OMGVaultV1`) | **HKDF-SHA256** separated **AES-256-CBC + HMAC-SHA256** under a 32-byte Keychain Master KEK | `defaults delete com.openmobileguac.desktop` + delete Keychain item |
+| **iOS & iPadOS** | App sandbox + **iOS Keychain** (`ThisDeviceOnly`) | Hardware-backed Secure Enclave / Keychain per-device protection | Uninstall app or reset in Settings |
+| **Android** | App private storage + **Android Keystore** | Hardware-backed Keystore / EncryptedSharedPreferences | Uninstall app or Clear Storage in Android Settings |
+
+> Because desktop vaults are bound to your local Windows/macOS user account rather than written inside the executable, moving `OMG-Desktop.exe` or `OMG-Desktop.app` to another folder on the same machine keeps your settings, while copying the binary to another computer starts clean without carrying your saved passwords. See [omg-desktop/README.md](omg-desktop/README.md#where-your-saved-data-lives-zero-sidecar-files) for full details.
+
+---
+
 ## Documentation
 
 All architecture details, protocol notes, security audits, checklists, and maintainer guides live under `docs/`:
