@@ -74,6 +74,12 @@ bool constantTimeEqual(const uint8_t* a, const uint8_t* b, size_t n) noexcept
     return diff == 0;
 }
 
+void secureZero(void* ptr, size_t len) noexcept
+{
+    volatile uint8_t* p = static_cast<volatile uint8_t*>(ptr);
+    for (size_t i = 0; i < len; ++i) p[i] = 0;
+}
+
 } // namespace
 
 std::string sha256ColonHex(const uint8_t* data, size_t len)
@@ -149,12 +155,12 @@ std::optional<std::string> unprotectSecretFromBase64(std::string_view b64Ciphert
         key.data(), key.size(), iv, ct, ctLen,
         plain.data(), plain.size(), &outLen);
     if (st != kCCSuccess) {
-        memset_s(plain.data(), plain.size(), 0, plain.size());
+        secureZero(plain.data(), plain.size());
         return std::nullopt;
     }
 
     std::string result(reinterpret_cast<const char*>(plain.data()), outLen);
-    memset_s(plain.data(), plain.size(), 0, plain.size());
+    secureZero(plain.data(), plain.size());
     return result;
 }
 

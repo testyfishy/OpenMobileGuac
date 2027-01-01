@@ -130,8 +130,8 @@ void testZlibInflateAndHardening()
     std::vector<uint8_t> extraOut;
     EXPECT_TRUE(!inf.inflate(compressed.data(), compressed.size(), extraOut));
 
-    // Fixed Huffman compressed "AAAA" (zlib header 78 9c, fixed block, 'A', match len=3 dist=1, EOB)
-    const uint8_t fixedZlib[] = {0x78, 0x9C, 0x73, 0x74, 0x84, 0x00, 0x00, 0x02, 0x14, 0x01, 0x05};
+    // Fixed Huffman compressed "AAAA" (exact zlib.compress(b"AAAA") output)
+    const uint8_t fixedZlib[] = {0x78, 0x9C, 0x73, 0x74, 0x74, 0x74, 0x04, 0x00, 0x02, 0x8E, 0x01, 0x05};
     omg::ZlibInflater inf2;
     std::vector<uint8_t> out2;
     EXPECT_TRUE(inf2.inflate(fixedZlib, sizeof(fixedZlib), out2));
