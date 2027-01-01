@@ -20,7 +20,7 @@ struct ServerProfile {
     std::string name;
     std::string address;
     std::string username;
-    std::string password; // Stored OS-encrypted on disk, plaintext only in memory
+    std::string password; // Stored OS-encrypted in vault, plaintext only in memory
     bool rememberPassword = true;
     std::string lastConnectionId;
     std::string lastDataSource;
@@ -39,8 +39,19 @@ struct AppPreferences {
 
 class ConfigStore {
 public:
+    ConfigStore() = default;
+    ~ConfigStore();
+
     static std::string defaultPortablePath();
 
+    // Zero-sidecar encrypted OS vault storage (primary path for the desktop app).
+    bool loadVault();
+    bool saveVault() const;
+    bool saveActive() const;
+    std::string storageLabel() const;
+    bool usingOsVault() const noexcept;
+
+    // Explicit file-path load/save (retained for unit tests and explicit import/export).
     bool load(const std::string& utf8Path);
     bool save(const std::string& utf8Path) const;
 
@@ -62,13 +73,31 @@ public:
     void trustTlsPin(std::string_view hostKey, std::string_view sha256Hex);
     std::optional<std::string> getTlsPin(std::string_view hostKey) const;
 
+    // Per-connection remembered Guacamole `required` parameters (stored encrypted in vault).
+    std::map<std::string, std::string> getRememberedParams(
+        std::string_view profileId, std::string_view connId) const;
+    void setRememberedParams(
+        std::string_view profileId,
+        std::string_view connId,
+        const std::map<std::string, std::string>& params);
+    void clearRememberedParams(std::string_view profileId, std::string_view connId);
+
 private:
+    void wipeAllSecretsLocked() noexcept;
+
     mutable std::recursive_mutex mu_;
     std::string activePath_;
-    bool portableLocation_ = true;
+    bool portableLocation_ = false;
+    bool usingOsVault_ = true;
     std::vector<ServerProfile> profiles_;
     AppPreferences prefs_;
     std::map<std::string, std::string, std::less<>> tlsPins_;
+    // profileId -> connId -> (paramName -> paramValue)
+    std::map<
+        std::string,
+        std::map<std::string, std::map<std::string, std::string>, std::less<>>,
+        std::less<>>
+        rememberedParams_;
 };
 
 } // namespace omg

@@ -2,13 +2,49 @@
 
 #include "core/Utf8.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace omg {
 
 namespace {
+
 constexpr size_t kMaxClipboardBytes = 512u * 1024u;
+
+bool isClipboardConcealed() noexcept
+{
+    static const UINT kExcludeMonitorFmt =
+        RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    static const UINT kViewerIgnoreFmt =
+        RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
+
+    if (kExcludeMonitorFmt != 0 && IsClipboardFormatAvailable(kExcludeMonitorFmt)) {
+        return true;
+    }
+    if (kViewerIgnoreFmt != 0 && IsClipboardFormatAvailable(kViewerIgnoreFmt)) {
+        return true;
+    }
+    return false;
 }
+
+void setClipboardDwordFormat(UINT format, DWORD value) noexcept
+{
+    if (format == 0) return;
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+    if (!hMem) return;
+    void* dst = GlobalLock(hMem);
+    if (!dst) {
+        GlobalFree(hMem);
+        return;
+    }
+    std::memcpy(dst, &value, sizeof(DWORD));
+    GlobalUnlock(hMem);
+    if (!SetClipboardData(format, hMem)) {
+        GlobalFree(hMem);
+    }
+}
+
+} // namespace
 
 ClipboardBridge::~ClipboardBridge()
 {
@@ -41,6 +77,12 @@ void ClipboardBridge::onClipboardUpdate()
     const DWORD seq = GetClipboardSequenceNumber();
     if (seq == lastSeqNum_) return;
 
+    // Never transmit password-manager concealed clipboard entries to the remote host.
+    if (isClipboardConcealed()) {
+        lastSeqNum_ = seq;
+        return;
+    }
+
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) {
         lastSeqNum_ = seq;
         return;
@@ -49,6 +91,12 @@ void ClipboardBridge::onClipboardUpdate()
         return; // Leave lastSeqNum_ unchanged so next notification retries
     }
     lastSeqNum_ = seq;
+
+    // Re-check inside OpenClipboard to eliminate any TOCTOU race.
+    if (isClipboardConcealed()) {
+        CloseClipboard();
+        return;
+    }
 
     std::string text;
     HANDLE hData = GetClipboardData(CF_UNICODETEXT);
@@ -92,6 +140,11 @@ void ClipboardBridge::applyRemoteText(const std::string& utf8Text)
     std::memcpy(dst, wide.c_str(), bytes);
     GlobalUnlock(hMem);
 
+    static const UINT kCanIncludeHistoryFmt =
+        RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+    static const UINT kCanUploadCloudFmt =
+        RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
+
     if (!OpenClipboard(hwnd_)) {
         GlobalFree(hMem);
         return;
@@ -100,6 +153,9 @@ void ClipboardBridge::applyRemoteText(const std::string& utf8Text)
     if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
         GlobalFree(hMem);
     } else {
+        // Prevent Windows Clipboard History and Cloud Clipboard from storing remote text.
+        setClipboardDwordFormat(kCanIncludeHistoryFmt, 0);
+        setClipboardDwordFormat(kCanUploadCloudFmt, 0);
         lastAppliedFromRemote_ = capped;
     }
     CloseClipboard();

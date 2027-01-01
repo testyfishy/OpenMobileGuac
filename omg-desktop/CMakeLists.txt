@@ -29,6 +29,11 @@ set(OMG_VER_PATCH ${PROJECT_VERSION_PATCH})
 
 set(OMG_CORE_SOURCES
     src/core/Utf8.h
+    src/core/SecureString.h
+    src/core/DiagnosticLog.h
+    src/core/DiagnosticLog.cpp
+    src/core/GuacStatus.h
+    src/core/CredentialPrompt.h
     src/core/Json.h
     src/core/Json.cpp
     src/core/Crypto.h
@@ -85,6 +90,7 @@ if(WIN32)
         _WIN32_WINNT=0x0A00
     )
     target_link_libraries(omg_desktop_core PUBLIC
+        advapi32
         winhttp
         ws2_32
         crypt32
@@ -95,7 +101,7 @@ if(WIN32)
     )
     if(MSVC)
         target_compile_options(omg_desktop_core PRIVATE
-            /W4 /utf-8 /permissive- /Zc:__cplusplus
+            /W4 /utf-8 /permissive- /Zc:__cplusplus /GUARD:CF
             $<$<CONFIG:Release>:/O2 /Gy /Gw>
         )
     endif()
@@ -106,7 +112,9 @@ elseif(APPLE)
         src/render/ImageDecoderMac.mm
         PROPERTIES COMPILE_FLAGS "-fobjc-arc"
     )
-    target_compile_options(omg_desktop_core PRIVATE -Wall -Wextra -O2)
+    target_compile_options(omg_desktop_core PRIVATE
+        -Wall -Wextra -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2
+    )
     target_link_libraries(omg_desktop_core PUBLIC
         "-framework Foundation"
         "-framework CoreGraphics"
@@ -149,12 +157,17 @@ if(WIN32)
     )
     if(MSVC)
         target_compile_options(OMG-Desktop PRIVATE
-            /W4 /utf-8 /permissive- /Zc:__cplusplus
+            /W4 /utf-8 /permissive- /Zc:__cplusplus /GUARD:CF
             $<$<CONFIG:Release>:/O2 /Gy /Gw>
         )
         target_link_options(OMG-Desktop PRIVATE
             /MANIFEST:EMBED
             /SUBSYSTEM:WINDOWS
+            /GUARD:CF
+            /DYNAMICBASE
+            /NXCOMPAT
+            $<$<NOT:$<EQUAL:${CMAKE_SIZEOF_VOID_P},4>>:/HIGHENTROPYVA>
+            $<$<STREQUAL:${CMAKE_VS_PLATFORM_NAME},x64>:/CETCOMPAT>
             $<$<CONFIG:Release>:/OPT:REF /OPT:ICF>
         )
     endif()
@@ -179,7 +192,9 @@ elseif(APPLE)
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_BINARY_DIR}/Info.plist"
         OUTPUT_NAME "OMG-Desktop"
     )
-    target_compile_options(OMG-Desktop PRIVATE -Wall -Wextra -O2)
+    target_compile_options(OMG-Desktop PRIVATE
+        -Wall -Wextra -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2
+    )
     target_link_libraries(OMG-Desktop PRIVATE
         omg_desktop_core
         "-framework Cocoa"
@@ -194,9 +209,18 @@ if(OMG_DESKTOP_BUILD_TESTS)
     add_executable(omg_desktop_tests tests/test_main.cpp)
     target_link_libraries(omg_desktop_tests PRIVATE omg_desktop_core)
     if(MSVC)
-        target_compile_options(omg_desktop_tests PRIVATE /W4 /utf-8 /permissive- /Zc:__cplusplus)
+        target_compile_options(omg_desktop_tests PRIVATE /W4 /utf-8 /permissive- /Zc:__cplusplus /GUARD:CF)
+        target_link_options(omg_desktop_tests PRIVATE
+            /GUARD:CF
+            /DYNAMICBASE
+            /NXCOMPAT
+            $<$<NOT:$<EQUAL:${CMAKE_SIZEOF_VOID_P},4>>:/HIGHENTROPYVA>
+            $<$<STREQUAL:${CMAKE_VS_PLATFORM_NAME},x64>:/CETCOMPAT>
+        )
     else()
-        target_compile_options(omg_desktop_tests PRIVATE -Wall -Wextra)
+        target_compile_options(omg_desktop_tests PRIVATE
+            -Wall -Wextra -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2
+        )
     endif()
     add_test(NAME omg_desktop_tests COMMAND omg_desktop_tests)
 endif()
