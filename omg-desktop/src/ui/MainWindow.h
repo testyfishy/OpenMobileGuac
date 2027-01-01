@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/ConfigStore.h"
+#include "core/CredentialPrompt.h"
 #include "net/GuacApi.h"
 #include "net/HttpClient.h"
 #include "render/D3D11Renderer.h"
@@ -12,6 +13,9 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -33,6 +37,8 @@ private:
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK canvasWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK overlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK diagWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK hoverButtonProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -47,6 +53,13 @@ private:
     // Custom GDI+ anti-aliased dark painting
     void paintLauncherBackdrop(HDC hdc);
     void paintSessionBackdrop(HDC hdc);
+    void paintOverlay(HDC hdc);
+    void paintDiagnosticsBackdrop(HDC hdc);
+    RECT computeOverlayCardRect(int cw, int ch) const noexcept;
+    void layoutOverlayButtons();
+    void updateOverlayVisibility();
+    void updateOverlayAnimationTimer();
+    void handleOverlayCommand(int id);
     void drawOwnerButton(const DRAWITEMSTRUCT& dis);
     void drawOwnerCheckbox(const DRAWITEMSTRUCT& dis);
     void drawOwnerProfileItem(const DRAWITEMSTRUCT& dis);
@@ -58,17 +71,37 @@ private:
     void loadProfileIntoEditor(const ServerProfile* p);
     void saveEditorToProfile(bool createNew, ProfileKind forcedKind);
     void deleteSelectedProfile();
-    void signInOrConnectSelected(const std::vector<std::pair<std::string, std::string>>& extraFields = {});
+    void signInOrConnectSelected(
+        const std::vector<std::pair<std::string, std::string>>& extraFields = {},
+        bool allowHttpFallback = false);
     void refreshConnectionList();
     void launchSelectedGuacConnection();
     void launchDirectVnc(const ServerProfile& profile);
     void reconnectCurrentSession();
     void disconnectToLauncher();
-    bool showMfaPromptDialog(const std::vector<GuacMfaField>& fields, std::vector<std::pair<std::string, std::string>>& outValues);
+    void stopActiveSession();
+    void logoutActiveAuthAsync(bool syncOnExit);
+    void clearStagedRememberParams() noexcept;
+    bool showMfaPromptDialog(
+        const std::vector<GuacMfaField>& fields,
+        std::vector<std::pair<std::string, std::string>>& outValues);
+    bool showRequiredCredentialDialog(
+        const std::vector<std::string>& paramNames,
+        const std::string& errorBanner,
+        std::vector<std::pair<std::string, std::string>>& outValues,
+        bool& outRemember);
+
+    // Live Diagnostics & Session Info modeless dark tool window
+    void openDiagnosticsWindow();
+    void layoutDiagnosticsWindow();
+    void refreshDiagnosticsWindow(bool force = false);
+    void handleDiagnosticsCommand(int id);
 
     // Session UI & input
-    SessionCallbacks makeSessionCallbacks();
+    SessionCallbacks makeSessionCallbacks(uint64_t gen);
+    void resetSessionUiState(const std::string& title, bool unencrypted);
     void updateToolbarLabels();
+    void updateSessionStatsText();
     void toggleFullscreen();
     void sendCtrlAltDel();
     void handleMouseEvent(UINT msg, WPARAM wParam, LPARAM lParam);
@@ -81,10 +114,13 @@ private:
     // Worker thread completion handlers (invoked on UI thread via WM_APP)
     void onAsyncSignInComplete();
     void onAsyncSessionState();
+    void onAsyncRequiredPrompt();
     void onAsyncClipboardRemote();
     void onAsyncDesktopName();
     bool promptTlsTrustFromWorker(const std::string& hostKey, const std::string& sha256Hex, bool isMismatch);
     void handlePendingTlsPromptOnUi();
+
+    static int64_t nowMs() noexcept;
 
     HINSTANCE hInst_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -98,6 +134,7 @@ private:
     HFONT fontTitle_ = nullptr;
     HFONT fontMono_ = nullptr;
     HBRUSH brWindow_ = nullptr;
+    HBRUSH brLog_ = nullptr;
     HBRUSH brCard_ = nullptr;
     HBRUSH brInput_ = nullptr;
     HBRUSH brToolbar_ = nullptr;
@@ -122,12 +159,14 @@ private:
     RECT rcEditorCard_{};
     RECT rcConnsCard_{};
     RECT rcInputBoxes_[5]{}; // Name, Addr, User, Pass, Filter
+    RECT rcUnencryptedPill_{};
 
     // Launcher child controls
     HWND lblBrand_ = nullptr;
     HWND lblBrandSub_ = nullptr;
     HWND lblSidebarEmpty_ = nullptr;
     HWND lblPortable_ = nullptr;
+    HWND btnLauncherLog_ = nullptr;
     HWND listProfiles_ = nullptr;
     HWND btnAddGuac_ = nullptr;
     HWND btnAddVnc_ = nullptr;
@@ -163,9 +202,31 @@ private:
     HWND btnCaptureKeys_ = nullptr;
     HWND btnScale_ = nullptr;
     HWND btnCad_ = nullptr;
+    HWND btnLog_ = nullptr;
     HWND btnFullscreen_ = nullptr;
     HWND lblSessionStats_ = nullptr;
     HWND canvasHwnd_ = nullptr;
+
+    // In-session status / error overlay child window + action buttons
+    HWND overlayHwnd_ = nullptr;
+    HWND btnOverlayRetry_ = nullptr;
+    HWND btnOverlayLog_ = nullptr;
+    HWND btnOverlayCancel_ = nullptr;
+    HWND btnOverlayBack_ = nullptr;
+    float overlaySpinnerAngle_ = 0.0f;
+    bool overlayAnimRunning_ = false;
+
+    // Live Diagnostics & Session Info modeless dark window
+    HWND diagHwnd_ = nullptr;
+    HWND diagEditLog_ = nullptr;
+    HWND diagChkHideHosts_ = nullptr;
+    HWND diagBtnCopy_ = nullptr;
+    HWND diagBtnClear_ = nullptr;
+    RECT rcDiagKpiCard_{};
+    bool diagHideHosts_ = true;
+    size_t diagLastEntryCount_ = 0;
+    int64_t diagLastEntryTs_ = 0;
+    int64_t diagCopiedUntilMs_ = 0;
 
     // Launcher state
     std::string selectedProfileId_;
@@ -174,8 +235,29 @@ private:
     std::vector<GuacConnectionItem> allConnections_;
     std::vector<GuacConnectionItem> filteredConnections_;
 
-    // Active remote session
+    // Active remote session & generation-guarded state machine
     std::unique_ptr<IRemoteSession> session_;
+    uint64_t sessionGen_ = 0;
+    std::atomic<uint64_t> activeSessionGen_{0};
+    SessionState sessionState_ = SessionState::Disconnected;
+    std::string sessionStatusHeading_;
+    std::string sessionStatusDetail_;
+    bool sessionHasFirstFrame_ = false;
+    int64_t sessionConnectStartMs_ = 0;
+    bool sessionIsAuthError_ = false;
+    bool sessionIsTokenExpired_ = false;
+    bool sessionIsRetryable_ = true;
+    bool sessionUnencrypted_ = false;
+    std::string sessionTitle_;
+
+    // Runtime Guacamole `required` prompt guard & staged persistence
+    RequiredAnswerGuard requiredGuard_;
+    bool hasPendingRememberParams_ = false;
+    std::string pendingRememberProfileId_;
+    std::string pendingRememberConnId_;
+    std::map<std::string, std::string> pendingRememberParams_;
+    std::string lastRequiredError_;
+
     ProfileKind lastSessionKind_ = ProfileKind::Guacamole;
     GuacConnectionItem lastGuacConn_;
     ServerProfile lastVncProfile_;
@@ -183,7 +265,8 @@ private:
     std::atomic<bool> framePending_{false};
     std::atomic<bool> shuttingDown_{false};
 
-    // Deadlock-free TLS trust prompt handoff (PostMessageW + CV)
+    // Deadlock-free serialized TLS trust prompt handoff (PostMessageW + CV)
+    std::mutex tlsOrderMu_;
     std::mutex tlsMu_;
     std::condition_variable tlsCv_;
     bool tlsRequestActive_ = false;
@@ -198,17 +281,32 @@ private:
     struct AsyncSignInResult {
         bool ok = false;
         bool needsMoreInput = false;
+        bool allowHttpFallback = false;
+        bool httpFallbackAvailable = false;
+        std::string httpCandidateUrl;
         std::vector<GuacMfaField> expectedFields;
+        std::vector<std::pair<std::string, std::string>> submittedExtraFields;
         GuacAuthSession auth;
         std::vector<GuacConnectionItem> connections;
         std::string error;
         std::string profileId;
     };
+    struct QueuedStateEvent {
+        uint64_t gen = 0;
+        SessionStateEvent ev;
+    };
+    struct QueuedRequiredPrompt {
+        uint64_t gen = 0;
+        std::vector<std::string> paramNames;
+    };
+
     std::mutex asyncMu_;
     AsyncSignInResult pendingSignIn_;
-    SessionState pendingState_ = SessionState::Disconnected;
-    std::string pendingStateMsg_;
+    std::deque<QueuedStateEvent> pendingStateQueue_;
+    std::deque<QueuedRequiredPrompt> pendingRequiredQueue_;
+    uint64_t pendingClipGen_ = 0;
     std::string pendingClipText_;
+    uint64_t pendingDesktopGen_ = 0;
     std::string pendingDesktopName_;
 };
 

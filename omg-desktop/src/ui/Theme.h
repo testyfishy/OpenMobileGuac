@@ -19,6 +19,7 @@ constexpr int kAppIconResourceId = 101;
 
 // Exact OpenMobileGuac flagship dark palette (calibrated above pure black for IPS & OLED clarity)
 constexpr COLORREF kBgWindow = RGB(18, 21, 27);        // #12151B (--omg-bg)
+constexpr COLORREF kBgLog = RGB(14, 17, 22);           // #0E1116 (monospace log surface)
 constexpr COLORREF kBgCard = RGB(26, 31, 40);          // #1A1F28 (--omg-surface)
 constexpr COLORREF kBgToolbar = RGB(22, 26, 34);       // #161A22
 constexpr COLORREF kBgInput = RGB(37, 44, 56);         // #252C38 (--omg-surface-2)
@@ -148,6 +149,34 @@ inline void drawCheckmark(HDC hdc, const RECT& box, COLORREF color, float stroke
         {bx + bw * 0.78f, by + bh * 0.28f},
     };
     g.DrawLines(&pen, pts, 3);
+}
+
+inline void drawSpinnerArc(
+    HDC hdc,
+    float cx,
+    float cy,
+    float radius,
+    float startAngleDeg,
+    float sweepDeg,
+    COLORREF trackColor,
+    COLORREF arcColor,
+    float strokeWidth) noexcept
+{
+    Gdiplus::Graphics g(hdc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+    const float d = radius * 2.0f;
+    const float x = cx - radius;
+    const float y = cy - radius;
+
+    Gdiplus::Pen trackPen(toGdip(trackColor), strokeWidth);
+    g.DrawEllipse(&trackPen, x, y, d, d);
+
+    Gdiplus::Pen arcPen(toGdip(arcColor), strokeWidth);
+    arcPen.SetStartCap(Gdiplus::LineCapRound);
+    arcPen.SetEndCap(Gdiplus::LineCapRound);
+    g.DrawArc(&arcPen, x, y, d, d, startAngleDeg, sweepDeg);
 }
 
 inline HICON loadEmbeddedAppIcon(HINSTANCE hInst, int size) noexcept

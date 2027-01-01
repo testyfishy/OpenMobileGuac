@@ -26,6 +26,7 @@ public:
 
     bool initialize(HWND hwnd, int width, int height);
     void shutdown();
+    void resetSessionState() noexcept;
     void resizeSwapChain(int width, int height);
 
     void setScaleFit(bool fit) noexcept { scaleFit_ = fit; }

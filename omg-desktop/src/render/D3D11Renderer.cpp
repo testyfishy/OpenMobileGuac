@@ -106,12 +106,24 @@ D3D11Renderer::~D3D11Renderer()
     shutdown();
 }
 
-void D3D11Renderer::shutdown()
+void D3D11Renderer::resetSessionState() noexcept
 {
     cursorSrv_.Reset();
     cursorTex_.Reset();
     remoteSrv_.Reset();
     remoteTex_.Reset();
+    uploadedFbRevision_ = 0;
+    uploadedCursorRevision_ = 0;
+    remoteW_ = 0;
+    remoteH_ = 0;
+    cursorTexW_ = 0;
+    cursorTexH_ = 0;
+    viewport_ = {};
+}
+
+void D3D11Renderer::shutdown()
+{
+    resetSessionState();
     constantBuf_.Reset();
     blendAlpha_.Reset();
     samplerLinear_.Reset();
@@ -123,10 +135,6 @@ void D3D11Renderer::shutdown()
     ctx_.Reset();
     device_.Reset();
     d3dReady_ = false;
-    uploadedFbRevision_ = 0;
-    uploadedCursorRevision_ = 0;
-    remoteW_ = 0;
-    remoteH_ = 0;
 }
 
 bool D3D11Renderer::initialize(HWND hwnd, int width, int height)

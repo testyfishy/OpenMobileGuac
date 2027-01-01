@@ -189,6 +189,12 @@ DrawUniforms makeQuad(
     _cursorTex = nil;
     _remoteW = 0;
     _remoteH = 0;
+    _cursorW = 0;
+    _cursorH = 0;
+    _drawX = 0;
+    _drawY = 0;
+    _drawW = 0;
+    _drawH = 0;
     _buttonMask = 0;
     _prevModifiers = 0;
     self.needsDisplay = YES;
