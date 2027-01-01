@@ -2,6 +2,7 @@
 
 #include "core/ConfigStore.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -34,12 +35,19 @@ struct HttpResponse {
 
 using TlsTrustPromptFn = std::function<bool(const std::string& hostKey, const std::string& sha256Hex, bool isMismatch)>;
 
+struct WsCloseInfo {
+    bool closedCleanly = false;
+    uint16_t closeCode = 0;      // e.g., 1000, 1006, 1008, 1011
+    std::string closeReason;     // e.g., "769" (Guacamole numeric status code)
+    std::string errorMessage;    // OS / WinHTTP / NSURLSession error
+};
+
 class IWebSocket {
 public:
     virtual ~IWebSocket() = default;
     virtual bool sendText(std::string_view text) = 0;
     // Blocks until a message/chunk arrives. Returns false on close or error.
-    virtual bool receiveText(std::string& outChunk) = 0;
+    virtual bool receiveText(std::string& outChunk, WsCloseInfo* outClose = nullptr) = 0;
     virtual void close() = 0;
 };
 
@@ -66,7 +74,10 @@ public:
         std::string_view wsUrl,
         std::string_view subprotocol,
         int timeoutMs,
-        std::string& outError);
+        std::string& outError,
+        std::shared_ptr<std::atomic<bool>> cancelFlag = nullptr);
+
+    void cancelPendingWebSockets();
 
 private:
     struct Impl;
