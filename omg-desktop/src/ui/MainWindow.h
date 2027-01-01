@@ -2,7 +2,7 @@
 
 #include "core/ConfigStore.h"
 #include "net/GuacApi.h"
-#include "net/WinHttpClient.h"
+#include "net/HttpClient.h"
 #include "render/D3D11Renderer.h"
 #include "ui/ClipboardBridge.h"
 #include "ui/KeyboardHook.h"
@@ -78,7 +78,7 @@ private:
     HBRUSH brSurface_ = nullptr;
 
     ConfigStore config_;
-    WinHttpClient http_;
+    HttpClient http_;
     D3D11Renderer renderer_;
     KeyboardHook kbHook_;
     ClipboardBridge clipboard_;

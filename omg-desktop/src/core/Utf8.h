@@ -1,6 +1,8 @@
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <array>
 #include <cstdint>
@@ -10,6 +12,7 @@
 
 namespace omg {
 
+#ifdef _WIN32
 inline std::wstring toWide(std::string_view utf8)
 {
     if (utf8.empty()) {
@@ -41,6 +44,7 @@ inline std::string toUtf8(std::wstring_view wide)
         CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), needed, nullptr, nullptr);
     return out;
 }
+#endif
 
 inline std::string trim(std::string_view s)
 {

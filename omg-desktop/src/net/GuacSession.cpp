@@ -32,7 +32,7 @@ constexpr size_t kClipChunkBytes = 4096u;
 
 } // namespace
 
-GuacSession::GuacSession(WinHttpClient& http, SessionCallbacks callbacks)
+GuacSession::GuacSession(HttpClient& http, SessionCallbacks callbacks)
     : http_(http)
     , callbacks_(std::move(callbacks))
 {
@@ -100,9 +100,9 @@ void GuacSession::disconnect()
 
     {
         std::lock_guard<std::mutex> lock(wsMu_);
-        if (ws_.valid()) {
-            WinHttpWebSocketClose(ws_.websocket, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
-            ws_.close();
+        if (ws_) {
+            ws_->close();
+            ws_.reset();
         }
     }
 
@@ -241,19 +241,14 @@ void GuacSession::writerLoop()
 
         if (frame.empty()) continue;
 
-        HINTERNET wsHandle = nullptr;
+        IWebSocket* wsPtr = nullptr;
         {
             std::lock_guard<std::mutex> lock(wsMu_);
-            wsHandle = ws_.websocket;
+            wsPtr = ws_.get();
         }
-        if (!wsHandle) break;
+        if (!wsPtr) break;
 
-        const DWORD err = WinHttpWebSocketSend(
-            wsHandle,
-            WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
-            frame.data(),
-            static_cast<DWORD>(frame.size()));
-        if (err != ERROR_SUCCESS) {
+        if (!wsPtr->sendText(frame)) {
             break;
         }
     }
@@ -261,16 +256,17 @@ void GuacSession::writerLoop()
 
 void GuacSession::readerLoop(std::string wsUrl)
 {
-    auto handles = http_.openWebSocket(wsUrl, "guacamole", 10000);
-    if (!handles.valid()) {
+    std::string openErr;
+    auto sock = http_.openWebSocket(wsUrl, "guacamole", 10000, openErr);
+    if (!sock) {
         running_.store(false);
-        notifyState(SessionState::Error, handles.errorMessage.empty() ? "Connection failed" : handles.errorMessage);
+        notifyState(SessionState::Error, openErr.empty() ? "Connection failed" : openErr);
         return;
     }
 
     {
         std::lock_guard<std::mutex> lock(wsMu_);
-        ws_ = handles;
+        ws_ = std::move(sock);
     }
 
     {
@@ -290,32 +286,21 @@ void GuacSession::readerLoop(std::string wsUrl)
         notifyState(SessionState::Error, "Guacamole protocol error: " + err);
     };
 
-    std::vector<char> rxBuf(65536);
+    std::string chunk;
     while (running_.load()) {
-        HINTERNET wsHandle = nullptr;
+        IWebSocket* wsPtr = nullptr;
         {
             std::lock_guard<std::mutex> lock(wsMu_);
-            wsHandle = ws_.websocket;
+            wsPtr = ws_.get();
         }
-        if (!wsHandle) break;
+        if (!wsPtr) break;
 
-        DWORD bytesRead = 0;
-        WINHTTP_WEB_SOCKET_BUFFER_TYPE bufType = WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE;
-        const DWORD err = WinHttpWebSocketReceive(
-            wsHandle,
-            rxBuf.data(),
-            static_cast<DWORD>(rxBuf.size()),
-            &bytesRead,
-            &bufType);
-        if (err != ERROR_SUCCESS) {
+        if (!wsPtr->receiveText(chunk)) {
             break;
         }
-        if (bufType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
-            break;
-        }
-        if (bytesRead > 0) {
+        if (!chunk.empty()) {
             syncGov_.onInboundActivity(nowMs());
-            parser_.receive(std::string_view(rxBuf.data(), bytesRead));
+            parser_.receive(chunk);
         }
     }
 
@@ -323,7 +308,10 @@ void GuacSession::readerLoop(std::string wsUrl)
     sendCv_.notify_all();
     {
         std::lock_guard<std::mutex> lock(wsMu_);
-        ws_.close();
+        if (ws_) {
+            ws_->close();
+            ws_.reset();
+        }
     }
     if (!expected) {
         notifyState(SessionState::Disconnected, "Disconnected from Guacamole server");
@@ -410,7 +398,7 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
         if (args.size() > 4) {
             const auto bytes = base64Decode(args[4]);
             DecodedImage img;
-            if (decodeImageWithWic(bytes.data(), bytes.size(), img)) {
+            if (decodeEncodedImage(bytes.data(), bytes.size(), img)) {
                 // mask 14 = GUAC_COMP_SRC (overwrite), 12 = GUAC_COMP_OVER
                 fb_.drawImageOnLayer(layer, x, y, img, mask != 14);
             }
@@ -445,7 +433,7 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
         const int stream = parseIntArg(args, 0, -1);
         if (auto it = imgStreams_.find(stream); it != imgStreams_.end()) {
             DecodedImage img;
-            if (decodeImageWithWic(it->second.encoded.data(), it->second.encoded.size(), img)) {
+            if (decodeEncodedImage(it->second.encoded.data(), it->second.encoded.size(), img)) {
                 fb_.drawImageOnLayer(
                     it->second.layer,
                     it->second.x,

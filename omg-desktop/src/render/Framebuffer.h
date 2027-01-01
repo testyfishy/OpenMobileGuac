@@ -1,7 +1,5 @@
 #pragma once
 
-#include <windows.h>
-
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
@@ -25,8 +23,9 @@ struct DecodedImage {
     std::vector<uint8_t> bgra; // Premultiplied 32-bit BGRA (4 bytes per pixel)
 };
 
-// Decodes PNG, JPEG, WebP, BMP, or GIF bytes into premultiplied BGRA32 using Windows Imaging Component (WIC).
-bool decodeImageWithWic(const uint8_t* bytes, size_t len, DecodedImage& out);
+// Decodes PNG, JPEG, WebP, BMP, or GIF bytes into premultiplied BGRA32 using the OS native codec
+// (Windows Imaging Component on Windows; Apple ImageIO on macOS).
+bool decodeEncodedImage(const uint8_t* bytes, size_t len, DecodedImage& out);
 
 class Framebuffer {
 public:
@@ -51,9 +50,7 @@ public:
     void fillRectOnLayer(int layerIdx, int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255);
     void copyRect(int srcLayer, int sx, int sy, int w, int h, int dstLayer, int dx, int dy, bool alphaBlend = false);
 
-    // Guacamole cursor instruction: copies a region from srcLayer into the hardware cursor image.
     void setCursorFromLayer(int hotspotX, int hotspotY, int srcLayer, int sx, int sy, int w, int h);
-    // Direct VNC RichCursor: RGBA pixels (premultiplied or straight alpha)
     void setCursorRgba(int hotspotX, int hotspotY, int w, int h, const uint8_t* rgba);
     void setCursorPosition(int x, int y);
 
@@ -61,8 +58,6 @@ public:
     int height() const noexcept;
     uint64_t revision() const noexcept;
 
-    // Thread-safe snapshot/upload helper: executes fn(width, height, strideBytes, bgraPtr, dirtyRect, fullUpload)
-    // under lock and clears the pending dirty rectangle.
     template <typename Fn>
     bool consumeForUpload(uint64_t& lastRevision, Fn&& fn)
     {
@@ -84,7 +79,6 @@ public:
         return true;
     }
 
-    // Copies the full layer-0 framebuffer for GDI fallback rendering.
     bool copyPrimaryBgra(int& outW, int& outH, std::vector<uint8_t>& outBgra) const;
     CursorState cursorSnapshot() const;
 

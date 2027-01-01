@@ -172,7 +172,7 @@ std::string buildGuacWebSocketUrl(
     return url;
 }
 
-std::string resolveGuacServerUrl(WinHttpClient& http, std::string_view userInput, std::string& outError)
+std::string resolveGuacServerUrl(HttpClient& http, std::string_view userInput, std::string& outError)
 {
     const auto candidates = guacProbeCandidates(userInput);
     if (candidates.empty()) {
@@ -203,7 +203,7 @@ std::string resolveGuacServerUrl(WinHttpClient& http, std::string_view userInput
 }
 
 GuacLoginResult guacLogin(
-    WinHttpClient& http,
+    HttpClient& http,
     std::string_view baseUrl,
     const std::vector<std::pair<std::string, std::string>>& formFields)
 {
@@ -271,7 +271,7 @@ GuacLoginResult guacLogin(
     return out;
 }
 
-GuacConnectionsResult guacFetchConnections(WinHttpClient& http, const GuacAuthSession& session)
+GuacConnectionsResult guacFetchConnections(HttpClient& http, const GuacAuthSession& session)
 {
     GuacConnectionsResult out;
     for (const std::string& ds : session.availableDataSources) {

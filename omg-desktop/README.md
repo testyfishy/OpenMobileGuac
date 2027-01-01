@@ -1,41 +1,51 @@
-# OpenMobileGuac Desktop (Windows ARM64 & x64)
+# OpenMobileGuac Desktop (Windows ARM64 / x64 / x86 & macOS Universal)
 
-An ultra-lightweight, zero-install, single-file C++20 native Windows remote desktop client for **Apache Guacamole** and **Direct VNC (RFB 3.8)** — built specifically for fast laptop-to-workstation sessions (such as remoting from a Windows on ARM Surface into a home workstation).
+An ultra-lightweight, zero-install, portable C++20 native desktop remote client for **Apache Guacamole** and **Direct VNC (RFB 3.8)** — built for fast, crisp laptop-to-workstation sessions on **every Windows architecture (ARM64, x64, x86)** and **macOS Universal (Apple Silicon + Intel)**.
 
-## Why a Native Portable `.exe`?
+## Why a Native Portable Desktop Client?
 
-- **Zero install, zero dependencies:** Single ~500 KB–1 MB standalone `.exe` compiled with static CRT (`/MT`) using only inbox Windows 10/11 APIs (`Direct3D 11`, `WIC`, `WinHTTP`, `WinSock2`, `DPAPI`). No Qt, no Electron, no Chromium, no VC++ redistributable.
-- **Native Windows on ARM64 + x64:** Built in parallel for both **ARM64** (Surface Pro / Surface Laptop Snapdragon) and **x64** (Intel/AMD).
-- **Razor-sharp text on HiDPI 3:2 displays:** Direct3D 11 flip-model renderer with partial dirty-rect GPU texture uploads and an embedded **AMD FidelityFX CAS (Contrast-Adaptive Sharpening)** pixel shader (`Off` / `Crisp` / `Max`).
-- **True keyboard capture:** Optional `WH_KEYBOARD_LL` **Keys: Captured** mode forwards `Alt+Tab`, `Win`, `Ctrl+W`, `Ctrl+T`, and `PrtSc` directly to your remote PC instead of the local OS/browser (`Ctrl+Alt+Pause` or `Ctrl+Alt+ScrollLock` escapes anytime).
-- **Both protocols in one binary:**
-  - **Apache Guacamole:** Auto-discovers `/guacamole/`, authenticates via `/api/tokens`, lists your connection tree, streams over WinHTTP WebSocket with priority input queues, mouse coalescing, and `SyncGovernor` latency pacing.
-  - **Direct VNC (RFB 3.8):** Native `TCP_NODELAY` engine supporting None & VNCAuth DES, Tight (Fill, WIC hardware JPEG, Copy/Palette/Gradient + 4 zlib streams), ZRLE, CopyRect, Raw, RichCursor, ContinuousUpdates, Fence RTT probing, ExtendedClipboard, and **Lossless Text Settle**.
-- **Portable encrypted config:** Saves profiles, preferences, and SHA-256 TLS certificate pins in `omg-desktop.json` right next to the `.exe` with passwords encrypted via **Windows DPAPI** (automatically falls back to `%LOCALAPPDATA%\OpenMobileGuac` if run from a read-only folder).
+- **Zero install, zero external dependencies:**
+  - **Windows (`ARM64` / `x64` / `x86`):** Single standalone `.exe` compiled with static CRT (`/MT`) using only inbox Windows 10/11 APIs (`Direct3D 11`, `WIC`, `WinHTTP`, `WinSock2`, `DPAPI`). No Qt, no Electron, no Chromium, no VC++ redistributable.
+  - **macOS (`Universal arm64 + x86_64`):** Single portable `OMG-Desktop.app` using only Apple system frameworks (`Cocoa`, `Metal`, `MetalKit`, `ImageIO`, `NSURLSession`, `Security`). Runs natively on both Apple Silicon (M-series) and Intel Macs.
+- **Razor-sharp text on HiDPI & Retina displays:** Direct3D 11 (Windows) and Metal (macOS) GPU renderers with partial dirty-rect texture uploads and an embedded **AMD FidelityFX CAS (Contrast-Adaptive Sharpening)** pixel shader (`Off` / `Crisp` / `Max`).
+- **True keyboard control:**
+  - **Windows:** Optional `WH_KEYBOARD_LL` **Keys: Captured** mode forwards `Alt+Tab`, `Win`, `Ctrl+W`, `Ctrl+T`, and `PrtSc` directly to your remote PC (`Ctrl+Alt+Pause` or `Ctrl+Alt+ScrollLock` releases anytime).
+  - **macOS:** Built-in **`Cmd→Ctrl`** toggle maps macOS Command shortcuts naturally to Windows/Linux remote hosts.
+- **Both protocols in one tiny binary:**
+  - **Apache Guacamole:** Auto-discovers `/guacamole/`, authenticates via `/api/tokens`, lists your connection tree, streams over WebSocket with priority input queues, mouse coalescing, and `SyncGovernor` pacing.
+  - **Direct VNC (RFB 3.8):** Native `TCP_NODELAY` engine supporting None & VNCAuth DES, Tight (Fill, hardware WIC/ImageIO JPEG, Copy/Palette/Gradient + 4 zlib streams), ZRLE, CopyRect, Raw, RichCursor, ContinuousUpdates, Fence RTT probing, ExtendedClipboard, and **Lossless Text Settle**.
+- **Portable encrypted config:** Saves profiles, preferences, and SHA-256 TLS certificate pins in `omg-desktop.json` right next to the `.exe` or `.app` (with passwords encrypted via **Windows DPAPI** or **macOS Keychain/AES-256**), automatically falling back to `%LOCALAPPDATA%\OpenMobileGuac` or `~/Library/Application Support/OpenMobileGuac` if run from a read-only folder.
 
-## Quick Start
+## Downloads
 
-1. Download **`OMG-Desktop-win-arm64.exe`** (Windows on ARM / Surface) or **`OMG-Desktop-win-x64.exe`** (Intel/AMD) from the [GitHub Releases](https://github.com/testyfishy/OpenMobileGuac/releases) page.
-2. Put it in any folder (e.g. `Desktop` or `Documents\OMG`) and double-click — no installation required.
-3. Click **`+ Guacamole`** (enter your server URL, username, password → **Sign In**, then double-click your PC) or **`+ Direct VNC`** (enter `host:5900` → **Connect VNC**).
+Grab the portable binary for your machine from [GitHub Releases](https://github.com/testyfishy/OpenMobileGuac/releases/latest):
 
-## Session Controls
+| Platform | File | Notes |
+| --- | --- | --- |
+| **Windows on ARM64** (Surface / Snapdragon) | `OMG-Desktop-*-win-arm64.exe` | Native ARM64 single `.exe` — fastest & best battery on Surface ARM |
+| **Windows x64** (Intel / AMD 64-bit) | `OMG-Desktop-*-win-x64.exe` | Native 64-bit single `.exe` |
+| **Windows x86** (Universal 32-bit Windows) | `OMG-Desktop-*-win-x86.exe` | Runs everywhere (x86, x64, and ARM64) |
+| **macOS Universal** (Apple Silicon + Intel) | `OMG-Desktop-*-macos-universal.zip` | Unzip and double-click `OMG-Desktop.app` (macOS 13+) |
 
-- **Mode: Speed / Quality:** One-click switch between low-latency streaming and maximum fidelity.
-- **CAS: Crisp / Max / Off:** Cycles GPU Contrast-Adaptive Sharpening for text clarity.
-- **Keys: Normal / Captured:** Toggles OS shortcut capture (`Alt+Tab`, `Win`, etc.). Press **`Ctrl+Alt+Pause`** to release anytime.
-- **Scale: Fit / 1:1:** Switches aspect-preserving fit vs. native 1:1 pixels.
-- **F11:** Fullscreen mode (press **`F11`** or **`Ctrl+Alt+Shift`** to restore the toolbar).
+> **macOS first-launch tip:** Since the portable `.app` is ad-hoc signed without an Apple Developer ID notarization ticket, if Gatekeeper warns on first open, right-click `OMG-Desktop.app` → **Open** (or run `xattr -dr com.apple.quarantine OMG-Desktop.app`).
 
-## Building Locally (Visual Studio 2022 + CMake)
+## Building Locally
 
 ```powershell
-# Native x64 + unit tests
-cmake -S omg-desktop -B omg-desktop/build-x64 -G "Visual Studio 17 2022" -A x64
+# Windows (auto-detects Visual Studio 2022 / 2026)
+cmake -S omg-desktop -B omg-desktop/build-x64 -A x64
 cmake --build omg-desktop/build-x64 --config Release --parallel
 ctest --test-dir omg-desktop/build-x64 -C Release --output-on-failure
 
-# Native Windows on ARM64 (cross-compiled from x64 or native on ARM64)
-cmake -S omg-desktop -B omg-desktop/build-arm64 -G "Visual Studio 17 2022" -A ARM64 -DOMG_DESKTOP_BUILD_TESTS=OFF
+# Windows ARM64 or Win32 (x86)
+cmake -S omg-desktop -B omg-desktop/build-arm64 -A ARM64 -DOMG_DESKTOP_BUILD_TESTS=OFF
 cmake --build omg-desktop/build-arm64 --config Release --parallel
+```
+
+```bash
+# macOS Universal (Apple Silicon + Intel)
+cmake -S omg-desktop -B omg-desktop/build-macos -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+cmake --build omg-desktop/build-macos --parallel
+ctest --test-dir omg-desktop/build-macos --output-on-failure
 ```

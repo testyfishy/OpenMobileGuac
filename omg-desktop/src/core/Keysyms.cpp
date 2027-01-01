@@ -20,6 +20,7 @@ uint32_t unicodeToKeysym(uint32_t cp) noexcept
     return 0x01000000u | cp;
 }
 
+#ifdef _WIN32
 uint32_t winVkToKeysym(UINT vk, UINT scanCode, bool extended, bool shiftDown, bool capsLock) noexcept
 {
     if (vk >= VK_F1 && vk <= VK_F24) {
@@ -74,18 +75,16 @@ uint32_t winVkToKeysym(UINT vk, UINT scanCode, bool extended, bool shiftDown, bo
         return keysym::Kp0 + (vk - VK_NUMPAD0);
     }
 
-    // Letters A-Z: respect Shift XOR CapsLock even when Ctrl/Alt is held (so Ctrl+C sends 'c' / 'C')
     if (vk >= 'A' && vk <= 'Z') {
         const bool upper = shiftDown ^ capsLock;
         return upper ? static_cast<uint32_t>(vk) : static_cast<uint32_t>(vk - 'A' + 'a');
     }
 
-    // Digits & punctuation via ToUnicode with Ctrl/Alt masked out so shortcuts map cleanly
     BYTE kbState[256]{};
     if (shiftDown) kbState[VK_SHIFT] = 0x80;
     if (capsLock) kbState[VK_CAPITAL] = 0x01;
     wchar_t out[4]{};
-    const int n = ToUnicode(vk, scanCode, kbState, out, 4, 0x4 /* keep dead-key state */);
+    const int n = ToUnicode(vk, scanCode, kbState, out, 4, 0x4);
     if (n == 1 && out[0] >= 0x20) {
         return unicodeToKeysym(static_cast<uint32_t>(out[0]));
     }
@@ -97,6 +96,57 @@ uint32_t winVkToKeysym(UINT vk, UINT scanCode, bool extended, bool shiftDown, bo
 
     if (vk >= '0' && vk <= '9') {
         return static_cast<uint32_t>(vk);
+    }
+    return 0;
+}
+#endif
+
+uint32_t macKeyCodeToKeysym(uint16_t keyCode, uint32_t unicodeChar, bool swapCmdCtrl) noexcept
+{
+    // macOS Carbon virtual keycodes (HIToolbox/Events.h)
+    switch (keyCode) {
+    case 0x24: return keysym::Return;
+    case 0x4C: return keysym::KpEnter;
+    case 0x30: return keysym::Tab;
+    case 0x31: return 0x20u;
+    case 0x33: return keysym::BackSpace;
+    case 0x35: return keysym::Escape;
+    case 0x75: return keysym::Delete;
+    case 0x72: return keysym::Insert;
+    case 0x73: return keysym::Home;
+    case 0x77: return keysym::End;
+    case 0x74: return keysym::PageUp;
+    case 0x79: return keysym::PageDown;
+    case 0x7B: return keysym::Left;
+    case 0x7C: return keysym::Right;
+    case 0x7D: return keysym::Down;
+    case 0x7E: return keysym::Up;
+    case 0x38: return keysym::ShiftL;
+    case 0x3C: return keysym::ShiftR;
+    case 0x3A: return keysym::AltL;
+    case 0x3D: return keysym::AltR;
+    case 0x39: return keysym::CapsLock;
+    case 0x37: return swapCmdCtrl ? keysym::ControlL : keysym::SuperL; // Command Left
+    case 0x36: return swapCmdCtrl ? keysym::ControlR : keysym::SuperR; // Command Right
+    case 0x3B: return swapCmdCtrl ? keysym::SuperL : keysym::ControlL; // Control Left
+    case 0x3E: return swapCmdCtrl ? keysym::SuperR : keysym::ControlR; // Control Right
+    case 0x7A: return keysym::F1;
+    case 0x78: return keysym::F1 + 1;
+    case 0x63: return keysym::F1 + 2;
+    case 0x76: return keysym::F1 + 3;
+    case 0x60: return keysym::F1 + 4;
+    case 0x61: return keysym::F1 + 5;
+    case 0x62: return keysym::F1 + 6;
+    case 0x64: return keysym::F1 + 7;
+    case 0x65: return keysym::F1 + 8;
+    case 0x6D: return keysym::F1 + 9;
+    case 0x67: return keysym::F1 + 10;
+    case 0x6F: return keysym::F1 + 11;
+    default: break;
+    }
+
+    if (unicodeChar != 0) {
+        return unicodeToKeysym(unicodeChar);
     }
     return 0;
 }

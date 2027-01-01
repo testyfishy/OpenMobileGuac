@@ -2,13 +2,11 @@
 
 #include "core/ConfigStore.h"
 
-#include <windows.h>
-#include <winhttp.h>
-
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace omg {
 
@@ -34,17 +32,24 @@ struct HttpResponse {
     bool tlsMismatch = false;
 };
 
-// Callback invoked on untrusted/self-signed TLS certificates.
-// Returns true to trust & pin this SHA-256 fingerprint, false to reject.
 using TlsTrustPromptFn = std::function<bool(const std::string& hostKey, const std::string& sha256Hex, bool isMismatch)>;
 
-class WinHttpClient {
+class IWebSocket {
 public:
-    WinHttpClient();
-    ~WinHttpClient();
+    virtual ~IWebSocket() = default;
+    virtual bool sendText(std::string_view text) = 0;
+    // Blocks until a message/chunk arrives. Returns false on close or error.
+    virtual bool receiveText(std::string& outChunk) = 0;
+    virtual void close() = 0;
+};
 
-    WinHttpClient(const WinHttpClient&) = delete;
-    WinHttpClient& operator=(const WinHttpClient&) = delete;
+class HttpClient {
+public:
+    HttpClient();
+    ~HttpClient();
+
+    HttpClient(const HttpClient&) = delete;
+    HttpClient& operator=(const HttpClient&) = delete;
 
     void setConfigStore(ConfigStore* store) noexcept { store_ = store; }
     void setTlsTrustPrompt(TlsTrustPromptFn fn) { trustPrompt_ = std::move(fn); }
@@ -57,31 +62,15 @@ public:
         std::string_view guacToken = "",
         int timeoutMs = 8000);
 
-    // Opens a WinHTTP WebSocket upgraded with Sec-WebSocket-Protocol: guacamole.
-    // Returns valid HINTERNET handles on success (caller owns wsHandle, connHandle via struct).
-    struct WebSocketHandles {
-        HINTERNET connection = nullptr;
-        HINTERNET websocket = nullptr;
-        std::string errorMessage;
-        bool tlsUntrusted = false;
-
-        bool valid() const noexcept { return websocket != nullptr; }
-        void close() noexcept;
-    };
-
-    WebSocketHandles openWebSocket(
+    std::unique_ptr<IWebSocket> openWebSocket(
         std::string_view wsUrl,
-        std::string_view subprotocol = "guacamole",
-        int timeoutMs = 10000);
+        std::string_view subprotocol,
+        int timeoutMs,
+        std::string& outError);
 
 private:
-    bool verifyOrPromptPinnedCert(
-        HINTERNET reqHandle,
-        const std::string& hostKey,
-        std::string& outFingerprint,
-        bool& outMismatch);
-
-    HINTERNET session_ = nullptr;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
     ConfigStore* store_ = nullptr;
     TlsTrustPromptFn trustPrompt_;
 };

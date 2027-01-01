@@ -1,6 +1,8 @@
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <cstdint>
 
@@ -46,6 +48,11 @@ constexpr uint32_t Delete = 0xFFFF;
 } // namespace keysym
 
 uint32_t unicodeToKeysym(uint32_t cp) noexcept;
+
+#ifdef _WIN32
 uint32_t winVkToKeysym(UINT vk, UINT scanCode, bool extended, bool shiftDown, bool capsLock) noexcept;
+#endif
+
+uint32_t macKeyCodeToKeysym(uint16_t keyCode, uint32_t unicodeChar, bool swapCmdCtrl) noexcept;
 
 } // namespace omg

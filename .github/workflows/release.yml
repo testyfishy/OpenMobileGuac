@@ -202,16 +202,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: x64
-            label: x64
-            pe_machine: "8664"
-            run_tests: true
-            suffix: win-x64
           - arch: ARM64
             label: ARM64
             pe_machine: "AA64"
             run_tests: false
             suffix: win-arm64
+          - arch: x64
+            label: x64
+            pe_machine: "8664"
+            run_tests: true
+            suffix: win-x64
+          - arch: Win32
+            label: x86
+            pe_machine: "014C"
+            run_tests: true
+            suffix: win-x86
     steps:
       - name: Resolve release version
         shell: pwsh
@@ -228,36 +233,16 @@ jobs:
           ref: ${{ env.TAG }}
           persist-credentials: false
 
-      - name: Ensure ARM64 MSVC build tools (if needed)
-        if: matrix.arch == 'ARM64'
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -property installationPath
-          $arm64Bin = Get-ChildItem "$vsPath\VC\Tools\MSVC" -Recurse -Filter cl.exe -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match 'Hostx64\\arm64' } | Select-Object -First 1
-          if (-not $arm64Bin) {
-            $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
-            $p = Start-Process -FilePath $installer -ArgumentList @(
-              "modify", "--installPath", "`"$vsPath`"",
-              "--add", "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
-              "--quiet", "--norestart"
-            ) -Wait -PassThru
-            if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
-              throw "vs_installer failed with exit code $($p.ExitCode)"
-            }
-          }
-
       - name: Configure & Build OMG-Desktop (${{ matrix.label }})
         shell: pwsh
         run: |
           $testsFlag = if ("${{ matrix.run_tests }}" -eq "true") { "ON" } else { "OFF" }
           cmake -S omg-desktop -B "omg-desktop/build-${{ matrix.arch }}" `
-            -G "Visual Studio 17 2022" -A "${{ matrix.arch }}" `
+            -A "${{ matrix.arch }}" `
             "-DOMG_DESKTOP_BUILD_TESTS=$testsFlag"
           cmake --build "omg-desktop/build-${{ matrix.arch }}" --config Release --parallel
 
-      - name: Run C++20 unit tests (x64)
+      - name: Run C++20 unit tests (${{ matrix.label }})
         if: matrix.run_tests
         shell: pwsh
         run: |
@@ -286,9 +271,63 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  build-macos-desktop:
+    name: Build macOS Desktop (Universal ARM64 + x86_64)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      TARGET_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - name: Resolve release version
+        run: |
+          set -euo pipefail
+          if [[ ! "$TARGET_TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::Invalid release tag: $TARGET_TAG"
+            exit 1
+          fi
+          echo "TAG=$TARGET_TAG" >> "$GITHUB_ENV"
+          echo "VERSION=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Configure, Build & Test Universal macOS App
+        run: |
+          set -euo pipefail
+          cmake -S omg-desktop -B omg-desktop/build-macos \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DOMG_DESKTOP_BUILD_TESTS=ON
+          cmake --build omg-desktop/build-macos --parallel
+          ctest --test-dir omg-desktop/build-macos --output-on-failure
+
+          app="omg-desktop/build-macos/OMG-Desktop.app"
+          bin="$app/Contents/MacOS/OMG-Desktop"
+          lipo_out="$(lipo -info "$bin")"
+          echo "$lipo_out"
+          echo "$lipo_out" | grep -q "arm64"
+          echo "$lipo_out" | grep -q "x86_64"
+          codesign --force --deep --sign - "$app"
+
+          mkdir -p "$RUNNER_TEMP/mac-release"
+          ditto -c -k --sequesterRsrc --keepParent "$app" \
+            "$RUNNER_TEMP/mac-release/OMG-Desktop-${VERSION}-macos-universal.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-macos-universal
+          path: ${{ runner.temp }}/mac-release
+          if-no-files-found: error
+          retention-days: 30
+
   publish:
     name: Publish GitHub Release
-    needs: [build, build-windows-desktop]
+    needs: [build, build-windows-desktop, build-macos-desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -309,13 +348,22 @@ jobs:
           name: release-windows-win-x64
           path: ${{ runner.temp }}/release
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-windows-win-x86
+          path: ${{ runner.temp }}/release
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-macos-universal
+          path: ${{ runner.temp }}/release
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # Parse meta.env safely without executing arbitrary shell code
           TAG="$(grep '^TAG=' "$RUNNER_TEMP/release/meta.env" | head -n 1 | cut -d= -f2-)"
           VERSION="$(grep '^VERSION=' "$RUNNER_TEMP/release/meta.env" | head -n 1 | cut -d= -f2-)"
           IS_PRERELEASE="$(grep '^IS_PRERELEASE=' "$RUNNER_TEMP/release/meta.env" | head -n 1 | cut -d= -f2-)"
@@ -332,25 +380,40 @@ jobs:
           apk="$RUNNER_TEMP/release/OpenMobileGuac-${VERSION}.apk"
           win_arm64="$RUNNER_TEMP/release/OMG-Desktop-${VERSION}-win-arm64.exe"
           win_x64="$RUNNER_TEMP/release/OMG-Desktop-${VERSION}-win-x64.exe"
+          win_x86="$RUNNER_TEMP/release/OMG-Desktop-${VERSION}-win-x86.exe"
+          mac_uni="$RUNNER_TEMP/release/OMG-Desktop-${VERSION}-macos-universal.zip"
           sums="$RUNNER_TEMP/release/SHA256SUMS.txt"
           notes="$RUNNER_TEMP/release/release-notes.md"
           test -f "$apk"
           test -f "$win_arm64"
           test -f "$win_x64"
+          test -f "$win_x86"
+          test -f "$mac_uni"
           test -f "$notes"
 
-          (cd "$RUNNER_TEMP/release" && sha256sum "OpenMobileGuac-${VERSION}.apk" "OMG-Desktop-${VERSION}-win-arm64.exe" "OMG-Desktop-${VERSION}-win-x64.exe" > SHA256SUMS.txt)
+          (cd "$RUNNER_TEMP/release" && sha256sum \
+            "OpenMobileGuac-${VERSION}.apk" \
+            "OMG-Desktop-${VERSION}-win-arm64.exe" \
+            "OMG-Desktop-${VERSION}-win-x64.exe" \
+            "OMG-Desktop-${VERSION}-win-x86.exe" \
+            "OMG-Desktop-${VERSION}-macos-universal.zip" > SHA256SUMS.txt)
           ARM64_SHA="$(awk -v f="OMG-Desktop-${VERSION}-win-arm64.exe" '$2==f {print $1}' "$sums")"
           X64_SHA="$(awk -v f="OMG-Desktop-${VERSION}-win-x64.exe" '$2==f {print $1}' "$sums")"
+          X86_SHA="$(awk -v f="OMG-Desktop-${VERSION}-win-x86.exe" '$2==f {print $1}' "$sums")"
+          MAC_SHA="$(awk -v f="OMG-Desktop-${VERSION}-macos-universal.zip" '$2==f {print $1}' "$sums")"
 
           cat >> "$notes" <<EOF
 
-## Windows Portable Desktop Client (Zero-Install C++20)
+## Portable Desktop Clients (Zero-Install C++20)
 
-- **Windows on ARM64 (Surface / Snapdragon):** download \`OMG-Desktop-${VERSION}-win-arm64.exe\` below (single portable \`.exe\`, zero dependencies)
+- **Windows on ARM64 (Surface / Snapdragon):** \`OMG-Desktop-${VERSION}-win-arm64.exe\` (single portable \`.exe\`, zero dependencies)
   - SHA-256: \`${ARM64_SHA}\`
-- **Windows x64 (Intel / AMD):** download \`OMG-Desktop-${VERSION}-win-x64.exe\` below (single portable \`.exe\`, zero dependencies)
+- **Windows x64 (Intel / AMD 64-bit):** \`OMG-Desktop-${VERSION}-win-x64.exe\` (single portable \`.exe\`, zero dependencies)
   - SHA-256: \`${X64_SHA}\`
+- **Windows x86 (32-bit universal Windows):** \`OMG-Desktop-${VERSION}-win-x86.exe\` (single portable \`.exe\`, runs on x86/x64/ARM64)
+  - SHA-256: \`${X86_SHA}\`
+- **macOS Universal (Apple Silicon + Intel):** \`OMG-Desktop-${VERSION}-macos-universal.zip\` (unzip and run \`OMG-Desktop.app\`, Metal CAS + Cocoa)
+  - SHA-256: \`${MAC_SHA}\`
 EOF
 
           title="Open Mobile Guac ${VERSION}"
@@ -362,11 +425,11 @@ EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "$title" --notes-file "$notes" "${flags[@]}"
-            gh release upload "$TAG" "$apk" "$win_arm64" "$win_x64" "$sums" --clobber
+            gh release upload "$TAG" "$apk" "$win_arm64" "$win_x64" "$win_x86" "$mac_uni" "$sums" --clobber
           else
             if [[ "$IS_PRERELEASE" == "true" ]]; then
-              gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes" --prerelease "$apk" "$win_arm64" "$win_x64" "$sums"
+              gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes" --prerelease "$apk" "$win_arm64" "$win_x64" "$win_x86" "$mac_uni" "$sums"
             else
-              gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes" --latest "$apk" "$win_arm64" "$win_x64" "$sums"
+              gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes" --latest "$apk" "$win_arm64" "$win_x64" "$win_x86" "$mac_uni" "$sums"
             fi
           fi

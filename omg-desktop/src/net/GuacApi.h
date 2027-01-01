@@ -1,6 +1,6 @@
 #pragma once
 
-#include "net/WinHttpClient.h"
+#include "net/HttpClient.h"
 
 #include <string>
 #include <string_view>
@@ -62,15 +62,15 @@ std::string buildGuacWebSocketUrl(
     bool speedMode);
 
 // Resolves a working Guacamole server base URL by probing /api/languages.
-std::string resolveGuacServerUrl(WinHttpClient& http, std::string_view userInput, std::string& outError);
+std::string resolveGuacServerUrl(HttpClient& http, std::string_view userInput, std::string& outError);
 
 // Authenticates against POST /api/tokens (supports username/password and extra MFA/TOTP fields).
 GuacLoginResult guacLogin(
-    WinHttpClient& http,
+    HttpClient& http,
     std::string_view baseUrl,
     const std::vector<std::pair<std::string, std::string>>& formFields);
 
 // Fetches flattened connections from all available data sources.
-GuacConnectionsResult guacFetchConnections(WinHttpClient& http, const GuacAuthSession& session);
+GuacConnectionsResult guacFetchConnections(HttpClient& http, const GuacAuthSession& session);
 
 } // namespace omg

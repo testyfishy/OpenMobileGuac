@@ -89,10 +89,10 @@ void testCryptoSha256DpapiAndVncDes()
         std::string("BA:78:16:BF:8F:01:CF:EA:41:41:40:DE:5D:AE:22:23:"
                     "B0:03:61:A3:96:17:7A:9C:B4:10:FF:61:F2:00:15:AD"));
 
-    // DPAPI round-trip
-    auto enc = omg::dpapiEncryptToBase64("super-secret-password!");
+    // OS-protected secret round-trip (DPAPI on Windows, Keychain/AES on macOS)
+    auto enc = omg::protectSecretToBase64("super-secret-password!");
     EXPECT_TRUE(enc.has_value() && !enc->empty());
-    auto dec = omg::dpapiDecryptFromBase64(*enc);
+    auto dec = omg::unprotectSecretFromBase64(*enc);
     EXPECT_TRUE(dec.has_value());
     EXPECT_EQ(*dec, std::string("super-secret-password!"));
 
@@ -170,10 +170,15 @@ void testKeysymsAndSyncGovernor()
 {
     EXPECT_EQ(omg::unicodeToKeysym('A'), 0x41u);
     EXPECT_EQ(omg::unicodeToKeysym(0x20AC), 0x010020ACu); // Euro sign
+#ifdef _WIN32
     EXPECT_EQ(omg::winVkToKeysym(VK_RETURN, 0, false, false, false), omg::keysym::Return);
     EXPECT_EQ(omg::winVkToKeysym(VK_F11, 0, false, false, false), omg::keysym::F1 + 10);
     EXPECT_EQ(omg::winVkToKeysym('C', 0, false, false, false), static_cast<uint32_t>('c'));
     EXPECT_EQ(omg::winVkToKeysym('C', 0, false, true, false), static_cast<uint32_t>('C'));
+#endif
+    EXPECT_EQ(omg::macKeyCodeToKeysym(0x24, 0, true), omg::keysym::Return);
+    EXPECT_EQ(omg::macKeyCodeToKeysym(0x37, 0, true), omg::keysym::ControlL);
+    EXPECT_EQ(omg::macKeyCodeToKeysym(0x37, 0, false), omg::keysym::SuperL);
 
     omg::SyncGovernor gov;
     gov.onRttSample(12.0);

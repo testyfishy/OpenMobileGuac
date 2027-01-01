@@ -4,12 +4,20 @@
 #include "render/Framebuffer.h"
 #include "ui/RemoteSession.h"
 
+#ifdef _WIN32
 #include <winsock2.h>
+using NativeSocket = SOCKET;
+constexpr NativeSocket kInvalidSocket = INVALID_SOCKET;
+#else
+using NativeSocket = int;
+constexpr NativeSocket kInvalidSocket = -1;
+#endif
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -137,7 +145,7 @@ private:
     std::atomic<bool> speedMode_{true};
 
     mutable std::mutex sockMu_;
-    SOCKET sock_ = INVALID_SOCKET;
+    NativeSocket sock_ = kInvalidSocket;
     std::unique_ptr<RfbDecoder> decoder_;
     std::thread ioThread_;
 

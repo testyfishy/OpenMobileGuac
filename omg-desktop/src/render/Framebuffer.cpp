@@ -1,14 +1,9 @@
 #include "render/Framebuffer.h"
 
-#include <wincodec.h>
-#include <wrl/client.h>
-
 #include <algorithm>
 #include <cstring>
 
 namespace omg {
-
-using Microsoft::WRL::ComPtr;
 
 void DirtyRect::unite(int rx, int ry, int rw, int rh) noexcept
 {
@@ -28,89 +23,6 @@ void DirtyRect::unite(int rx, int ry, int rw, int rh) noexcept
     y = y1;
     w = x2 - x1;
     h = y2 - y1;
-}
-
-bool decodeImageWithWic(const uint8_t* bytes, size_t len, DecodedImage& out)
-{
-    if (!bytes || len == 0 || len > 64u * 1024u * 1024u) {
-        return false;
-    }
-
-    // Ensure COM is initialized on worker threads (harmless if already initialized on this thread).
-    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool uninitCom = (comHr == S_OK);
-    struct ComGuard {
-        bool active;
-        ~ComGuard()
-        {
-            if (active) CoUninitialize();
-        }
-    } guard{uninitCom};
-
-    thread_local ComPtr<IWICImagingFactory> factory;
-    if (!factory) {
-        if (FAILED(CoCreateInstance(
-                CLSID_WICImagingFactory2,
-                nullptr,
-                CLSCTX_INPROC_SERVER,
-                IID_PPV_ARGS(&factory)))) {
-            if (FAILED(CoCreateInstance(
-                    CLSID_WICImagingFactory,
-                    nullptr,
-                    CLSCTX_INPROC_SERVER,
-                    IID_PPV_ARGS(&factory)))) {
-                return false;
-            }
-        }
-    }
-
-    ComPtr<IWICStream> stream;
-    if (FAILED(factory->CreateStream(&stream))) return false;
-    if (FAILED(stream->InitializeFromMemory(
-            const_cast<BYTE*>(bytes), static_cast<DWORD>(len)))) {
-        return false;
-    }
-
-    ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(factory->CreateDecoderFromStream(
-            stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder))) {
-        return false;
-    }
-
-    ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(0, &frame))) return false;
-
-    UINT w = 0, h = 0;
-    if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0 || w > 16384 || h > 16384) {
-        return false;
-    }
-
-    ComPtr<IWICFormatConverter> converter;
-    if (FAILED(factory->CreateFormatConverter(&converter))) return false;
-    if (FAILED(converter->Initialize(
-            frame.Get(),
-            GUID_WICPixelFormat32bppPBGRA,
-            WICBitmapDitherTypeNone,
-            nullptr,
-            0.0,
-            WICBitmapPaletteTypeCustom))) {
-        return false;
-    }
-
-    const UINT stride = w * 4u;
-    const size_t totalBytes = static_cast<size_t>(stride) * static_cast<size_t>(h);
-    out.width = static_cast<int>(w);
-    out.height = static_cast<int>(h);
-    out.bgra.resize(totalBytes);
-
-    if (FAILED(converter->CopyPixels(
-            nullptr, stride, static_cast<UINT>(totalBytes), out.bgra.data()))) {
-        out.width = 0;
-        out.height = 0;
-        out.bgra.clear();
-        return false;
-    }
-    return true;
 }
 
 Framebuffer::Layer& Framebuffer::ensureLayerLocked(int layerIdx)
@@ -152,7 +64,6 @@ void Framebuffer::resizeLayer(int layerIdx, int width, int height)
         return;
     }
     std::vector<uint8_t> next(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u, 0);
-    // Preserve top-left overlap if resizing an existing surface
     const int copyW = std::min(layer.width, width);
     const int copyH = std::min(layer.height, height);
     if (copyW > 0 && copyH > 0 && !layer.bgra.empty()) {
@@ -163,7 +74,6 @@ void Framebuffer::resizeLayer(int layerIdx, int width, int height)
                 static_cast<size_t>(copyW) * 4u);
         }
     }
-    // Fill alpha=255 for newly created layer 0 pixels so background is opaque black
     if (layerIdx == 0) {
         for (size_t i = 3; i < next.size(); i += 4) {
             if (next[i] == 0) next[i] = 255;
@@ -192,7 +102,6 @@ void Framebuffer::drawImageOnLayer(int layerIdx, int x, int y, const DecodedImag
     std::lock_guard<std::mutex> lock(mu_);
     Layer& dst = ensureLayerLocked(layerIdx);
     if (dst.width == 0 || dst.height == 0) {
-        // Auto-grow offscreen buffers/layers if drawn before explicit size instruction
         const int newW = std::max(1, x + img.width);
         const int newH = std::max(1, y + img.height);
         dst.width = newW;
@@ -226,7 +135,6 @@ void Framebuffer::drawImageOnLayer(int layerIdx, int x, int y, const DecodedImag
                     d[2] = s[2];
                     d[3] = 255;
                 } else if (sa > 0) {
-                    // Porter-Duff SrcOver for premultiplied BGRA
                     const uint32_t inv = 255u - sa;
                     d[0] = static_cast<uint8_t>(std::min<uint32_t>(255u, s[0] + (d[0] * inv + 127u) / 255u));
                     d[1] = static_cast<uint8_t>(std::min<uint32_t>(255u, s[1] + (d[1] * inv + 127u) / 255u));
@@ -261,10 +169,10 @@ void Framebuffer::blitRgbaOnLayer(int layerIdx, int x, int y, int w, int h, cons
             + (static_cast<size_t>(row) * static_cast<size_t>(dst.width) + static_cast<size_t>(startX)) * 4u;
         const int cols = endX - startX;
         for (int c = 0; c < cols; ++c) {
-            d[0] = s[2]; // B
-            d[1] = s[1]; // G
-            d[2] = s[0]; // R
-            d[3] = 255;  // A
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
             s += 4;
             d += 4;
         }
@@ -325,7 +233,6 @@ void Framebuffer::copyRect(int srcLayer, int sx, int sy, int w, int h, int dstLa
     Layer& dst = dit->second;
     if (src.width <= 0 || src.height <= 0 || dst.width <= 0 || dst.height <= 0) return;
 
-    // Clip both source and destination simultaneously
     int csx = sx, csy = sy, cdx = dx, cdy = dy, cw = w, ch = h;
     if (csx < 0) { cdx -= csx; cw += csx; csx = 0; }
     if (csy < 0) { cdy -= csy; ch += csy; csy = 0; }
@@ -336,7 +243,6 @@ void Framebuffer::copyRect(int srcLayer, int sx, int sy, int w, int h, int dstLa
     if (cw <= 0 || ch <= 0) return;
 
     if (srcLayer == dstLayer) {
-        // Overlap-safe copy inside the same layer
         const bool reverseY = (cdy > csy);
         for (int i = 0; i < ch; ++i) {
             const int row = reverseY ? (ch - 1 - i) : i;

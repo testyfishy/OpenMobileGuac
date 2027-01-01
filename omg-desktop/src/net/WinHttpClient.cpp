@@ -1,11 +1,15 @@
-#include "net/WinHttpClient.h"
+#include "net/HttpClient.h"
 
 #include "core/Crypto.h"
 #include "core/Utf8.h"
 
+#include <windows.h>
 #include <wincrypt.h>
+#include <winhttp.h>
 
 #include <cstdio>
+#include <mutex>
+#include <vector>
 
 namespace omg {
 
@@ -36,6 +40,69 @@ std::string queryPeerCertSha256(HINTERNET reqHandle)
     return fp;
 }
 
+class WinHttpWebSocket final : public IWebSocket {
+public:
+    WinHttpWebSocket(HINTERNET conn, HINTERNET ws) : conn_(conn), ws_(ws) {}
+    ~WinHttpWebSocket() override { close(); }
+
+    bool sendText(std::string_view text) override
+    {
+        HINTERNET handle = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            handle = ws_;
+        }
+        if (!handle) return false;
+        const DWORD err = WinHttpWebSocketSend(
+            handle,
+            WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+            const_cast<char*>(text.data()),
+            static_cast<DWORD>(text.size()));
+        return err == ERROR_SUCCESS;
+    }
+
+    bool receiveText(std::string& outChunk) override
+    {
+        HINTERNET handle = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            handle = ws_;
+        }
+        if (!handle) return false;
+
+        if (rxBuf_.size() < 65536) rxBuf_.resize(65536);
+        DWORD read = 0;
+        WINHTTP_WEB_SOCKET_BUFFER_TYPE type = WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE;
+        const DWORD err = WinHttpWebSocketReceive(
+            handle, rxBuf_.data(), static_cast<DWORD>(rxBuf_.size()), &read, &type);
+        if (err != ERROR_SUCCESS || type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
+            return false;
+        }
+        outChunk.assign(rxBuf_.data(), read);
+        return true;
+    }
+
+    void close() override
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (ws_) {
+            WinHttpWebSocketClose(ws_, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
+            WinHttpCloseHandle(ws_);
+            ws_ = nullptr;
+        }
+        if (conn_) {
+            WinHttpCloseHandle(conn_);
+            conn_ = nullptr;
+        }
+    }
+
+private:
+    std::mutex mu_;
+    HINTERNET conn_ = nullptr;
+    HINTERNET ws_ = nullptr;
+    std::vector<char> rxBuf_;
+};
+
 } // namespace
 
 ParsedUrl parseHttpOrWsUrl(std::string_view url)
@@ -60,7 +127,6 @@ ParsedUrl parseHttpOrWsUrl(std::string_view url)
     uc.lpszExtraInfo = extraBuf;
     uc.dwExtraInfoLength = static_cast<DWORD>(std::size(extraBuf));
 
-    // WinHttpCrackUrl supports http/https; temporarily normalize ws/wss for parsing
     std::wstring parseTarget = wide;
     bool wasWs = false;
     bool wasWss = false;
@@ -76,85 +142,46 @@ ParsedUrl parseHttpOrWsUrl(std::string_view url)
         return out;
     }
 
-    out.scheme = wasWss ? "wss" : (wasWs ? "ws" : toLowerAscii(toUtf8(std::wstring_view(uc.lpszScheme, uc.dwSchemeLength))));
+    out.scheme = wasWss ? "wss"
+        : (wasWs ? "ws" : toLowerAscii(toUtf8(std::wstring_view(uc.lpszScheme, uc.dwSchemeLength))));
     out.secure = (out.scheme == "https" || out.scheme == "wss");
     out.host = toLowerAscii(toUtf8(std::wstring_view(uc.lpszHostName, uc.dwHostNameLength)));
     out.port = uc.nPort ? uc.nPort : (out.secure ? 443 : 80);
     out.pathAndQuery = toUtf8(std::wstring_view(uc.lpszUrlPath, uc.dwUrlPathLength))
         + toUtf8(std::wstring_view(uc.lpszExtraInfo, uc.dwExtraInfoLength));
-    if (out.pathAndQuery.empty()) {
-        out.pathAndQuery = "/";
-    }
+    if (out.pathAndQuery.empty()) out.pathAndQuery = "/";
     out.hostKey = out.host + ":" + std::to_string(out.port);
     out.valid = !out.host.empty();
     return out;
 }
 
-void WinHttpClient::WebSocketHandles::close() noexcept
-{
-    if (websocket) {
-        WinHttpCloseHandle(websocket);
-        websocket = nullptr;
-    }
-    if (connection) {
-        WinHttpCloseHandle(connection);
-        connection = nullptr;
-    }
-}
+struct HttpClient::Impl {
+    HINTERNET session = nullptr;
 
-WinHttpClient::WinHttpClient()
-{
-    const std::wstring ua = toWide(std::string("OpenMobileGuac-Desktop/") + OMG_DESKTOP_VERSION);
-    session_ = WinHttpOpen(
-        ua.c_str(),
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME,
-        WINHTTP_NO_PROXY_BYPASS,
-        0);
-    if (session_) {
-        DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-        WinHttpSetOption(session_, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
-    }
-}
-
-WinHttpClient::~WinHttpClient()
-{
-    if (session_) {
-        WinHttpCloseHandle(session_);
-        session_ = nullptr;
-    }
-}
-
-bool WinHttpClient::verifyOrPromptPinnedCert(
-    HINTERNET reqHandle,
-    const std::string& hostKey,
-    std::string& outFingerprint,
-    bool& outMismatch)
-{
-    outFingerprint = queryPeerCertSha256(reqHandle);
-    if (outFingerprint.empty()) {
-        return false;
-    }
-    if (store_) {
-        const auto status = store_->checkTlsPin(hostKey, outFingerprint);
-        if (status == ConfigStore::PinStatus::Match) {
-            return true;
+    Impl()
+    {
+        const std::wstring ua = toWide(std::string("OpenMobileGuac-Desktop/") + OMG_DESKTOP_VERSION);
+        session = WinHttpOpen(
+            ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (session) {
+            DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+            WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
         }
-        outMismatch = (status == ConfigStore::PinStatus::Mismatch);
     }
-    if (trustPrompt_ && trustPrompt_(hostKey, outFingerprint, outMismatch)) {
-        if (store_) {
-            store_->trustTlsPin(hostKey, outFingerprint);
-            if (!store_->activePath().empty()) {
-                store_->save(store_->activePath());
-            }
-        }
-        return true;
-    }
-    return false;
-}
 
-HttpResponse WinHttpClient::request(
+    ~Impl()
+    {
+        if (session) {
+            WinHttpCloseHandle(session);
+            session = nullptr;
+        }
+    }
+};
+
+HttpClient::HttpClient() : impl_(std::make_unique<Impl>()) {}
+HttpClient::~HttpClient() = default;
+
+HttpResponse HttpClient::request(
     std::string_view method,
     std::string_view url,
     std::string_view body,
@@ -163,7 +190,7 @@ HttpResponse WinHttpClient::request(
     int timeoutMs)
 {
     HttpResponse res;
-    if (!session_) {
+    if (!impl_ || !impl_->session) {
         res.errorMessage = "WinHTTP session unavailable";
         return res;
     }
@@ -173,20 +200,33 @@ HttpResponse WinHttpClient::request(
         return res;
     }
 
+    auto verifyOrPrompt = [&](HINTERNET reqHandle, std::string& fp, bool& mismatch) -> bool {
+        fp = queryPeerCertSha256(reqHandle);
+        if (fp.empty()) return false;
+        if (store_) {
+            const auto st = store_->checkTlsPin(pu.hostKey, fp);
+            if (st == ConfigStore::PinStatus::Match) return true;
+            mismatch = (st == ConfigStore::PinStatus::Mismatch);
+        }
+        if (trustPrompt_ && trustPrompt_(pu.hostKey, fp, mismatch)) {
+            if (store_) {
+                store_->trustTlsPin(pu.hostKey, fp);
+                if (!store_->activePath().empty()) store_->save(store_->activePath());
+            }
+            return true;
+        }
+        return false;
+    };
+
     auto executeOnce = [&](bool allowPinnedTls, bool probeCertOnly) -> DWORD {
-        HINTERNET conn = WinHttpConnect(session_, toWide(pu.host).c_str(), pu.port, 0);
+        HINTERNET conn = WinHttpConnect(impl_->session, toWide(pu.host).c_str(), pu.port, 0);
         if (!conn) return GetLastError();
 
         const DWORD reqFlags = pu.secure ? WINHTTP_FLAG_SECURE : 0;
         const std::wstring wMethod = probeCertOnly ? L"HEAD" : toWide(method);
         HINTERNET req = WinHttpOpenRequest(
-            conn,
-            wMethod.c_str(),
-            toWide(pu.pathAndQuery).c_str(),
-            nullptr,
-            WINHTTP_NO_REFERER,
-            WINHTTP_DEFAULT_ACCEPT_TYPES,
-            reqFlags);
+            conn, wMethod.c_str(), toWide(pu.pathAndQuery).c_str(), nullptr,
+            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags);
         if (!req) {
             const DWORD err = GetLastError();
             WinHttpCloseHandle(conn);
@@ -194,7 +234,6 @@ HttpResponse WinHttpClient::request(
         }
 
         WinHttpSetTimeouts(req, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
-
         if (pu.secure && (allowPinnedTls || probeCertOnly)) {
             DWORD flags = kIgnoreCertFlags;
             WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &flags, sizeof(flags));
@@ -202,12 +241,8 @@ HttpResponse WinHttpClient::request(
 
         std::wstring headers;
         if (!probeCertOnly) {
-            if (!contentType.empty()) {
-                headers += L"Content-Type: " + toWide(contentType) + L"\r\n";
-            }
-            if (!guacToken.empty()) {
-                headers += L"Guacamole-Token: " + toWide(guacToken) + L"\r\n";
-            }
+            if (!contentType.empty()) headers += L"Content-Type: " + toWide(contentType) + L"\r\n";
+            if (!guacToken.empty()) headers += L"Guacamole-Token: " + toWide(guacToken) + L"\r\n";
         }
 
         const LPVOID bodyPtr = (!probeCertOnly && !body.empty()) ? const_cast<char*>(body.data()) : WINHTTP_NO_REQUEST_DATA;
@@ -217,13 +252,8 @@ HttpResponse WinHttpClient::request(
             req,
             headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
             static_cast<DWORD>(headers.size()),
-            bodyPtr,
-            bodyLen,
-            bodyLen,
-            0);
-        if (ok) {
-            ok = WinHttpReceiveResponse(req, nullptr);
-        }
+            bodyPtr, bodyLen, bodyLen, 0);
+        if (ok) ok = WinHttpReceiveResponse(req, nullptr);
         if (!ok) {
             const DWORD err = GetLastError();
             WinHttpCloseHandle(req);
@@ -234,7 +264,7 @@ HttpResponse WinHttpClient::request(
         if (probeCertOnly) {
             bool mismatch = false;
             std::string fp;
-            const bool trusted = verifyOrPromptPinnedCert(req, pu.hostKey, fp, mismatch);
+            const bool trusted = verifyOrPrompt(req, fp, mismatch);
             res.tlsHostKey = pu.hostKey;
             res.tlsFingerprint = fp;
             res.tlsMismatch = mismatch;
@@ -243,7 +273,6 @@ HttpResponse WinHttpClient::request(
             return trusted ? ERROR_SUCCESS : ERROR_WINHTTP_SECURE_FAILURE;
         }
 
-        // If we connected via pinned cert override, double-check that the leaf cert still matches the pin!
         if (pu.secure && allowPinnedTls) {
             const std::string fp = queryPeerCertSha256(req);
             if (!store_ || store_->checkTlsPin(pu.hostKey, fp) != ConfigStore::PinStatus::Match) {
@@ -256,12 +285,8 @@ HttpResponse WinHttpClient::request(
         DWORD statusCode = 0;
         DWORD statusLen = sizeof(statusCode);
         WinHttpQueryHeaders(
-            req,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX,
-            &statusCode,
-            &statusLen,
-            WINHTTP_NO_HEADER_INDEX);
+            req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusLen, WINHTTP_NO_HEADER_INDEX);
         res.statusCode = static_cast<int>(statusCode);
 
         res.body.clear();
@@ -283,7 +308,6 @@ HttpResponse WinHttpClient::request(
     const bool hasPin = pu.secure && store_ && store_->getTlsPin(pu.hostKey).has_value();
     DWORD err = executeOnce(hasPin, false);
     if (err == ERROR_WINHTTP_SECURE_FAILURE && pu.secure) {
-        // Safely inspect leaf cert via empty HEAD probe (no credentials sent!) before prompting user
         const DWORD probeErr = executeOnce(false, true);
         if (probeErr == ERROR_SUCCESS) {
             err = executeOnce(true, false);
@@ -293,42 +317,39 @@ HttpResponse WinHttpClient::request(
             return res;
         }
     }
-
     if (err != ERROR_SUCCESS) {
         res.errorMessage = formatWin32Error(err);
     }
     return res;
 }
 
-WinHttpClient::WebSocketHandles WinHttpClient::openWebSocket(
+std::unique_ptr<IWebSocket> HttpClient::openWebSocket(
     std::string_view wsUrl,
     std::string_view subprotocol,
-    int timeoutMs)
+    int timeoutMs,
+    std::string& outError)
 {
-    WebSocketHandles out;
-    if (!session_) {
-        out.errorMessage = "WinHTTP session unavailable";
-        return out;
+    if (!impl_ || !impl_->session) {
+        outError = "WinHTTP session unavailable";
+        return nullptr;
     }
     const ParsedUrl pu = parseHttpOrWsUrl(wsUrl);
     if (!pu.valid) {
-        out.errorMessage = "Invalid WebSocket URL";
-        return out;
+        outError = "Invalid WebSocket URL";
+        return nullptr;
     }
 
+    HINTERNET outConn = nullptr;
+    HINTERNET outWs = nullptr;
+
     auto tryUpgrade = [&](bool allowPinnedTls) -> DWORD {
-        HINTERNET conn = WinHttpConnect(session_, toWide(pu.host).c_str(), pu.port, 0);
+        HINTERNET conn = WinHttpConnect(impl_->session, toWide(pu.host).c_str(), pu.port, 0);
         if (!conn) return GetLastError();
 
         const DWORD reqFlags = pu.secure ? WINHTTP_FLAG_SECURE : 0;
         HINTERNET req = WinHttpOpenRequest(
-            conn,
-            L"GET",
-            toWide(pu.pathAndQuery).c_str(),
-            nullptr,
-            WINHTTP_NO_REFERER,
-            WINHTTP_DEFAULT_ACCEPT_TYPES,
-            reqFlags);
+            conn, L"GET", toWide(pu.pathAndQuery).c_str(), nullptr,
+            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags);
         if (!req) {
             const DWORD err = GetLastError();
             WinHttpCloseHandle(conn);
@@ -336,7 +357,6 @@ WinHttpClient::WebSocketHandles WinHttpClient::openWebSocket(
         }
 
         WinHttpSetTimeouts(req, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
-
         if (pu.secure && allowPinnedTls) {
             DWORD flags = kIgnoreCertFlags;
             WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &flags, sizeof(flags));
@@ -355,16 +375,9 @@ WinHttpClient::WebSocketHandles WinHttpClient::openWebSocket(
         }
 
         BOOL ok = WinHttpSendRequest(
-            req,
-            headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
-            static_cast<DWORD>(headers.size()),
-            WINHTTP_NO_REQUEST_DATA,
-            0,
-            0,
-            0);
-        if (ok) {
-            ok = WinHttpReceiveResponse(req, nullptr);
-        }
+            req, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
+            static_cast<DWORD>(headers.size()), WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+        if (ok) ok = WinHttpReceiveResponse(req, nullptr);
         if (!ok) {
             const DWORD err = GetLastError();
             WinHttpCloseHandle(req);
@@ -373,9 +386,22 @@ WinHttpClient::WebSocketHandles WinHttpClient::openWebSocket(
         }
 
         if (pu.secure && allowPinnedTls) {
-            std::string fp;
+            const std::string fp = queryPeerCertSha256(req);
+            bool okPin = false;
             bool mismatch = false;
-            if (!verifyOrPromptPinnedCert(req, pu.hostKey, fp, mismatch)) {
+            if (store_) {
+                const auto st = store_->checkTlsPin(pu.hostKey, fp);
+                okPin = (st == ConfigStore::PinStatus::Match);
+                mismatch = (st == ConfigStore::PinStatus::Mismatch);
+            }
+            if (!okPin && trustPrompt_ && trustPrompt_(pu.hostKey, fp, mismatch)) {
+                if (store_) {
+                    store_->trustTlsPin(pu.hostKey, fp);
+                    if (!store_->activePath().empty()) store_->save(store_->activePath());
+                }
+                okPin = true;
+            }
+            if (!okPin) {
                 WinHttpCloseHandle(req);
                 WinHttpCloseHandle(conn);
                 return ERROR_WINHTTP_SECURE_FAILURE;
@@ -385,16 +411,12 @@ WinHttpClient::WebSocketHandles WinHttpClient::openWebSocket(
         DWORD statusCode = 0;
         DWORD statusLen = sizeof(statusCode);
         WinHttpQueryHeaders(
-            req,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX,
-            &statusCode,
-            &statusLen,
-            WINHTTP_NO_HEADER_INDEX);
+            req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusLen, WINHTTP_NO_HEADER_INDEX);
         if (statusCode != 101) {
             WinHttpCloseHandle(req);
             WinHttpCloseHandle(conn);
-            out.errorMessage = "WebSocket upgrade rejected (HTTP " + std::to_string(statusCode) + ")";
+            outError = "WebSocket upgrade rejected (HTTP " + std::to_string(statusCode) + ")";
             return ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
         }
 
@@ -406,8 +428,8 @@ WinHttpClient::WebSocketHandles WinHttpClient::openWebSocket(
             return err;
         }
 
-        out.connection = conn;
-        out.websocket = ws;
+        outConn = conn;
+        outWs = ws;
         return ERROR_SUCCESS;
     };
 
@@ -417,15 +439,15 @@ WinHttpClient::WebSocketHandles WinHttpClient::openWebSocket(
         err = tryUpgrade(true);
     }
 
-    if (err != ERROR_SUCCESS && out.errorMessage.empty()) {
-        if (err == ERROR_WINHTTP_SECURE_FAILURE) {
-            out.tlsUntrusted = true;
-            out.errorMessage = "TLS certificate not trusted";
-        } else {
-            out.errorMessage = formatWin32Error(err);
+    if (err != ERROR_SUCCESS) {
+        if (outError.empty()) {
+            outError = (err == ERROR_WINHTTP_SECURE_FAILURE)
+                ? "TLS certificate not trusted"
+                : formatWin32Error(err);
         }
+        return nullptr;
     }
-    return out;
+    return std::make_unique<WinHttpWebSocket>(outConn, outWs);
 }
 
 } // namespace omg

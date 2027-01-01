@@ -2,13 +2,14 @@
 
 #include "core/SyncGovernor.h"
 #include "net/GuacParser.h"
-#include "net/WinHttpClient.h"
+#include "net/HttpClient.h"
 #include "render/Framebuffer.h"
 #include "ui/RemoteSession.h"
 
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -19,7 +20,7 @@ namespace omg {
 
 class GuacSession final : public IRemoteSession {
 public:
-    GuacSession(WinHttpClient& http, SessionCallbacks callbacks);
+    GuacSession(HttpClient& http, SessionCallbacks callbacks);
     ~GuacSession() override;
 
     bool connect(
@@ -70,7 +71,7 @@ private:
     void notifyState(SessionState state, const std::string& msg);
     static int64_t nowMs() noexcept;
 
-    WinHttpClient& http_;
+    HttpClient& http_;
     SessionCallbacks callbacks_;
     Framebuffer fb_;
     GuacParser parser_;
@@ -80,7 +81,7 @@ private:
     std::atomic<bool> speedMode_{true};
 
     std::mutex wsMu_;
-    WinHttpClient::WebSocketHandles ws_;
+    std::unique_ptr<IWebSocket> ws_;
 
     std::mutex sendMu_;
     std::condition_variable sendCv_;

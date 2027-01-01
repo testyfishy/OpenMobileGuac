@@ -4,30 +4,38 @@
 #include "core/Json.h"
 #include "core/Utf8.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
-
-#include <algorithm>
+#else
+#include <mach-o/dyld.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
+#endif
+
+#include <algorithm>
 
 namespace omg {
 
 namespace {
 
-std::wstring exeDirectory()
+#ifdef _WIN32
+std::string portableBaseDirectory()
 {
     wchar_t buf[MAX_PATH * 4]{};
     const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
     if (len == 0 || len >= std::size(buf)) {
-        return L".";
+        return ".";
     }
     std::wstring path(buf, len);
     const size_t slash = path.find_last_of(L"\\/");
-    return (slash != std::wstring::npos) ? path.substr(0, slash) : L".";
+    return toUtf8((slash != std::wstring::npos) ? path.substr(0, slash) : L".");
 }
 
-std::wstring fallbackAppDataPath()
+std::string fallbackConfigPath()
 {
     wchar_t* localAppData = nullptr;
     std::wstring base = L".";
@@ -37,12 +45,12 @@ std::wstring fallbackAppDataPath()
     }
     std::wstring dir = base + L"\\OpenMobileGuac";
     CreateDirectoryW(dir.c_str(), nullptr);
-    return dir + L"\\omg-desktop.json";
+    return toUtf8(dir + L"\\omg-desktop.json");
 }
 
-bool canWriteToDirectory(const std::wstring& dir)
+bool canWriteToDirectory(const std::string& dir)
 {
-    const std::wstring probe = dir + L"\\.omg-write-probe.tmp";
+    const std::wstring probe = toWide(dir) + L"\\.omg-write-probe.tmp";
     HANDLE h = CreateFileW(
         probe.c_str(),
         GENERIC_WRITE,
@@ -58,75 +66,156 @@ bool canWriteToDirectory(const std::wstring& dir)
     return true;
 }
 
-bool writeFileAtomic(const std::wstring& path, const std::string& content)
+bool readFileUtf8(const std::string& path, std::string& out, bool& exists)
 {
-    const std::wstring tmpPath = path + L".tmp";
+    exists = false;
     HANDLE h = CreateFileW(
-        tmpPath.c_str(),
-        GENERIC_WRITE,
-        0,
-        nullptr,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
+        toWide(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        return false;
+        return true;
     }
-
-    DWORD written = 0;
-    const BOOL ok = WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
-    FlushFileBuffers(h);
-    CloseHandle(h);
-
-    if (!ok || written != content.size()) {
-        DeleteFileW(tmpPath.c_str());
-        return false;
-    }
-
-    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmpPath.c_str());
-        return false;
-    }
-    return true;
-}
-
-} // namespace
-
-std::wstring ConfigStore::defaultPortablePath()
-{
-    const std::wstring dir = exeDirectory();
-    if (canWriteToDirectory(dir)) {
-        return dir + L"\\omg-desktop.json";
-    }
-    return fallbackAppDataPath();
-}
-
-bool ConfigStore::load(const std::wstring& path)
-{
-    activePath_ = path;
-    portableLocation_ = (path.rfind(exeDirectory(), 0) == 0);
-    profiles_.clear();
-    tlsPins_.clear();
-    prefs_ = AppPreferences{};
-
-    HANDLE h = CreateFileW(
-        path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        return true; // Fresh portable start
-    }
-
+    exists = true;
     LARGE_INTEGER sz{};
     if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 8 * 1024 * 1024) {
         CloseHandle(h);
         return false;
     }
-
-    std::string raw(static_cast<size_t>(sz.QuadPart), '\0');
+    out.resize(static_cast<size_t>(sz.QuadPart));
     DWORD readBytes = 0;
-    const BOOL ok = ReadFile(h, raw.data(), static_cast<DWORD>(raw.size()), &readBytes, nullptr);
+    const BOOL ok = ReadFile(h, out.data(), static_cast<DWORD>(out.size()), &readBytes, nullptr);
     CloseHandle(h);
     if (!ok) return false;
-    raw.resize(readBytes);
+    out.resize(readBytes);
+    return true;
+}
+
+bool writeFileAtomic(const std::string& path, const std::string& content)
+{
+    const std::wstring wPath = toWide(path);
+    const std::wstring tmpPath = wPath + L".tmp";
+    HANDLE h = CreateFileW(
+        tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    const BOOL ok = WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
+    FlushFileBuffers(h);
+    CloseHandle(h);
+    if (!ok || written != content.size()) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmpPath.c_str(), wPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
+#else
+std::string portableBaseDirectory()
+{
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string exe(size, '\0');
+    if (_NSGetExecutablePath(exe.data(), &size) != 0) {
+        return ".";
+    }
+    if (!exe.empty() && exe.back() == '\0') exe.pop_back();
+    // If running inside MyApp.app/Contents/MacOS/OMG-Desktop, store portable config next to the .app bundle!
+    const size_t appPos = exe.find(".app/Contents/MacOS/");
+    if (appPos != std::string::npos) {
+        const size_t slash = exe.rfind('/', appPos);
+        if (slash != std::string::npos) {
+            return exe.substr(0, slash);
+        }
+    }
+    const size_t slash = exe.rfind('/');
+    return (slash != std::string::npos) ? exe.substr(0, slash) : ".";
+}
+
+std::string fallbackConfigPath()
+{
+    const char* home = std::getenv("HOME");
+    const std::string base = home ? std::string(home) : ".";
+    const std::string appSupport = base + "/Library/Application Support";
+    const std::string dir = appSupport + "/OpenMobileGuac";
+    mkdir(appSupport.c_str(), 0700);
+    mkdir(dir.c_str(), 0700);
+    return dir + "/omg-desktop.json";
+}
+
+bool canWriteToDirectory(const std::string& dir)
+{
+    return access(dir.c_str(), W_OK) == 0;
+}
+
+bool readFileUtf8(const std::string& path, std::string& out, bool& exists)
+{
+    exists = false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        return true;
+    }
+    exists = true;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    out = ss.str();
+    return true;
+}
+
+bool writeFileAtomic(const std::string& path, const std::string& content)
+{
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return false;
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        if (!out.good()) {
+            unlink(tmp.c_str());
+            return false;
+        }
+    }
+    chmod(tmp.c_str(), 0600);
+    if (rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+#endif
+
+} // namespace
+
+std::string ConfigStore::defaultPortablePath()
+{
+    const std::string dir = portableBaseDirectory();
+    if (canWriteToDirectory(dir)) {
+#ifdef _WIN32
+        return dir + "\\omg-desktop.json";
+#else
+        return dir + "/omg-desktop.json";
+#endif
+    }
+    return fallbackConfigPath();
+}
+
+bool ConfigStore::load(const std::string& utf8Path)
+{
+    activePath_ = utf8Path;
+    portableLocation_ = (utf8Path.rfind(portableBaseDirectory(), 0) == 0);
+    profiles_.clear();
+    tlsPins_.clear();
+    prefs_ = AppPreferences{};
+
+    std::string raw;
+    bool exists = false;
+    if (!readFileUtf8(utf8Path, raw, exists)) {
+        return false;
+    }
+    if (!exists) {
+        return true;
+    }
 
     const auto rootOpt = parseJson(raw);
     if (!rootOpt || !rootOpt->isObject()) {
@@ -140,6 +229,7 @@ bool ConfigStore::load(const std::wstring& path)
         prefs_.captureKeyboard = prefsObj->getBool("captureKeyboard", false);
         prefs_.scaleFit = prefsObj->getBool("scaleFit", true);
         prefs_.syncClipboard = prefsObj->getBool("syncClipboard", true);
+        prefs_.macSwapCmdCtrl = prefsObj->getBool("macSwapCmdCtrl", true);
         prefs_.windowWidth = std::clamp(prefsObj->getInt("windowWidth", 1280), 640, 7680);
         prefs_.windowHeight = std::clamp(prefsObj->getInt("windowHeight", 820), 480, 4320);
     }
@@ -156,9 +246,10 @@ bool ConfigStore::load(const std::wstring& path)
             p.rememberPassword = item.getBool("rememberPassword", true);
             p.lastConnectionId = item.getString("lastConnectionId");
             p.lastDataSource = item.getString("lastDataSource");
-            const std::string enc = item.getString("passwordDpapi");
+            std::string enc = item.getString("passwordProtected");
+            if (enc.empty()) enc = item.getString("passwordDpapi");
             if (!enc.empty()) {
-                if (auto dec = dpapiDecryptFromBase64(enc)) {
+                if (auto dec = unprotectSecretFromBase64(enc)) {
                     p.password = std::move(*dec);
                 }
             }
@@ -178,7 +269,7 @@ bool ConfigStore::load(const std::wstring& path)
     return true;
 }
 
-bool ConfigStore::save(const std::wstring& path) const
+bool ConfigStore::save(const std::string& utf8Path) const
 {
     JsonValue::Object root;
     root["version"] = 1;
@@ -189,6 +280,7 @@ bool ConfigStore::save(const std::wstring& path) const
     prefsObj["captureKeyboard"] = prefs_.captureKeyboard;
     prefsObj["scaleFit"] = prefs_.scaleFit;
     prefsObj["syncClipboard"] = prefs_.syncClipboard;
+    prefsObj["macSwapCmdCtrl"] = prefs_.macSwapCmdCtrl;
     prefsObj["windowWidth"] = prefs_.windowWidth;
     prefsObj["windowHeight"] = prefs_.windowHeight;
     root["preferences"] = JsonValue(std::move(prefsObj));
@@ -205,8 +297,8 @@ bool ConfigStore::save(const std::wstring& path) const
         item["lastConnectionId"] = p.lastConnectionId;
         item["lastDataSource"] = p.lastDataSource;
         if (p.rememberPassword && !p.password.empty()) {
-            if (auto enc = dpapiEncryptToBase64(p.password)) {
-                item["passwordDpapi"] = std::move(*enc);
+            if (auto enc = protectSecretToBase64(p.password)) {
+                item["passwordProtected"] = std::move(*enc);
             }
         }
         arr.push_back(JsonValue(std::move(item)));
@@ -220,7 +312,7 @@ bool ConfigStore::save(const std::wstring& path) const
     root["tlsPins"] = JsonValue(std::move(pins));
 
     const std::string json = serializeJson(JsonValue(std::move(root)), true) + "\n";
-    return writeFileAtomic(path, json);
+    return writeFileAtomic(utf8Path, json);
 }
 
 ServerProfile* ConfigStore::findProfile(std::string_view id)

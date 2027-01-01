@@ -3,7 +3,16 @@
 #include "core/Crypto.h"
 #include "core/Utf8.h"
 
+#ifdef _WIN32
 #include <ws2tcpip.h>
+#else
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -716,7 +725,7 @@ bool RfbDecoder::decodeTightRect(int x, int y, int w, int h)
         if (!parseCompactLength(cur, jpegLen)) return false;
         if (cur + jpegLen > avail()) return false;
         DecodedImage img;
-        if (decodeImageWithWic(ptr() + cur, jpegLen, img)) {
+        if (decodeEncodedImage(ptr() + cur, jpegLen, img)) {
             fb_.drawImageOnLayer(0, x, y, img, false);
         }
         consume(cur + jpegLen);
@@ -1063,10 +1072,15 @@ void DirectVncSession::disconnect()
     running_.store(false);
     {
         std::lock_guard<std::mutex> lock(sockMu_);
-        if (sock_ != INVALID_SOCKET) {
+        if (sock_ != kInvalidSocket) {
+#ifdef _WIN32
             shutdown(sock_, SD_BOTH);
             closesocket(sock_);
-            sock_ = INVALID_SOCKET;
+#else
+            shutdown(sock_, SHUT_RDWR);
+            ::close(sock_);
+#endif
+            sock_ = kInvalidSocket;
         }
     }
     if (ioThread_.joinable()) {
@@ -1079,10 +1093,10 @@ void DirectVncSession::disconnect()
 void DirectVncSession::sendRaw(const uint8_t* data, size_t len)
 {
     std::lock_guard<std::mutex> lock(sockMu_);
-    if (sock_ == INVALID_SOCKET || !data || len == 0) return;
+    if (sock_ == kInvalidSocket || !data || len == 0) return;
     size_t sent = 0;
     while (sent < len) {
-        const int n = send(sock_, reinterpret_cast<const char*>(data + sent), static_cast<int>(len - sent), 0);
+        const auto n = ::send(sock_, reinterpret_cast<const char*>(data + sent), static_cast<int>(len - sent), 0);
         if (n <= 0) break;
         sent += static_cast<size_t>(n);
     }
@@ -1151,23 +1165,27 @@ void DirectVncSession::ioLoop(std::string host, uint16_t port, std::string passw
         return;
     }
 
-    SOCKET s = INVALID_SOCKET;
+    NativeSocket s = kInvalidSocket;
     for (addrinfo* rp = result; rp != nullptr && running_.load(); rp = rp->ai_next) {
         s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (s == INVALID_SOCKET) continue;
-        BOOL nodelay = TRUE;
+        if (s == kInvalidSocket) continue;
+        int nodelay = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
         int rcvBuf = 256 * 1024;
         setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvBuf), sizeof(rcvBuf));
         if (::connect(s, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0) {
             break;
         }
+#ifdef _WIN32
         closesocket(s);
-        s = INVALID_SOCKET;
+#else
+        ::close(s);
+#endif
+        s = kInvalidSocket;
     }
     freeaddrinfo(result);
 
-    if (s == INVALID_SOCKET) {
+    if (s == kInvalidSocket) {
         running_.store(false);
         notifyState(SessionState::Error, "Failed to connect to " + host + ":" + portStr);
         return;
@@ -1181,11 +1199,10 @@ void DirectVncSession::ioLoop(std::string host, uint16_t port, std::string passw
 
     RfbDecoder::Callbacks dcb;
     dcb.sendBytes = [this](const uint8_t* data, size_t len) {
-        // Called either under sockMu_ (from UI sendKey/sendPointer) or on ioThread_
-        if (sock_ == INVALID_SOCKET || !data || len == 0) return;
+        if (sock_ == kInvalidSocket || !data || len == 0) return;
         size_t sent = 0;
         while (sent < len) {
-            const int n = send(sock_, reinterpret_cast<const char*>(data + sent), static_cast<int>(len - sent), 0);
+            const auto n = ::send(sock_, reinterpret_cast<const char*>(data + sent), static_cast<int>(len - sent), 0);
             if (n <= 0) break;
             sent += static_cast<size_t>(n);
         }
@@ -1253,11 +1270,17 @@ void DirectVncSession::ioLoop(std::string host, uint16_t port, std::string passw
         tv.tv_sec = 0;
         tv.tv_usec = 100000; // 100 ms tick for Fence RTT probe & Lossless Text Settle
 
-        const int ready = select(0, &rfds, nullptr, nullptr, &tv);
+        const int nfds =
+#ifdef _WIN32
+            0;
+#else
+            s + 1;
+#endif
+        const int ready = select(nfds, &rfds, nullptr, nullptr, &tv);
         if (ready < 0) break;
 
         if (ready > 0 && FD_ISSET(s, &rfds)) {
-            const int n = recv(s, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
+            const auto n = ::recv(s, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
             if (n <= 0) break;
             std::lock_guard<std::mutex> lock(sockMu_);
             if (decoder_) {
@@ -1287,9 +1310,13 @@ void DirectVncSession::ioLoop(std::string host, uint16_t port, std::string passw
     const bool expected = !running_.exchange(false);
     {
         std::lock_guard<std::mutex> lock(sockMu_);
-        if (sock_ != INVALID_SOCKET) {
+        if (sock_ != kInvalidSocket) {
+#ifdef _WIN32
             closesocket(sock_);
-            sock_ = INVALID_SOCKET;
+#else
+            ::close(sock_);
+#endif
+            sock_ = kInvalidSocket;
         }
     }
     if (!expected) {
