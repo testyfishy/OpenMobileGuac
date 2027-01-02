@@ -11,6 +11,7 @@
 #include "core/ZlibInflate.h"
 #include "net/GuacApi.h"
 #include "net/GuacParser.h"
+#include "net/GuacSession.h"
 #include "net/RfbClient.h"
 #include "render/Framebuffer.h"
 #include "ui/RemoteSession.h"
@@ -1053,6 +1054,61 @@ void testDiagnosticLogRedaction()
     log.clear();
 }
 
+void testGuacSessionStreamIdsAndPreConnectSafety()
+{
+    // 1. Outbound stream IDs must start at 0 (matching guacamole-common-js Client.js)
+    //    and stay strictly below GUAC_USER_MAX_STREAMS (64), wrapping at 63 -> 0.
+    omg::HttpClient http;
+    omg::GuacSession session(http, omg::SessionCallbacks{});
+    EXPECT_TRUE(!session.isConnected());
+    for (int expected = 0; expected < 63; ++expected) {
+        EXPECT_EQ(session.allocateOutboundStreamId(), expected);
+    }
+    EXPECT_EQ(session.allocateOutboundStreamId(), 0);
+    EXPECT_EQ(session.allocateOutboundStreamId(), 1);
+
+    // 2. Pre-connect safety: input/resize/clipboard calls before Connected must be strict no-ops
+    session.sendPointer(100, 200, 1u);
+    session.sendKey(omg::keysym::Return, true);
+    session.sendKey(omg::keysym::Return, false);
+    session.sendResize(1920, 1080, 96);
+    session.sendClipboard("clipboard-before-connect");
+    EXPECT_EQ(session.stats().txInstructions, static_cast<uint64_t>(0));
+
+    // 3. Exact argv/blob/end wire parity starting on stream 0 + pre-connect ack/required parsing
+    const std::string b64 = omg::base64Encode("vncpass!");
+    const std::string argvWire = omg::serializeGuacInstruction("argv", {"0", "text/plain", "password"});
+    const std::string blobWire = omg::serializeGuacInstruction("blob", {"0", b64});
+    const std::string endWire = omg::serializeGuacInstruction("end", {"0"});
+    EXPECT_EQ(argvWire, std::string("4.argv,1.0,10.text/plain,8.password;"));
+    EXPECT_EQ(endWire, std::string("3.end,1.0;"));
+
+    omg::GuacParser parser;
+    std::vector<omg::GuacInstruction> parsed;
+    bool errSeen = false;
+    parser.onInstruction = [&](omg::GuacInstruction&& ins) { parsed.push_back(std::move(ins)); };
+    parser.onError = [&](const std::string&) { errSeen = true; };
+    parser.receive(argvWire + blobWire + endWire + "3.ack,1.0,2.OK,1.0;8.required,8.password;");
+    EXPECT_TRUE(!errSeen);
+    EXPECT_EQ(parsed.size(), static_cast<size_t>(5));
+    EXPECT_EQ(parsed[0].opcode, std::string("argv"));
+    EXPECT_EQ(parsed[0].args[0], std::string("0"));
+    EXPECT_EQ(parsed[0].args[2], std::string("password"));
+    EXPECT_EQ(parsed[1].opcode, std::string("blob"));
+    EXPECT_EQ(parsed[1].args[0], std::string("0"));
+    EXPECT_EQ(parsed[2].opcode, std::string("end"));
+    EXPECT_EQ(parsed[2].args[0], std::string("0"));
+    EXPECT_EQ(parsed[3].opcode, std::string("ack"));
+    EXPECT_EQ(parsed[3].args[2], std::string("0"));
+    EXPECT_EQ(parsed[4].opcode, std::string("required"));
+    EXPECT_EQ(parsed[4].args[0], std::string("password"));
+
+    // 4. Guacamole close reason "0" parses to kSuccess (0) for pre-connect close handling
+    const auto zeroCode = omg::parseGuacCloseReasonCode("0");
+    EXPECT_TRUE(zeroCode.has_value());
+    EXPECT_EQ(*zeroCode, omg::guac_status::kSuccess);
+}
+
 } // namespace
 
 int main()
@@ -1075,6 +1131,7 @@ int main()
     runTest("FramebufferAutosizeRopsAndLimits", testFramebufferAutosizeRopsAndLimits);
     runTest("RfbRefusesSilentNoneDowngrade", testRfbRefusesSilentNoneDowngrade);
     runTest("DiagnosticLogRedaction", testDiagnosticLogRedaction);
+    runTest("GuacSessionStreamIdsAndPreConnectSafety", testGuacSessionStreamIdsAndPreConnectSafety);
 
     std::printf("\nResult: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;

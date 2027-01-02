@@ -49,6 +49,10 @@ public:
     void cancelRequiredParams() override;
     bool isUnencrypted() const noexcept override { return unencrypted_.load(); }
 
+    // Allocates outbound Guacamole stream indices starting at 0 (strictly below GUAC_USER_MAX_STREAMS = 64).
+    int allocateOutboundStreamId() noexcept;
+    bool isConnected() const noexcept { return reachedConnected_.load(); }
+
 private:
     struct PendingImageStream {
         int layer = 0;
@@ -77,7 +81,7 @@ private:
     };
 
     void enqueueSend(std::string wire, bool highPriority);
-    int allocateOutboundStreamId() noexcept;
+    void enqueueSendBatch(std::vector<std::string> frames, bool highPriority);
     void readerLoop(std::string wsUrl, std::shared_ptr<std::atomic<bool>> cancelFlag);
     void writerLoop();
     void handleInstruction(GuacInstruction&& instr);
@@ -93,6 +97,8 @@ private:
     SyncGovernor syncGov_;
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> reachedConnected_{false};
+    std::atomic<bool> submittedRequired_{false};
     std::atomic<bool> speedMode_{true};
     std::atomic<bool> unencrypted_{false};
     std::atomic<uint32_t> nextOutboundStream_{0};
@@ -134,8 +140,8 @@ private:
     int nestDepth_ = 0;
     std::string tunnelUuid_;
     std::optional<int64_t> lastAckedSyncTs_;
-    bool reachedConnected_ = false;
     bool terminalErrorEmitted_ = false;
+    int preConnectNopCount_ = 0;
     int64_t fpsWindowStartMs_ = 0;
     int fpsFrames_ = 0;
 

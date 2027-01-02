@@ -114,8 +114,10 @@ bool GuacSession::connect(
     nestDepth_ = 0;
     tunnelUuid_.clear();
     lastAckedSyncTs_.reset();
-    reachedConnected_ = false;
+    reachedConnected_.store(false);
+    submittedRequired_.store(false);
     terminalErrorEmitted_ = false;
+    preConnectNopCount_ = 0;
     fpsWindowStartMs_ = nowMs();
     fpsFrames_ = 0;
 
@@ -234,6 +236,8 @@ void GuacSession::disconnect()
         std::lock_guard<std::mutex> lock(requiredMu_);
         pendingRequiredParams_.clear();
     }
+    reachedConnected_.store(false);
+    submittedRequired_.store(false);
 }
 
 void GuacSession::enqueueSend(std::string wire, bool highPriority)
@@ -261,9 +265,32 @@ void GuacSession::enqueueSend(std::string wire, bool highPriority)
     sendCv_.notify_one();
 }
 
+void GuacSession::enqueueSendBatch(std::vector<std::string> frames, bool highPriority)
+{
+    if (!running_.load()) {
+        for (std::string& f : frames) {
+            secureWipeString(f);
+        }
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(sendMu_);
+        auto& q = highPriority ? highQueue_ : bulkQueue_;
+        const size_t limit = highPriority ? 2048u : 512u;
+        for (std::string& f : frames) {
+            if (q.size() < limit) {
+                q.push_back(std::move(f));
+            } else {
+                secureWipeString(f);
+            }
+        }
+    }
+    sendCv_.notify_one();
+}
+
 void GuacSession::sendPointer(int x, int y, uint32_t buttonMask)
 {
-    if (!running_.load()) return;
+    if (!running_.load() || !reachedConnected_.load()) return;
     fb_.setCursorPosition(x, y);
 
     // Coalesce pure pointer movement (buttonMask == previous) while flushing clicks immediately
@@ -290,7 +317,7 @@ void GuacSession::sendPointer(int x, int y, uint32_t buttonMask)
 
 void GuacSession::sendKey(uint32_t keysym, bool pressed)
 {
-    if (!running_.load() || keysym == 0) return;
+    if (!running_.load() || !reachedConnected_.load() || keysym == 0) return;
     enqueueSend(
         serializeGuacInstruction("key", {std::to_string(keysym), pressed ? "1" : "0"}),
         true);
@@ -298,14 +325,14 @@ void GuacSession::sendKey(uint32_t keysym, bool pressed)
 
 int GuacSession::allocateOutboundStreamId() noexcept
 {
-    // libguac enforces GUAC_USER_MAX_STREAMS = 64 (valid indices 0..63); wrap strictly into 1..62.
+    // Matches guacamole-common-js Client.js (0, 1, 2, ...) while staying strictly below GUAC_USER_MAX_STREAMS = 64.
     const uint32_t id = nextOutboundStream_.fetch_add(1, std::memory_order_relaxed);
-    return 1 + static_cast<int>(id % 62u);
+    return static_cast<int>(id % 63u);
 }
 
 void GuacSession::sendClipboard(const std::string& utf8Text)
 {
-    if (!running_.load()) return;
+    if (!running_.load() || !reachedConnected_.load()) return;
     const size_t len = std::min(utf8Text.size(), kMaxClipBytes);
     const int streamId = allocateOutboundStreamId();
     const std::string sid = std::to_string(streamId);
@@ -324,7 +351,7 @@ void GuacSession::sendClipboard(const std::string& utf8Text)
 
 void GuacSession::sendResize(int width, int height, int /*dpi*/)
 {
-    if (!running_.load() || width < 320 || height < 240) return;
+    if (!running_.load() || !reachedConnected_.load() || width < 320 || height < 240) return;
     // Guacamole client-to-server `size` instruction takes 2 args: width, height
     enqueueSend(
         serializeGuacInstruction("size", {std::to_string(width), std::to_string(height)}),
@@ -352,6 +379,12 @@ void GuacSession::submitRequiredParams(const std::vector<std::pair<std::string, 
         }
     }
 
+    // Mark submitted BEFORE enqueuing so readerLoop() always observes it if guacd closes immediately.
+    submittedRequired_.store(true);
+
+    std::vector<std::string> batchFrames;
+    size_t submittedCount = 0;
+
     // Answer EVERY requested parameter (including empty strings such as blank domain)
     for (const std::string& paramName : requested) {
         if (paramName.empty()) continue;
@@ -363,28 +396,43 @@ void GuacSession::submitRequiredParams(const std::vector<std::pair<std::string, 
         const int streamId = allocateOutboundStreamId();
         const std::string sid = std::to_string(streamId);
 
-        enqueueSend(serializeGuacInstruction("argv", {sid, "text/plain", paramName}), true);
+        batchFrames.push_back(serializeGuacInstruction("argv", {sid, "text/plain", paramName}));
 
         size_t offset = 0;
+        size_t blobCount = 0;
         while (offset < val.size()) {
             const size_t chunk = std::min(kArgvChunkBytes, val.size() - offset);
             std::string b64 = base64Encode(
                 reinterpret_cast<const uint8_t*>(val.data() + offset), chunk);
             std::string blobWire = serializeGuacInstruction("blob", {sid, b64});
             secureWipeString(b64);
-            enqueueSend(std::move(blobWire), true);
+            batchFrames.push_back(std::move(blobWire));
             offset += chunk;
+            ++blobCount;
         }
 
-        enqueueSend(serializeGuacInstruction("end", {sid}), true);
+        batchFrames.push_back(serializeGuacInstruction("end", {sid}));
+
+        const size_t valBytes = val.size();
         secureWipeString(val);
+        ++submittedCount;
+
+        diagLog().info(
+            "guac",
+            "Submitted required param '" + paramName + "' (stream=" + sid
+                + ", bytes=" + std::to_string(valBytes)
+                + ", blobs=" + std::to_string(blobCount) + ")");
     }
 
     for (auto& kv : lookup) {
         secureWipeString(kv.second);
     }
 
-    diagLog().info("guac", "Submitted " + std::to_string(requested.size()) + " required parameter stream(s)");
+    if (!batchFrames.empty()) {
+        enqueueSendBatch(std::move(batchFrames), true);
+    }
+
+    diagLog().info("guac", "Submitted " + std::to_string(submittedCount) + " required parameter stream(s)");
     setTunnelState("authenticating");
     SessionStateEvent ev;
     ev.state = SessionState::Waiting;
@@ -440,6 +488,7 @@ void GuacSession::writerLoop()
     };
 
     while (running_.load()) {
+        std::deque<std::string> highBatch;
         std::string frame;
         {
             std::unique_lock<std::mutex> lock(sendMu_);
@@ -449,8 +498,7 @@ void GuacSession::writerLoop()
             if (!running_.load()) break;
 
             if (!highQueue_.empty()) {
-                frame = std::move(highQueue_.front());
-                highQueue_.pop_front();
+                highBatch.swap(highQueue_);
             } else if (hasPendingMove_) {
                 hasPendingMove_ = false;
                 frame = serializeGuacInstruction(
@@ -464,7 +512,22 @@ void GuacSession::writerLoop()
             }
         }
 
-        if (!frame.empty()) {
+        if (!highBatch.empty()) {
+            bool sendOk = true;
+            for (std::string& f : highBatch) {
+                if (!sendOk || !running_.load()) {
+                    secureWipeString(f);
+                    sendOk = false;
+                    continue;
+                }
+                if (!sendFrame(f)) {
+                    sendOk = false;
+                }
+            }
+            if (!sendOk) {
+                break;
+            }
+        } else if (!frame.empty()) {
             if (!sendFrame(frame)) {
                 break;
             }
@@ -595,9 +658,10 @@ void GuacSession::readerLoop(std::string wsUrl, std::shared_ptr<std::atomic<bool
     }
 
     if (wasRunning && !terminalErrorEmitted_) {
+        const bool connected = reachedConnected_.load();
         const auto reasonCode = parseGuacCloseReasonCode(closeInfo.closeReason);
         if (reasonCode.has_value()) {
-            if (*reasonCode == guac_status::kSuccess && reachedConnected_) {
+            if (*reasonCode == guac_status::kSuccess && connected) {
                 setTunnelState("closed");
                 diagLog().info("guac", "Guacamole tunnel closed cleanly (status 0)");
                 SessionStateEvent ev;
@@ -606,6 +670,30 @@ void GuacSession::readerLoop(std::string wsUrl, std::shared_ptr<std::atomic<bool
                 ev.detail = "The remote session ended cleanly.";
                 ev.statusCode = 0;
                 ev.isRetryable = false;
+                notifyStateEvent(ev);
+            } else if (*reasonCode == guac_status::kSuccess && !connected) {
+                setTunnelState("error");
+                SessionStateEvent ev;
+                ev.state = SessionState::Error;
+                ev.statusCode = guac_status::kSuccess;
+                ev.isRetryable = true;
+                if (submittedRequired_.load()) {
+                    diagLog().error(
+                        "guac",
+                        "Tunnel closed with status 0 immediately after submitting required credentials "
+                        "(ws close " + std::to_string(closeInfo.closeCode) + ")");
+                    ev.message = "Authentication failed or host closed";
+                    ev.detail = "The Guacamole server closed the session right after receiving your credentials. "
+                                "Verify the remote VNC/RDP password or check guacd logs.";
+                    ev.isAuthError = true;
+                } else {
+                    diagLog().error(
+                        "guac",
+                        "Tunnel closed with status 0 before remote display started "
+                        "(ws close " + std::to_string(closeInfo.closeCode) + ")");
+                    ev.message = "Connection closed by server";
+                    ev.detail = "The Guacamole server closed the tunnel before the remote display started.";
+                }
                 notifyStateEvent(ev);
             } else {
                 const GuacStatusInfo info = describeGuacStatus(*reasonCode, GuacErrorSource::Tunnel, closeInfo.closeReason);
@@ -628,11 +716,11 @@ void GuacSession::readerLoop(std::string wsUrl, std::shared_ptr<std::atomic<bool
             diagLog().error("guac", "WebSocket transport error: " + closeInfo.errorMessage);
             SessionStateEvent ev;
             ev.state = SessionState::Error;
-            ev.message = reachedConnected_ ? "Connection lost" : "Could not connect";
+            ev.message = connected ? "Connection lost" : "Could not connect";
             ev.detail = closeInfo.errorMessage;
             ev.isRetryable = true;
             notifyStateEvent(ev);
-        } else if (!closeInfo.closedCleanly || !reachedConnected_) {
+        } else if (!closeInfo.closedCleanly || !connected) {
             setTunnelState("error");
             if (closeInfo.closeCode == 1008) {
                 const GuacStatusInfo info = describeGuacStatus(
@@ -648,7 +736,7 @@ void GuacSession::readerLoop(std::string wsUrl, std::shared_ptr<std::atomic<bool
                 ev.isRetryable = false;
                 notifyStateEvent(ev);
             } else {
-                std::string detail = reachedConnected_
+                std::string detail = connected
                     ? "The connection to the Guacamole server was interrupted."
                     : "The Guacamole server closed the tunnel before the remote display started.";
                 if (closeInfo.closeCode != 0) {
@@ -661,7 +749,7 @@ void GuacSession::readerLoop(std::string wsUrl, std::shared_ptr<std::atomic<bool
                 diagLog().error("guac", detail);
                 SessionStateEvent ev;
                 ev.state = SessionState::Error;
-                ev.message = reachedConnected_ ? "Connection lost" : "Could not connect";
+                ev.message = connected ? "Connection lost" : "Could not connect";
                 ev.detail = std::move(detail);
                 ev.statusCode = guac_status::kUpstreamNotFound;
                 ev.isRetryable = true;
@@ -704,6 +792,14 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
     }
 
     if (op == "nop") {
+        if (!reachedConnected_.load()) {
+            ++preConnectNopCount_;
+            if (preConnectNopCount_ == 1 || (preConnectNopCount_ % 10) == 0) {
+                diagLog().info(
+                    "guac",
+                    "Pre-connect inbound nop (#" + std::to_string(preConnectNopCount_) + ")");
+            }
+        }
         enqueueSend(serializeGuacInstruction("nop"), true);
         return;
     }
@@ -737,8 +833,8 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
         const int64_t ts = parseInt64Arg(args, 0, 0);
         const int64_t now = nowMs();
 
-        if (!reachedConnected_) {
-            reachedConnected_ = true;
+        if (!reachedConnected_.load()) {
+            reachedConnected_.store(true);
             setTunnelState("connected");
             diagLog().info("guac", "Remote display ready (first sync received)");
             SessionStateEvent ev;
@@ -784,8 +880,8 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
                 stats_.remoteWidth = w;
                 stats_.remoteHeight = h;
             }
-            if (!reachedConnected_) {
-                reachedConnected_ = true;
+            if (!reachedConnected_.load()) {
+                reachedConnected_.store(true);
                 setTunnelState("connected");
                 diagLog().info("guac", "Remote display sized (" + std::to_string(w) + "x" + std::to_string(h) + ")");
                 SessionStateEvent ev;
@@ -793,6 +889,11 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
                 ev.message = "Connected";
                 notifyStateEvent(ev);
             }
+        } else if (!reachedConnected_.load()) {
+            diagLog().info(
+                "guac",
+                "Pre-connect inbound size (layer=" + std::to_string(layer)
+                    + ", " + std::to_string(w) + "x" + std::to_string(h) + ")");
         }
         return;
     }
@@ -819,6 +920,11 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
     }
 
     if (op == "audio" || op == "video") {
+        if (!reachedConnected_.load()) {
+            diagLog().info(
+                "guac",
+                "Pre-connect inbound " + op + " (stream=" + (args.empty() ? std::string("?") : args[0]) + ")");
+        }
         if (!args.empty()) {
             enqueueSend(serializeGuacInstruction("ack", {args[0], "BAD TYPE", "783"}), true);
         }
@@ -826,6 +932,11 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
     }
 
     if (op == "file" || op == "pipe" || op == "argv" || op == "body") {
+        if (!reachedConnected_.load()) {
+            diagLog().info(
+                "guac",
+                "Pre-connect inbound " + op + " (stream=" + (args.empty() ? std::string("?") : args[0]) + ")");
+        }
         if (!args.empty()) {
             enqueueSend(serializeGuacInstruction("ack", {args[0], "Unsupported", "256"}), true);
         }
@@ -840,6 +951,10 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
             diagLog().warn(
                 "guac",
                 "Inbound ack error on stream " + sid + " (code " + std::to_string(code) + "): " + msg);
+        } else if (!reachedConnected_.load()) {
+            diagLog().info(
+                "guac",
+                "Pre-connect inbound ack on stream " + sid + " (code 0): " + msg);
         }
         return;
     }
@@ -1027,8 +1142,13 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
     }
 
     if (op == "name") {
-        if (!args.empty() && callbacks_.onDesktopName) {
-            callbacks_.onDesktopName(args[0]);
+        if (!args.empty()) {
+            if (!reachedConnected_.load()) {
+                diagLog().info("guac", "Pre-connect inbound name: " + args[0]);
+            }
+            if (callbacks_.onDesktopName) {
+                callbacks_.onDesktopName(args[0]);
+            }
         }
         return;
     }
@@ -1076,6 +1196,12 @@ void GuacSession::handleInstruction(GuacInstruction&& instr)
             notifyStateEvent(ev);
         }
         return;
+    }
+
+    if (!reachedConnected_.load()) {
+        diagLog().info(
+            "guac",
+            "Pre-connect inbound opcode '" + op + "' (" + std::to_string(args.size()) + " arg(s))");
     }
 }
 
