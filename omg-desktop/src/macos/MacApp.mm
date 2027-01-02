@@ -26,6 +26,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <map>
 #include <memory>
@@ -132,6 +133,16 @@ NSView* makeCardView(CGFloat radius = 10.0)
     return v;
 }
 
+NSView* makeDividerView()
+{
+    NSView* d = [[NSView alloc] initWithFrame:NSZeroRect];
+    d.translatesAutoresizingMaskIntoConstraints = NO;
+    d.wantsLayer = YES;
+    d.layer.backgroundColor = kBorderColor().CGColor;
+    [d.heightAnchor constraintEqualToConstant:1.0].active = YES;
+    return d;
+}
+
 NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
 {
     NSTextField* lbl = [NSTextField labelWithString:title];
@@ -149,7 +160,7 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
 
 } // namespace
 
-// Table view that fires doubleAction when Return/Enter is pressed (avoids keyEquivalent collision!)
+// Table view that fires doubleAction when Return/Enter is pressed
 @interface OmgActionTableView : NSTableView
 @end
 
@@ -166,7 +177,7 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
 }
 @end
 
-// Helper object representing one dynamic field inside the dark credential sheet
+// Helper representing one dynamic field inside the dark credential sheet
 @interface OmgCredFieldEntry : NSObject
 @property (nonatomic, copy) NSString* paramName;
 @property (nonatomic, assign) BOOL isSecret;
@@ -254,35 +265,233 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
 }
 @end
 
+// Dark window-attached Add / Edit Server sheet controller
+typedef NS_ENUM(NSInteger, OmgServerEditorResponse) {
+    OmgServerEditorResponseCancel = 0,
+    OmgServerEditorResponseSave = 1,
+    OmgServerEditorResponseDelete = 2,
+};
+
+@interface OmgServerEditorSheetController : NSObject
+@property (nonatomic, strong) NSWindow* sheetWindow;
+@property (nonatomic, assign) NSWindow* hostWindow;
+@property (nonatomic, assign) BOOL isEditing;
+@property (nonatomic, assign) BOOL isPassRevealed;
+@property (nonatomic, strong) NSSegmentedControl* kindSegment;
+@property (nonatomic, strong) NSTextField* errorLabel;
+@property (nonatomic, strong) NSTextField* editName;
+@property (nonatomic, strong) NSTextField* lblAddr;
+@property (nonatomic, strong) NSTextField* editAddr;
+@property (nonatomic, strong) NSView* userGroup;
+@property (nonatomic, strong) NSTextField* editUser;
+@property (nonatomic, strong) NSTextField* lblPass;
+@property (nonatomic, strong) NSSecureTextField* editPassSecure;
+@property (nonatomic, strong) NSTextField* editPassPlain;
+@property (nonatomic, strong) NSButton* btnPassToggle;
+@property (nonatomic, strong) NSButton* chkRemember;
+@property (nonatomic, strong) NSButton* btnSave;
+- (void)applyKindUi;
+- (NSString*)currentPassword;
+- (void)wipeSecrets;
+- (void)onKindChanged:(id)sender;
+- (void)onTogglePass:(id)sender;
+- (void)onSave:(id)sender;
+- (void)onDelete:(id)sender;
+- (void)onCancel:(id)sender;
+@end
+
+@implementation OmgServerEditorSheetController
+- (void)applyKindUi
+{
+    const BOOL isVnc = (self.kindSegment.selectedSegment == 1);
+    self.lblAddr.stringValue = isVnc ? @"VNC HOST & PORT" : @"SERVER URL";
+    self.editAddr.placeholderString = isVnc ? @"e.g. 192.168.1.50:5900" : @"e.g. home.example.ts.net:8459";
+    self.userGroup.hidden = isVnc;
+    self.lblPass.stringValue = isVnc ? @"VNC PASSWORD (OPTIONAL)" : @"PASSWORD";
+    if (isVnc) {
+        self.btnSave.title = self.isEditing ? @"Save" : @"Save & Connect";
+    } else {
+        self.btnSave.title = @"Save & Sign In";
+    }
+}
+
+- (NSString*)currentPassword
+{
+    if (self.isPassRevealed) {
+        return self.editPassPlain.stringValue ?: @"";
+    }
+    return self.editPassSecure.stringValue ?: @"";
+}
+
+- (void)wipeSecrets
+{
+    if (self.editPassSecure) self.editPassSecure.stringValue = @"";
+    if (self.editPassPlain) self.editPassPlain.stringValue = @"";
+}
+
+- (void)onKindChanged:(id)sender
+{
+    (void)sender;
+    [self applyKindUi];
+}
+
+- (void)onTogglePass:(id)sender
+{
+    (void)sender;
+    if (self.isPassRevealed) {
+        self.editPassSecure.stringValue = self.editPassPlain.stringValue ?: @"";
+        self.editPassPlain.stringValue = @"";
+        self.editPassPlain.hidden = YES;
+        self.editPassSecure.hidden = NO;
+        self.isPassRevealed = NO;
+        self.btnPassToggle.title = @"Show";
+        [self.sheetWindow makeFirstResponder:self.editPassSecure];
+    } else {
+        self.editPassPlain.stringValue = self.editPassSecure.stringValue ?: @"";
+        self.editPassSecure.stringValue = @"";
+        self.editPassSecure.hidden = YES;
+        self.editPassPlain.hidden = NO;
+        self.isPassRevealed = YES;
+        self.btnPassToggle.title = @"Hide";
+        [self.sheetWindow makeFirstResponder:self.editPassPlain];
+    }
+}
+
+- (void)onSave:(id)sender
+{
+    (void)sender;
+    const std::string addr = omg::trim(fromNS(self.editAddr.stringValue));
+    if (addr.empty()) {
+        const BOOL isVnc = (self.kindSegment.selectedSegment == 1);
+        self.errorLabel.stringValue = isVnc
+            ? @"Please enter a VNC host and port (e.g. 192.168.1.50:5900)."
+            : @"Please enter your Apache Guacamole server URL.";
+        self.errorLabel.hidden = NO;
+        [self.sheetWindow makeFirstResponder:self.editAddr];
+        return;
+    }
+    if (self.hostWindow && self.sheetWindow) {
+        [self.hostWindow endSheet:self.sheetWindow returnCode:OmgServerEditorResponseSave];
+    }
+}
+
+- (void)onDelete:(id)sender
+{
+    (void)sender;
+    if (self.hostWindow && self.sheetWindow) {
+        [self.hostWindow endSheet:self.sheetWindow returnCode:OmgServerEditorResponseDelete];
+    }
+}
+
+- (void)onCancel:(id)sender
+{
+    (void)sender;
+    if (self.hostWindow && self.sheetWindow) {
+        [self.hostWindow endSheet:self.sheetWindow returnCode:OmgServerEditorResponseCancel];
+    }
+}
+@end
+
+// Dark window-attached Settings sheet controller
+typedef NS_ENUM(NSInteger, OmgSettingsResponse) {
+    OmgSettingsResponseClose = 0,
+    OmgSettingsResponseAddServer = 1,
+    OmgSettingsResponseEditServer = 2,
+    OmgSettingsResponseDeleteServer = 3,
+    OmgSettingsResponseOpenLog = 4,
+    OmgSettingsResponseClearAll = 5,
+};
+
+@interface OmgSettingsSheetController : NSObject
+@property (nonatomic, strong) NSWindow* sheetWindow;
+@property (nonatomic, assign) NSWindow* hostWindow;
+@property (nonatomic, copy) void (^onSpeedToggle)(BOOL enabled);
+@property (nonatomic, copy) void (^onCasChanged)(int level);
+@property (nonatomic, copy) void (^onFitToggle)(BOOL enabled);
+@property (nonatomic, copy) void (^onClipToggle)(BOOL enabled);
+@property (nonatomic, copy) void (^onSwapCmdToggle)(BOOL enabled);
+- (void)onAddServer:(id)sender;
+- (void)onEditServer:(id)sender;
+- (void)onDeleteServer:(id)sender;
+- (void)onOpenLog:(id)sender;
+- (void)onClearAll:(id)sender;
+- (void)onDone:(id)sender;
+- (void)onSpeedChanged:(NSButton*)sender;
+- (void)onCasSegment:(NSSegmentedControl*)sender;
+- (void)onFitChanged:(NSButton*)sender;
+- (void)onClipChanged:(NSButton*)sender;
+- (void)onSwapCmdChanged:(NSButton*)sender;
+@end
+
+@implementation OmgSettingsSheetController
+- (void)finishWith:(OmgSettingsResponse)code
+{
+    if (self.hostWindow && self.sheetWindow) {
+        [self.hostWindow endSheet:self.sheetWindow returnCode:code];
+    }
+}
+- (void)onAddServer:(id)sender { (void)sender; [self finishWith:OmgSettingsResponseAddServer]; }
+- (void)onEditServer:(id)sender { (void)sender; [self finishWith:OmgSettingsResponseEditServer]; }
+- (void)onDeleteServer:(id)sender { (void)sender; [self finishWith:OmgSettingsResponseDeleteServer]; }
+- (void)onOpenLog:(id)sender { (void)sender; [self finishWith:OmgSettingsResponseOpenLog]; }
+- (void)onClearAll:(id)sender { (void)sender; [self finishWith:OmgSettingsResponseClearAll]; }
+- (void)onDone:(id)sender { (void)sender; [self finishWith:OmgSettingsResponseClose]; }
+- (void)onSpeedChanged:(NSButton*)sender { if (self.onSpeedToggle) self.onSpeedToggle(sender.state == NSControlStateValueOn); }
+- (void)onCasSegment:(NSSegmentedControl*)sender { if (self.onCasChanged) self.onCasChanged(static_cast<int>(sender.selectedSegment)); }
+- (void)onFitChanged:(NSButton*)sender { if (self.onFitToggle) self.onFitToggle(sender.state == NSControlStateValueOn); }
+- (void)onClipChanged:(NSButton*)sender { if (self.onClipToggle) self.onClipToggle(sender.state == NSControlStateValueOn); }
+- (void)onSwapCmdChanged:(NSButton*)sender { if (self.onSwapCmdToggle) self.onSwapCmdToggle(sender.state == NSControlStateValueOn); }
+@end
+
 @interface OmgAppDelegate : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate, NSTextFieldDelegate>
 @end
 
 @implementation OmgAppDelegate {
     NSWindow* _window;
+    NSView* _onboardingView;
     NSView* _launcherView;
     NSView* _sessionView;
     OmgMetalView* _metalView;
 
-    // Launcher controls
+    // State A — First-Run Onboarding controls
+    NSSegmentedControl* _obKindSegment;
+    NSTextField* _obEditName;
+    NSTextField* _obLblAddr;
+    NSTextField* _obEditAddr;
+    NSView* _obUserGroup;
+    NSTextField* _obEditUser;
+    NSTextField* _obLblPass;
+    NSSecureTextField* _obEditPassSecure;
+    NSTextField* _obEditPassPlain;
+    NSButton* _obBtnPassToggle;
+    BOOL _obPassRevealed;
+    NSButton* _obChkRemember;
+    NSButton* _obBtnPrimary;
+    NSTextField* _obStatus;
+
+    // State B — Everyday Launcher controls (Left sidebar + Full-height Right pane)
     OmgActionTableView* _profileTable;
-    NSTextField* _lblProfilesEmpty;
-    NSSegmentedControl* _kindSegment;
-    NSTextField* _lblAddr;
-    NSTextField* _lblUser;
-    NSTextField* _lblPass;
-    NSTextField* _editName;
-    NSTextField* _editAddr;
-    NSTextField* _editUser;
-    NSSecureTextField* _editPass;
-    NSButton* _chkRemember;
-    NSButton* _btnConnect;
-    NSButton* _btnDelete;
-    NSTextField* _lblConnsHeader;
+    BOOL _suppressProfileSel;
+    NSTextField* _rightProtoPill;
+    NSTextField* _rightTitle;
+    NSTextField* _rightAddr;
     NSTextField* _editFilter;
+    NSLayoutConstraint* _filterWidthConstraint;
+    NSButton* _btnRightRefresh;
+    NSButton* _btnRightEdit;
+
+    // Right pane Guac container
+    NSView* _rightGuacContainer;
     NSScrollView* _connScroll;
     OmgActionTableView* _connTable;
     NSTextField* _lblConnsEmpty;
     NSButton* _btnOpenConn;
+
+    // Right pane Direct VNC container
+    NSView* _rightVncContainer;
+    NSTextField* _vncHeroTitle;
+    NSTextField* _vncHeroAddr;
+
     NSTextField* _lblStatus;
 
     // Session toolbar
@@ -318,13 +527,19 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     size_t _diagLastCount;
     int64_t _diagLastTs;
 
-    // Active credential sheet controller (retained while sheet is visible)
+    // Retained active sheet controllers
     OmgCredSheetController* _activeSheetCtrl;
+    OmgServerEditorSheetController* _activeServerSheetCtrl;
+    OmgSettingsSheetController* _activeSettingsSheetCtrl;
 
     omg::ConfigStore _config;
     omg::HttpClient _http;
     std::string _selectedProfileId;
-    omg::ProfileKind _editingKind;
+    std::string _activeAuthProfileId;
+    std::string _authInProgressProfileId;
+    std::string _queuedSignInProfileId;
+    std::string _lastSignInErrorProfileId;
+    std::string _lastSignInError;
     omg::GuacAuthSession _activeAuth;
     std::vector<omg::GuacConnectionItem> _allConns;
     std::vector<omg::GuacConnectionItem> _filteredConns;
@@ -391,6 +606,8 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     NSMenuItem* appItem = [[NSMenuItem alloc] init];
     [mainMenu addItem:appItem];
     NSMenu* appMenu = [[NSMenu alloc] initWithTitle:@"OpenMobileGuac Desktop"];
+    [appMenu addItemWithTitle:@"Settings..." action:@selector(onOpenSettings:) keyEquivalent:@","];
+    [appMenu addItemWithTitle:@"Add Server..." action:@selector(onAddServer:) keyEquivalent:@"n"];
     [appMenu addItemWithTitle:@"Diagnostics & Session Log" action:@selector(onOpenDiagnostics:) keyEquivalent:@"l"];
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"Quit OpenMobileGuac Desktop" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -424,6 +641,8 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     (void)notification;
     _shuttingDown.store(false);
     _authInProgress = NO;
+    _obPassRevealed = NO;
+    _suppressProfileSel = NO;
     _tlsAbort = false;
     _tlsRequestActive = false;
     _tlsDone = false;
@@ -519,22 +738,21 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     _window.delegate = self;
     [_window center];
 
+    [self buildOnboardingUi];
     [self buildLauncherUi];
     [self buildSessionUi];
 
-    _window.contentView = _launcherView;
+    [self syncLauncherContentView];
     [_window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 
     if (!_config.profiles().empty()) {
-        _selectedProfileId = _config.profiles()[0].id;
-        [_profileTable reloadData];
-        [_profileTable selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
-        [self loadProfileIntoEditor:&_config.profiles()[0]];
+        [self reloadProfileTable];
+        [self selectProfileById:_config.profiles()[0].id autoLoad:YES];
     } else {
-        [self loadProfileIntoEditor:nullptr];
+        [self applyOnboardingKindUi];
+        [_window makeFirstResponder:_obEditAddr];
     }
-    [self updateEmptyStates];
 
     _lastPasteboardCount = [NSPasteboard generalPasteboard].changeCount;
     _uiTimer = [NSTimer scheduledTimerWithTimeInterval:0.4 target:self selector:@selector(onTick:) userInfo:nil repeats:YES];
@@ -549,7 +767,9 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
 - (void)windowDidResignKey:(NSNotification*)notification
 {
     (void)notification;
-    if (_metalView) [_metalView releaseAllInputs];
+    if (_metalView && _session && _sessionState == omg::SessionState::Connected) {
+        [_metalView releaseAllInputs];
+    }
 }
 
 - (void)applicationWillTerminate:(NSNotification*)notification
@@ -574,14 +794,14 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
         _authThread.join();
     }
 
-    // Best-effort Guacamole logout and secret wiping on terminate
     if (!_activeAuth.authToken.empty() && !_activeAuth.baseUrl.empty()) {
         omg::guacLogout(_http, _activeAuth);
     }
     omg::secureWipeString(_activeAuth.authToken);
     omg::secureWipeString(_lastVncProfile.password);
     [self clearStagedRememberParams];
-    if (_editPass) _editPass.stringValue = @"";
+    if (_obEditPassSecure) _obEditPassSecure.stringValue = @"";
+    if (_obEditPassPlain) _obEditPassPlain.stringValue = @"";
 
     _config.prefs().windowWidth = static_cast<int>(_window.frame.size.width);
     _config.prefs().windowHeight = static_cast<int>(_window.frame.size.height);
@@ -608,25 +828,217 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     return b;
 }
 
+// ============================================================================
+// State A — First-Run Onboarding View (when no servers exist yet)
+// ============================================================================
+
+- (void)buildOnboardingUi
+{
+    _onboardingView = [[NSView alloc] initWithFrame:_window.contentView.bounds];
+    _onboardingView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+    NSView* card = makeCardView(12.0);
+    [_onboardingView addSubview:card];
+
+    NSStackView* stack = [[NSStackView alloc] initWithFrame:NSZeroRect];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.spacing = 10;
+
+    // Centered hero header (icon + welcome title + subtitle)
+    NSStackView* hdrStack = [[NSStackView alloc] initWithFrame:NSZeroRect];
+    hdrStack.translatesAutoresizingMaskIntoConstraints = NO;
+    hdrStack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    hdrStack.alignment = NSLayoutAttributeCenterX;
+    hdrStack.spacing = 6;
+
+    NSImage* appIcon = NSApp.applicationIconImage;
+    if (appIcon) {
+        NSImageView* iconView = [[NSImageView alloc] initWithFrame:NSZeroRect];
+        iconView.translatesAutoresizingMaskIntoConstraints = NO;
+        iconView.image = appIcon;
+        iconView.imageScaling = NSImageScaleProportionallyUpOrDown;
+        [iconView.widthAnchor constraintEqualToConstant:44].active = YES;
+        [iconView.heightAnchor constraintEqualToConstant:44].active = YES;
+        [hdrStack addArrangedSubview:iconView];
+    }
+
+    NSTextField* title = [self makeLabel:@"Welcome to OpenMobileGuac Desktop" size:18 bold:YES muted:NO];
+    title.alignment = NSTextAlignmentCenter;
+    NSTextField* subtitle = [self makeLabel:@"Add your Apache Guacamole server or a Direct VNC host to get started." size:12 bold:NO muted:YES];
+    subtitle.alignment = NSTextAlignmentCenter;
+    subtitle.maximumNumberOfLines = 2;
+    subtitle.lineBreakMode = NSLineBreakByWordWrapping;
+    [hdrStack addArrangedSubview:title];
+    [hdrStack addArrangedSubview:subtitle];
+
+    [stack addArrangedSubview:hdrStack];
+    [hdrStack.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+    [stack setCustomSpacing:16 afterView:hdrStack];
+
+    _obKindSegment = [NSSegmentedControl segmentedControlWithLabels:@[@"Apache Guacamole", @"Direct VNC"]
+                                                       trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                             target:self
+                                                             action:@selector(onOnboardingKindChanged:)];
+    _obKindSegment.translatesAutoresizingMaskIntoConstraints = NO;
+    _obKindSegment.selectedSegment = 0;
+    [stack addArrangedSubview:_obKindSegment];
+    [_obKindSegment.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+    [stack setCustomSpacing:14 afterView:_obKindSegment];
+
+    NSTextField* lName = [self makeLabel:@"LABEL" size:10 bold:YES muted:YES];
+    _obEditName = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    _obEditName.translatesAutoresizingMaskIntoConstraints = NO;
+    _obEditName.placeholderString = @"e.g. Home Server";
+    _obEditName.target = self;
+    _obEditName.action = @selector(onSubmitOnboarding:);
+    [stack addArrangedSubview:lName];
+    [stack addArrangedSubview:_obEditName];
+    [_obEditName.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    _obLblAddr = [self makeLabel:@"SERVER URL" size:10 bold:YES muted:YES];
+    _obEditAddr = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    _obEditAddr.translatesAutoresizingMaskIntoConstraints = NO;
+    _obEditAddr.placeholderString = @"e.g. home.example.ts.net:8459";
+    _obEditAddr.target = self;
+    _obEditAddr.action = @selector(onSubmitOnboarding:);
+    [stack addArrangedSubview:_obLblAddr];
+    [stack addArrangedSubview:_obEditAddr];
+    [_obEditAddr.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    // Username container (cleanly collapses when hidden in Direct VNC mode)
+    NSStackView* userGroup = [[NSStackView alloc] initWithFrame:NSZeroRect];
+    userGroup.translatesAutoresizingMaskIntoConstraints = NO;
+    userGroup.orientation = NSUserInterfaceLayoutOrientationVertical;
+    userGroup.alignment = NSLayoutAttributeLeading;
+    userGroup.spacing = 6;
+    NSTextField* lUser = [self makeLabel:@"USERNAME" size:10 bold:YES muted:YES];
+    _obEditUser = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    _obEditUser.translatesAutoresizingMaskIntoConstraints = NO;
+    _obEditUser.placeholderString = @"Username";
+    _obEditUser.target = self;
+    _obEditUser.action = @selector(onSubmitOnboarding:);
+    [userGroup addArrangedSubview:lUser];
+    [userGroup addArrangedSubview:_obEditUser];
+    [_obEditUser.widthAnchor constraintEqualToAnchor:userGroup.widthAnchor].active = YES;
+    _obUserGroup = userGroup;
+    [stack addArrangedSubview:_obUserGroup];
+    [_obUserGroup.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    // Password + Show/Hide toggle
+    _obLblPass = [self makeLabel:@"PASSWORD" size:10 bold:YES muted:YES];
+    [stack addArrangedSubview:_obLblPass];
+
+    NSView* passRow = [[NSView alloc] initWithFrame:NSZeroRect];
+    passRow.translatesAutoresizingMaskIntoConstraints = NO;
+    _obEditPassSecure = [[NSSecureTextField alloc] initWithFrame:NSZeroRect];
+    _obEditPassSecure.translatesAutoresizingMaskIntoConstraints = NO;
+    _obEditPassSecure.placeholderString = @"Password";
+    _obEditPassSecure.target = self;
+    _obEditPassSecure.action = @selector(onSubmitOnboarding:);
+
+    _obEditPassPlain = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    _obEditPassPlain.translatesAutoresizingMaskIntoConstraints = NO;
+    _obEditPassPlain.placeholderString = @"Password";
+    _obEditPassPlain.hidden = YES;
+    _obEditPassPlain.target = self;
+    _obEditPassPlain.action = @selector(onSubmitOnboarding:);
+
+    _obBtnPassToggle = [self makeButton:@"Show" action:@selector(onOnboardingTogglePass:) primary:NO];
+
+    [passRow addSubview:_obEditPassSecure];
+    [passRow addSubview:_obEditPassPlain];
+    [passRow addSubview:_obBtnPassToggle];
+    [NSLayoutConstraint activateConstraints:@[
+        [_obEditPassSecure.leadingAnchor constraintEqualToAnchor:passRow.leadingAnchor],
+        [_obEditPassSecure.topAnchor constraintEqualToAnchor:passRow.topAnchor],
+        [_obEditPassSecure.bottomAnchor constraintEqualToAnchor:passRow.bottomAnchor],
+        [_obEditPassSecure.trailingAnchor constraintEqualToAnchor:_obBtnPassToggle.leadingAnchor constant:-6],
+
+        [_obEditPassPlain.leadingAnchor constraintEqualToAnchor:_obEditPassSecure.leadingAnchor],
+        [_obEditPassPlain.trailingAnchor constraintEqualToAnchor:_obEditPassSecure.trailingAnchor],
+        [_obEditPassPlain.topAnchor constraintEqualToAnchor:_obEditPassSecure.topAnchor],
+        [_obEditPassPlain.bottomAnchor constraintEqualToAnchor:_obEditPassSecure.bottomAnchor],
+
+        [_obBtnPassToggle.trailingAnchor constraintEqualToAnchor:passRow.trailingAnchor],
+        [_obBtnPassToggle.centerYAnchor constraintEqualToAnchor:_obEditPassSecure.centerYAnchor],
+        [_obBtnPassToggle.widthAnchor constraintEqualToConstant:58],
+    ]];
+    [stack addArrangedSubview:passRow];
+    [passRow.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    _obChkRemember = [NSButton checkboxWithTitle:@"Remember password (encrypted vault)" target:nil action:nil];
+    _obChkRemember.translatesAutoresizingMaskIntoConstraints = NO;
+    _obChkRemember.state = NSControlStateValueOn;
+    [stack addArrangedSubview:_obChkRemember];
+    [stack setCustomSpacing:14 afterView:_obChkRemember];
+
+    _obBtnPrimary = [self makeButton:@"Save & Sign In" action:@selector(onSubmitOnboarding:) primary:YES];
+    _obBtnPrimary.controlSize = NSControlSizeLarge;
+    [stack addArrangedSubview:_obBtnPrimary];
+    [_obBtnPrimary.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    _obStatus = [self makeLabel:@"" size:11 bold:NO muted:YES];
+    _obStatus.alignment = NSTextAlignmentCenter;
+    [stack addArrangedSubview:_obStatus];
+    [_obStatus.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    [card addSubview:stack];
+
+    // Compact footer at bottom of window
+    NSTextField* obStorage = [self makeLabel:toNS(_config.storageLabel()) size:11 bold:NO muted:YES];
+    NSButton* obLogBtn = [self makeButton:@"Log" action:@selector(onOpenDiagnostics:) primary:NO];
+    [_onboardingView addSubview:obStorage];
+    [_onboardingView addSubview:obLogBtn];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:_onboardingView.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:_onboardingView.centerYAnchor constant:-12],
+        [card.widthAnchor constraintEqualToConstant:520],
+
+        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:26],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-22],
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:28],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-28],
+
+        [obStorage.leadingAnchor constraintEqualToAnchor:_onboardingView.leadingAnchor constant:20],
+        [obStorage.bottomAnchor constraintEqualToAnchor:_onboardingView.bottomAnchor constant:-14],
+
+        [obLogBtn.trailingAnchor constraintEqualToAnchor:_onboardingView.trailingAnchor constant:-20],
+        [obLogBtn.centerYAnchor constraintEqualToAnchor:obStorage.centerYAnchor],
+    ]];
+}
+
+// ============================================================================
+// State B — Everyday Launcher View (Left Column + Full-Height Right Pane)
+// ============================================================================
+
 - (void)buildLauncherUi
 {
     _launcherView = [[NSView alloc] initWithFrame:_window.contentView.bounds];
     _launcherView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
-    NSView* sidebarCard = makeCardView();
-    NSView* editorCard = makeCardView();
-    NSView* connsCard = makeCardView();
-
-    _lblStatus = [self makeLabel:@"Ready — enter your Guacamole server or Direct VNC host and press Return." size:12 bold:NO muted:YES];
+    NSView* sidebarCard = makeCardView(10.0);
+    NSView* rightCard = makeCardView(10.0);
+    _lblStatus = [self makeLabel:@"" size:11 bold:NO muted:YES];
 
     [_launcherView addSubview:sidebarCard];
-    [_launcherView addSubview:editorCard];
-    [_launcherView addSubview:connsCard];
+    [_launcherView addSubview:rightCard];
     [_launcherView addSubview:_lblStatus];
 
-    // ---- Sidebar Card ----
-    NSTextField* brand = [self makeLabel:@"OpenMobileGuac" size:16 bold:YES muted:NO];
-    NSTextField* brandSub = [self makeLabel:[NSString stringWithFormat:@"Desktop v%s", OMG_DESKTOP_VERSION] size:11 bold:NO muted:YES];
+    // ---- Left Column (~270pt wide) ----
+    NSImageView* sideIcon = [[NSImageView alloc] initWithFrame:NSZeroRect];
+    sideIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    sideIcon.image = NSApp.applicationIconImage;
+    sideIcon.imageScaling = NSImageScaleProportionallyUpOrDown;
+
+    NSTextField* brand = [self makeLabel:@"OpenMobileGuac" size:14 bold:YES muted:NO];
+    NSTextField* verBadge = makePillBadge(
+        [NSString stringWithFormat:@"v%s", OMG_DESKTOP_VERSION], kBgSurface2(), kTextMuted());
+    verBadge.layer.borderColor = kBorderColor().CGColor;
+
+    NSTextField* serversHdr = [self makeLabel:@"SERVERS" size:10 bold:YES muted:YES];
 
     NSScrollView* pScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
     pScroll.translatesAutoresizingMaskIntoConstraints = NO;
@@ -644,160 +1056,80 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     [_profileTable addTableColumn:pCol];
     _profileTable.dataSource = self;
     _profileTable.delegate = self;
-    _profileTable.doubleAction = @selector(onSignInOrConnect:);
+    _profileTable.doubleAction = @selector(onProfileDoubleClick:);
     _profileTable.target = self;
     pScroll.documentView = _profileTable;
 
-    _lblProfilesEmpty = [self makeLabel:@"No saved servers yet.\nClick + Guac or + VNC below." size:12 bold:NO muted:YES];
-    _lblProfilesEmpty.alignment = NSTextAlignmentCenter;
+    NSButton* btnAdd = [self makeButton:@"+ Add Server" action:@selector(onAddServer:) primary:YES];
+    NSButton* btnSettings = [self makeButton:@"Settings" action:@selector(onOpenSettings:) primary:NO];
 
-    NSButton* btnAddG = [self makeButton:@"+ Guac" action:@selector(onNewGuac:) primary:NO];
-    NSButton* btnAddV = [self makeButton:@"+ VNC" action:@selector(onNewVnc:) primary:NO];
-    _btnDelete = [self makeButton:@"Delete" action:@selector(onDeleteProfile:) primary:NO];
-
-    NSStackView* sideBtns = [NSStackView stackViewWithViews:@[btnAddG, btnAddV, _btnDelete]];
-    sideBtns.translatesAutoresizingMaskIntoConstraints = NO;
-    sideBtns.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    sideBtns.distribution = NSStackViewDistributionFillEqually;
-    sideBtns.spacing = 6;
-
+    [sidebarCard addSubview:sideIcon];
     [sidebarCard addSubview:brand];
-    [sidebarCard addSubview:brandSub];
+    [sidebarCard addSubview:verBadge];
+    [sidebarCard addSubview:serversHdr];
     [sidebarCard addSubview:pScroll];
-    [sidebarCard addSubview:_lblProfilesEmpty];
-    [sidebarCard addSubview:sideBtns];
+    [sidebarCard addSubview:btnAdd];
+    [sidebarCard addSubview:btnSettings];
 
     [NSLayoutConstraint activateConstraints:@[
-        [brand.topAnchor constraintEqualToAnchor:sidebarCard.topAnchor constant:16],
-        [brand.leadingAnchor constraintEqualToAnchor:sidebarCard.leadingAnchor constant:16],
-        [brand.trailingAnchor constraintEqualToAnchor:sidebarCard.trailingAnchor constant:-16],
+        [sideIcon.topAnchor constraintEqualToAnchor:sidebarCard.topAnchor constant:16],
+        [sideIcon.leadingAnchor constraintEqualToAnchor:sidebarCard.leadingAnchor constant:14],
+        [sideIcon.widthAnchor constraintEqualToConstant:26],
+        [sideIcon.heightAnchor constraintEqualToConstant:26],
 
-        [brandSub.topAnchor constraintEqualToAnchor:brand.bottomAnchor constant:2],
-        [brandSub.leadingAnchor constraintEqualToAnchor:brand.leadingAnchor],
-        [brandSub.trailingAnchor constraintEqualToAnchor:brand.trailingAnchor],
+        [brand.centerYAnchor constraintEqualToAnchor:sideIcon.centerYAnchor],
+        [brand.leadingAnchor constraintEqualToAnchor:sideIcon.trailingAnchor constant:8],
 
-        [pScroll.topAnchor constraintEqualToAnchor:brandSub.bottomAnchor constant:12],
+        [verBadge.centerYAnchor constraintEqualToAnchor:sideIcon.centerYAnchor],
+        [verBadge.trailingAnchor constraintEqualToAnchor:sidebarCard.trailingAnchor constant:-14],
+        [verBadge.widthAnchor constraintGreaterThanOrEqualToConstant:46],
+        [verBadge.heightAnchor constraintEqualToConstant:18],
+
+        [serversHdr.topAnchor constraintEqualToAnchor:sideIcon.bottomAnchor constant:16],
+        [serversHdr.leadingAnchor constraintEqualToAnchor:sidebarCard.leadingAnchor constant:14],
+
+        [pScroll.topAnchor constraintEqualToAnchor:serversHdr.bottomAnchor constant:8],
         [pScroll.leadingAnchor constraintEqualToAnchor:sidebarCard.leadingAnchor constant:12],
         [pScroll.trailingAnchor constraintEqualToAnchor:sidebarCard.trailingAnchor constant:-12],
-        [pScroll.bottomAnchor constraintEqualToAnchor:sideBtns.topAnchor constant:-12],
+        [pScroll.bottomAnchor constraintEqualToAnchor:btnAdd.topAnchor constant:-12],
 
-        [_lblProfilesEmpty.centerXAnchor constraintEqualToAnchor:pScroll.centerXAnchor],
-        [_lblProfilesEmpty.centerYAnchor constraintEqualToAnchor:pScroll.centerYAnchor],
-        [_lblProfilesEmpty.widthAnchor constraintLessThanOrEqualToAnchor:pScroll.widthAnchor constant:-16],
+        [btnAdd.leadingAnchor constraintEqualToAnchor:sidebarCard.leadingAnchor constant:12],
+        [btnAdd.bottomAnchor constraintEqualToAnchor:sidebarCard.bottomAnchor constant:-14],
 
-        [sideBtns.leadingAnchor constraintEqualToAnchor:sidebarCard.leadingAnchor constant:12],
-        [sideBtns.trailingAnchor constraintEqualToAnchor:sidebarCard.trailingAnchor constant:-12],
-        [sideBtns.bottomAnchor constraintEqualToAnchor:sidebarCard.bottomAnchor constant:-14],
+        [btnSettings.leadingAnchor constraintEqualToAnchor:btnAdd.trailingAnchor constant:8],
+        [btnSettings.trailingAnchor constraintEqualToAnchor:sidebarCard.trailingAnchor constant:-12],
+        [btnSettings.centerYAnchor constraintEqualToAnchor:btnAdd.centerYAnchor],
+        [btnSettings.widthAnchor constraintEqualToConstant:82],
     ]];
 
-    // ---- Editor Card ----
-    NSTextField* editHdr = [self makeLabel:@"Server Connection" size:13 bold:YES muted:NO];
-    _kindSegment = [NSSegmentedControl segmentedControlWithLabels:@[@"Apache Guacamole", @"Direct VNC"]
-                                                     trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                           target:self
-                                                           action:@selector(onKindSegmentChanged:)];
-    _kindSegment.translatesAutoresizingMaskIntoConstraints = NO;
-    _kindSegment.selectedSegment = 0;
+    // ---- Full-Height Right Pane (NO top credential form!) ----
+    _rightProtoPill = makePillBadge(@"GUAC", kAccentSoft(), kAccentColor());
+    _rightTitle = [self makeLabel:@"Server" size:15 bold:YES muted:NO];
+    _rightTitle.lineBreakMode = NSLineBreakByTruncatingTail;
+    _rightAddr = [self makeLabel:@"" size:11 bold:NO muted:YES];
+    _rightAddr.lineBreakMode = NSLineBreakByTruncatingTail;
 
-    NSTextField* lName = [self makeLabel:@"LABEL" size:10 bold:YES muted:YES];
-    _lblAddr = [self makeLabel:@"SERVER URL" size:10 bold:YES muted:YES];
-    _lblUser = [self makeLabel:@"USERNAME" size:10 bold:YES muted:YES];
-    _lblPass = [self makeLabel:@"PASSWORD" size:10 bold:YES muted:YES];
-
-    auto makeField = [&](NSString* ph, BOOL secret) -> NSTextField* {
-        NSTextField* f = secret ? [[NSSecureTextField alloc] initWithFrame:NSZeroRect]
-                                : [[NSTextField alloc] initWithFrame:NSZeroRect];
-        f.translatesAutoresizingMaskIntoConstraints = NO;
-        f.placeholderString = ph;
-        f.target = self;
-        f.action = @selector(onSignInOrConnect:);
-        return f;
-    };
-
-    _editName = makeField(@"e.g. Home Server", NO);
-    _editAddr = makeField(@"e.g. home.example.ts.net:8459", NO);
-    _editUser = makeField(@"Username", NO);
-    _editPass = (NSSecureTextField*)makeField(@"Password", YES);
-
-    _chkRemember = [NSButton checkboxWithTitle:@"Remember password (encrypted vault)" target:nil action:nil];
-    _chkRemember.translatesAutoresizingMaskIntoConstraints = NO;
-    _chkRemember.state = NSControlStateValueOn;
-
-    NSButton* btnSave = [self makeButton:@"Save" action:@selector(onSaveProfile:) primary:NO];
-    // NOTE: Intentionally no keyEquivalent = @"\r" on _btnConnect so pressing Return in _connTable launches connection!
-    _btnConnect = [self makeButton:@"Sign In" action:@selector(onSignInOrConnect:) primary:YES];
-
-    [editorCard addSubview:editHdr];
-    [editorCard addSubview:_kindSegment];
-    [editorCard addSubview:lName];
-    [editorCard addSubview:_lblAddr];
-    [editorCard addSubview:_editName];
-    [editorCard addSubview:_editAddr];
-    [editorCard addSubview:_lblUser];
-    [editorCard addSubview:_lblPass];
-    [editorCard addSubview:_editUser];
-    [editorCard addSubview:_editPass];
-    [editorCard addSubview:_chkRemember];
-    [editorCard addSubview:btnSave];
-    [editorCard addSubview:_btnConnect];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [editHdr.topAnchor constraintEqualToAnchor:editorCard.topAnchor constant:16],
-        [editHdr.leadingAnchor constraintEqualToAnchor:editorCard.leadingAnchor constant:16],
-        [_kindSegment.centerYAnchor constraintEqualToAnchor:editHdr.centerYAnchor],
-        [_kindSegment.trailingAnchor constraintEqualToAnchor:editorCard.trailingAnchor constant:-16],
-
-        [lName.topAnchor constraintEqualToAnchor:editHdr.bottomAnchor constant:16],
-        [lName.leadingAnchor constraintEqualToAnchor:editorCard.leadingAnchor constant:16],
-        [lName.widthAnchor constraintEqualToAnchor:editorCard.widthAnchor multiplier:0.42 constant:-22],
-
-        [_lblAddr.topAnchor constraintEqualToAnchor:lName.topAnchor],
-        [_lblAddr.leadingAnchor constraintEqualToAnchor:lName.trailingAnchor constant:14],
-        [_lblAddr.trailingAnchor constraintEqualToAnchor:editorCard.trailingAnchor constant:-16],
-
-        [_editName.topAnchor constraintEqualToAnchor:lName.bottomAnchor constant:4],
-        [_editName.leadingAnchor constraintEqualToAnchor:lName.leadingAnchor],
-        [_editName.trailingAnchor constraintEqualToAnchor:lName.trailingAnchor],
-
-        [_editAddr.topAnchor constraintEqualToAnchor:_lblAddr.bottomAnchor constant:4],
-        [_editAddr.leadingAnchor constraintEqualToAnchor:_lblAddr.leadingAnchor],
-        [_editAddr.trailingAnchor constraintEqualToAnchor:_lblAddr.trailingAnchor],
-
-        [_lblUser.topAnchor constraintEqualToAnchor:_editName.bottomAnchor constant:12],
-        [_lblUser.leadingAnchor constraintEqualToAnchor:lName.leadingAnchor],
-        [_lblUser.trailingAnchor constraintEqualToAnchor:lName.trailingAnchor],
-
-        [_lblPass.topAnchor constraintEqualToAnchor:_lblUser.topAnchor],
-        [_lblPass.leadingAnchor constraintEqualToAnchor:_lblAddr.leadingAnchor],
-        [_lblPass.trailingAnchor constraintEqualToAnchor:_lblAddr.trailingAnchor],
-
-        [_editUser.topAnchor constraintEqualToAnchor:_lblUser.bottomAnchor constant:4],
-        [_editUser.leadingAnchor constraintEqualToAnchor:_lblUser.leadingAnchor],
-        [_editUser.trailingAnchor constraintEqualToAnchor:_lblUser.trailingAnchor],
-
-        [_editPass.topAnchor constraintEqualToAnchor:_lblPass.bottomAnchor constant:4],
-        [_editPass.leadingAnchor constraintEqualToAnchor:_lblPass.leadingAnchor],
-        [_editPass.trailingAnchor constraintEqualToAnchor:_lblPass.trailingAnchor],
-
-        [_chkRemember.topAnchor constraintEqualToAnchor:_editPass.bottomAnchor constant:14],
-        [_chkRemember.leadingAnchor constraintEqualToAnchor:editorCard.leadingAnchor constant:16],
-        [_chkRemember.bottomAnchor constraintEqualToAnchor:editorCard.bottomAnchor constant:-16],
-
-        [_btnConnect.centerYAnchor constraintEqualToAnchor:_chkRemember.centerYAnchor],
-        [_btnConnect.trailingAnchor constraintEqualToAnchor:editorCard.trailingAnchor constant:-16],
-        [_btnConnect.widthAnchor constraintGreaterThanOrEqualToConstant:110],
-
-        [btnSave.centerYAnchor constraintEqualToAnchor:_chkRemember.centerYAnchor],
-        [btnSave.trailingAnchor constraintEqualToAnchor:_btnConnect.leadingAnchor constant:-8],
-        [btnSave.widthAnchor constraintGreaterThanOrEqualToConstant:76],
-    ]];
-
-    // ---- Connections Card ----
-    _lblConnsHeader = [self makeLabel:@"Remote Connections" size:13 bold:YES muted:NO];
     _editFilter = [[NSTextField alloc] initWithFrame:NSZeroRect];
     _editFilter.translatesAutoresizingMaskIntoConstraints = NO;
-    _editFilter.placeholderString = @"Search connections...";
+    _editFilter.placeholderString = @"Filter...";
     _editFilter.delegate = self;
+
+    _btnRightRefresh = [self makeButton:@"Refresh" action:@selector(onRightPrimaryAction:) primary:NO];
+    _btnRightEdit = [self makeButton:@"Edit" action:@selector(onEditSelectedServer:) primary:NO];
+
+    NSView* divider = makeDividerView();
+
+    [rightCard addSubview:_rightProtoPill];
+    [rightCard addSubview:_rightTitle];
+    [rightCard addSubview:_rightAddr];
+    [rightCard addSubview:_editFilter];
+    [rightCard addSubview:_btnRightRefresh];
+    [rightCard addSubview:_btnRightEdit];
+    [rightCard addSubview:divider];
+
+    // Right Guacamole body container
+    _rightGuacContainer = [[NSView alloc] initWithFrame:NSZeroRect];
+    _rightGuacContainer.translatesAutoresizingMaskIntoConstraints = NO;
 
     _connScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
     _connScroll.translatesAutoresizingMaskIntoConstraints = NO;
@@ -819,71 +1151,186 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     _connTable.target = self;
     _connScroll.documentView = _connTable;
 
-    _lblConnsEmpty = [self makeLabel:@"Sign in to an Apache Guacamole server above to browse your remote desktops." size:12 bold:NO muted:YES];
+    _lblConnsEmpty = [self makeLabel:@"Signing in..." size:13 bold:NO muted:YES];
     _lblConnsEmpty.alignment = NSTextAlignmentCenter;
+    _lblConnsEmpty.maximumNumberOfLines = 4;
+    _lblConnsEmpty.lineBreakMode = NSLineBreakByWordWrapping;
 
-    _btnOpenConn = [self makeButton:@"Connect Selected" action:@selector(onLaunchGuacConnection:) primary:YES];
+    _btnOpenConn = [self makeButton:@"Open Selected Connection" action:@selector(onLaunchGuacConnection:) primary:YES];
     _btnOpenConn.enabled = NO;
 
-    NSTextField* lPort = [self makeLabel:toNS(_config.storageLabel()) size:11 bold:NO muted:YES];
-    NSButton* btnLauncherLog = [self makeButton:@"View Log" action:@selector(onOpenDiagnostics:) primary:NO];
+    NSTextField* guacStorage = [self makeLabel:toNS(_config.storageLabel()) size:11 bold:NO muted:YES];
+    NSButton* guacLogBtn = [self makeButton:@"Log" action:@selector(onOpenDiagnostics:) primary:NO];
 
-    [connsCard addSubview:_lblConnsHeader];
-    [connsCard addSubview:_editFilter];
-    [connsCard addSubview:_connScroll];
-    [connsCard addSubview:_lblConnsEmpty];
-    [connsCard addSubview:_btnOpenConn];
-    [connsCard addSubview:lPort];
-    [connsCard addSubview:btnLauncherLog];
+    [_rightGuacContainer addSubview:_connScroll];
+    [_rightGuacContainer addSubview:_lblConnsEmpty];
+    [_rightGuacContainer addSubview:_btnOpenConn];
+    [_rightGuacContainer addSubview:guacStorage];
+    [_rightGuacContainer addSubview:guacLogBtn];
 
     [NSLayoutConstraint activateConstraints:@[
-        [_lblConnsHeader.topAnchor constraintEqualToAnchor:connsCard.topAnchor constant:16],
-        [_lblConnsHeader.leadingAnchor constraintEqualToAnchor:connsCard.leadingAnchor constant:16],
-
-        [_editFilter.centerYAnchor constraintEqualToAnchor:_lblConnsHeader.centerYAnchor],
-        [_editFilter.trailingAnchor constraintEqualToAnchor:connsCard.trailingAnchor constant:-16],
-        [_editFilter.widthAnchor constraintEqualToConstant:220],
-
-        [_connScroll.topAnchor constraintEqualToAnchor:_lblConnsHeader.bottomAnchor constant:12],
-        [_connScroll.leadingAnchor constraintEqualToAnchor:connsCard.leadingAnchor constant:12],
-        [_connScroll.trailingAnchor constraintEqualToAnchor:connsCard.trailingAnchor constant:-12],
+        [_connScroll.topAnchor constraintEqualToAnchor:_rightGuacContainer.topAnchor],
+        [_connScroll.leadingAnchor constraintEqualToAnchor:_rightGuacContainer.leadingAnchor],
+        [_connScroll.trailingAnchor constraintEqualToAnchor:_rightGuacContainer.trailingAnchor],
         [_connScroll.bottomAnchor constraintEqualToAnchor:_btnOpenConn.topAnchor constant:-12],
 
         [_lblConnsEmpty.centerXAnchor constraintEqualToAnchor:_connScroll.centerXAnchor],
         [_lblConnsEmpty.centerYAnchor constraintEqualToAnchor:_connScroll.centerYAnchor],
-        [_lblConnsEmpty.widthAnchor constraintLessThanOrEqualToAnchor:_connScroll.widthAnchor constant:-32],
+        [_lblConnsEmpty.widthAnchor constraintLessThanOrEqualToAnchor:_connScroll.widthAnchor constant:-40],
 
-        [_btnOpenConn.leadingAnchor constraintEqualToAnchor:connsCard.leadingAnchor constant:16],
-        [_btnOpenConn.bottomAnchor constraintEqualToAnchor:connsCard.bottomAnchor constant:-14],
+        [_btnOpenConn.leadingAnchor constraintEqualToAnchor:_rightGuacContainer.leadingAnchor],
+        [_btnOpenConn.bottomAnchor constraintEqualToAnchor:_rightGuacContainer.bottomAnchor],
 
-        [btnLauncherLog.centerYAnchor constraintEqualToAnchor:_btnOpenConn.centerYAnchor],
-        [btnLauncherLog.trailingAnchor constraintEqualToAnchor:connsCard.trailingAnchor constant:-16],
+        [guacLogBtn.trailingAnchor constraintEqualToAnchor:_rightGuacContainer.trailingAnchor],
+        [guacLogBtn.centerYAnchor constraintEqualToAnchor:_btnOpenConn.centerYAnchor],
 
-        [lPort.centerYAnchor constraintEqualToAnchor:_btnOpenConn.centerYAnchor],
-        [lPort.trailingAnchor constraintEqualToAnchor:btnLauncherLog.leadingAnchor constant:-12],
+        [guacStorage.trailingAnchor constraintEqualToAnchor:guacLogBtn.leadingAnchor constant:-12],
+        [guacStorage.centerYAnchor constraintEqualToAnchor:_btnOpenConn.centerYAnchor],
     ]];
 
-    // ---- Top-Level Launcher Auto Layout ----
+    // Right Direct VNC body container
+    _rightVncContainer = [[NSView alloc] initWithFrame:NSZeroRect];
+    _rightVncContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    _rightVncContainer.hidden = YES;
+
+    NSView* vncHero = [[NSView alloc] initWithFrame:NSZeroRect];
+    vncHero.translatesAutoresizingMaskIntoConstraints = NO;
+    vncHero.wantsLayer = YES;
+    vncHero.layer.backgroundColor = kBgWindow().CGColor;
+    vncHero.layer.borderColor = kBorderColor().CGColor;
+    vncHero.layer.borderWidth = 1.0;
+    vncHero.layer.cornerRadius = 12.0;
+
+    NSStackView* vncStack = [[NSStackView alloc] initWithFrame:NSZeroRect];
+    vncStack.translatesAutoresizingMaskIntoConstraints = NO;
+    vncStack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    vncStack.alignment = NSLayoutAttributeCenterX;
+    vncStack.spacing = 10;
+
+    NSTextField* vncPill = makePillBadge(@"DIRECT VNC · RFB 3.8", kSkySoft(), kSkyText());
+    [vncPill.widthAnchor constraintGreaterThanOrEqualToConstant:152].active = YES;
+    [vncPill.heightAnchor constraintEqualToConstant:22].active = YES;
+
+    _vncHeroTitle = [self makeLabel:@"Direct VNC Host" size:18 bold:YES muted:NO];
+    _vncHeroTitle.alignment = NSTextAlignmentCenter;
+
+    _vncHeroAddr = [self makeLabel:@"" size:12 bold:NO muted:NO];
+    _vncHeroAddr.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+    _vncHeroAddr.textColor = kAccentColor();
+    _vncHeroAddr.alignment = NSTextAlignmentCenter;
+
+    NSTextField* vncInfo = [self makeLabel:@"TCP Direct VNC  ·  AMD CAS  ·  Lossless Text Settle" size:12 bold:NO muted:YES];
+    vncInfo.alignment = NSTextAlignmentCenter;
+
+    NSTextField* vncNote = [self makeLabel:@"Direct VNC uses unencrypted TCP — recommended over Tailscale, WireGuard, or LAN." size:11 bold:NO muted:YES];
+    vncNote.alignment = NSTextAlignmentCenter;
+    vncNote.maximumNumberOfLines = 2;
+    vncNote.lineBreakMode = NSLineBreakByWordWrapping;
+
+    NSButton* btnVncConn = [self makeButton:@"Connect Now" action:@selector(onConnectVncSelected:) primary:YES];
+    btnVncConn.controlSize = NSControlSizeLarge;
+    NSButton* btnVncEdit = [self makeButton:@"Edit Host" action:@selector(onEditSelectedServer:) primary:NO];
+    btnVncEdit.controlSize = NSControlSizeLarge;
+
+    NSStackView* vncBtns = [NSStackView stackViewWithViews:@[btnVncConn, btnVncEdit]];
+    vncBtns.translatesAutoresizingMaskIntoConstraints = NO;
+    vncBtns.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    vncBtns.spacing = 10;
+
+    [vncStack addArrangedSubview:vncPill];
+    [vncStack addArrangedSubview:_vncHeroTitle];
+    [vncStack addArrangedSubview:_vncHeroAddr];
+    [vncStack addArrangedSubview:vncInfo];
+    [vncStack addArrangedSubview:vncNote];
+    [vncStack setCustomSpacing:16 afterView:vncNote];
+    [vncStack addArrangedSubview:vncBtns];
+    [vncHero addSubview:vncStack];
+
+    NSTextField* vncStorage = [self makeLabel:toNS(_config.storageLabel()) size:11 bold:NO muted:YES];
+    NSButton* vncLogBtn = [self makeButton:@"Log" action:@selector(onOpenDiagnostics:) primary:NO];
+
+    [_rightVncContainer addSubview:vncHero];
+    [_rightVncContainer addSubview:vncStorage];
+    [_rightVncContainer addSubview:vncLogBtn];
+
     [NSLayoutConstraint activateConstraints:@[
+        [vncHero.centerXAnchor constraintEqualToAnchor:_rightVncContainer.centerXAnchor],
+        [vncHero.centerYAnchor constraintEqualToAnchor:_rightVncContainer.centerYAnchor constant:-16],
+        [vncHero.widthAnchor constraintEqualToConstant:440],
+
+        [vncStack.topAnchor constraintEqualToAnchor:vncHero.topAnchor constant:24],
+        [vncStack.bottomAnchor constraintEqualToAnchor:vncHero.bottomAnchor constant:-24],
+        [vncStack.leadingAnchor constraintEqualToAnchor:vncHero.leadingAnchor constant:24],
+        [vncStack.trailingAnchor constraintEqualToAnchor:vncHero.trailingAnchor constant:-24],
+
+        [vncStorage.leadingAnchor constraintEqualToAnchor:_rightVncContainer.leadingAnchor],
+        [vncStorage.bottomAnchor constraintEqualToAnchor:_rightVncContainer.bottomAnchor constant:-4],
+
+        [vncLogBtn.trailingAnchor constraintEqualToAnchor:_rightVncContainer.trailingAnchor],
+        [vncLogBtn.centerYAnchor constraintEqualToAnchor:vncStorage.centerYAnchor],
+    ]];
+
+    [rightCard addSubview:_rightGuacContainer];
+    [rightCard addSubview:_rightVncContainer];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_rightProtoPill.topAnchor constraintEqualToAnchor:rightCard.topAnchor constant:16],
+        [_rightProtoPill.leadingAnchor constraintEqualToAnchor:rightCard.leadingAnchor constant:16],
+        [_rightProtoPill.widthAnchor constraintEqualToConstant:46],
+        [_rightProtoPill.heightAnchor constraintEqualToConstant:20],
+
+        [_rightTitle.centerYAnchor constraintEqualToAnchor:_rightProtoPill.centerYAnchor],
+        [_rightTitle.leadingAnchor constraintEqualToAnchor:_rightProtoPill.trailingAnchor constant:10],
+        [_rightTitle.trailingAnchor constraintLessThanOrEqualToAnchor:_editFilter.leadingAnchor constant:-12],
+
+        [_rightAddr.topAnchor constraintEqualToAnchor:_rightProtoPill.bottomAnchor constant:4],
+        [_rightAddr.leadingAnchor constraintEqualToAnchor:rightCard.leadingAnchor constant:16],
+        [_rightAddr.trailingAnchor constraintLessThanOrEqualToAnchor:_editFilter.leadingAnchor constant:-12],
+
+        [_btnRightEdit.topAnchor constraintEqualToAnchor:rightCard.topAnchor constant:18],
+        [_btnRightEdit.trailingAnchor constraintEqualToAnchor:rightCard.trailingAnchor constant:-16],
+
+        [_btnRightRefresh.centerYAnchor constraintEqualToAnchor:_btnRightEdit.centerYAnchor],
+        [_btnRightRefresh.trailingAnchor constraintEqualToAnchor:_btnRightEdit.leadingAnchor constant:-8],
+
+        [_editFilter.centerYAnchor constraintEqualToAnchor:_btnRightEdit.centerYAnchor],
+        [_editFilter.trailingAnchor constraintEqualToAnchor:_btnRightRefresh.leadingAnchor constant:-8],
+        (_filterWidthConstraint = [_editFilter.widthAnchor constraintEqualToConstant:190]),
+
+        [divider.topAnchor constraintEqualToAnchor:_rightAddr.bottomAnchor constant:12],
+        [divider.leadingAnchor constraintEqualToAnchor:rightCard.leadingAnchor constant:16],
+        [divider.trailingAnchor constraintEqualToAnchor:rightCard.trailingAnchor constant:-16],
+
+        [_rightGuacContainer.topAnchor constraintEqualToAnchor:divider.bottomAnchor constant:14],
+        [_rightGuacContainer.leadingAnchor constraintEqualToAnchor:rightCard.leadingAnchor constant:16],
+        [_rightGuacContainer.trailingAnchor constraintEqualToAnchor:rightCard.trailingAnchor constant:-16],
+        [_rightGuacContainer.bottomAnchor constraintEqualToAnchor:rightCard.bottomAnchor constant:-14],
+
+        [_rightVncContainer.topAnchor constraintEqualToAnchor:divider.bottomAnchor constant:14],
+        [_rightVncContainer.leadingAnchor constraintEqualToAnchor:rightCard.leadingAnchor constant:16],
+        [_rightVncContainer.trailingAnchor constraintEqualToAnchor:rightCard.trailingAnchor constant:-16],
+        [_rightVncContainer.bottomAnchor constraintEqualToAnchor:rightCard.bottomAnchor constant:-14],
+
+        // Top-level split
         [sidebarCard.topAnchor constraintEqualToAnchor:_launcherView.topAnchor constant:16],
         [sidebarCard.leadingAnchor constraintEqualToAnchor:_launcherView.leadingAnchor constant:16],
-        [sidebarCard.bottomAnchor constraintEqualToAnchor:_lblStatus.topAnchor constant:-10],
-        [sidebarCard.widthAnchor constraintEqualToConstant:275],
+        [sidebarCard.bottomAnchor constraintEqualToAnchor:_lblStatus.topAnchor constant:-8],
+        [sidebarCard.widthAnchor constraintEqualToConstant:270],
 
-        [editorCard.topAnchor constraintEqualToAnchor:_launcherView.topAnchor constant:16],
-        [editorCard.leadingAnchor constraintEqualToAnchor:sidebarCard.trailingAnchor constant:14],
-        [editorCard.trailingAnchor constraintEqualToAnchor:_launcherView.trailingAnchor constant:-16],
-
-        [connsCard.topAnchor constraintEqualToAnchor:editorCard.bottomAnchor constant:14],
-        [connsCard.leadingAnchor constraintEqualToAnchor:editorCard.leadingAnchor],
-        [connsCard.trailingAnchor constraintEqualToAnchor:editorCard.trailingAnchor],
-        [connsCard.bottomAnchor constraintEqualToAnchor:sidebarCard.bottomAnchor],
+        [rightCard.topAnchor constraintEqualToAnchor:_launcherView.topAnchor constant:16],
+        [rightCard.leadingAnchor constraintEqualToAnchor:sidebarCard.trailingAnchor constant:14],
+        [rightCard.trailingAnchor constraintEqualToAnchor:_launcherView.trailingAnchor constant:-16],
+        [rightCard.bottomAnchor constraintEqualToAnchor:sidebarCard.bottomAnchor],
 
         [_lblStatus.leadingAnchor constraintEqualToAnchor:_launcherView.leadingAnchor constant:18],
         [_lblStatus.trailingAnchor constraintEqualToAnchor:_launcherView.trailingAnchor constant:-18],
-        [_lblStatus.bottomAnchor constraintEqualToAnchor:_launcherView.bottomAnchor constant:-12],
+        [_lblStatus.bottomAnchor constraintEqualToAnchor:_launcherView.bottomAnchor constant:-10],
     ]];
 }
+
+// ============================================================================
+// Session View
+// ============================================================================
 
 - (void)buildSessionUi
 {
@@ -936,7 +1383,8 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     __weak OmgAppDelegate* weakSelf = self;
     _metalView.onResizeBackingSize = ^(int widthPx, int heightPx, int dpi) {
         __strong OmgAppDelegate* s = weakSelf;
-        if (s && s->_session) {
+        // Strictly gate resize instructions on Connected state
+        if (s && s->_session && s->_sessionState == omg::SessionState::Connected) {
             s->_session->sendResize(widthPx, heightPx, dpi);
         }
     };
@@ -1254,7 +1702,7 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
 }
 
 // ============================================================================
-// Dark Window-Attached Sheet: Credentials (Guac `required` & MFA/TOTP)
+// Dark Window-Attached Sheets: Credentials, Server Editor, Settings
 // ============================================================================
 
 - (void)presentCredentialSheetWithBadge:(NSString*)badgeText
@@ -1494,7 +1942,6 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
                 vals.emplace_back(fromNS(e.paramName), std::move(v));
             }
         }
-        // Wipe every text control before releasing sheet
         for (OmgCredFieldEntry* e in ctrl.entries) {
             [e wipeControl];
         }
@@ -1509,86 +1956,1221 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     }];
 }
 
+- (void)presentServerEditorSheetForProfile:(const omg::ServerProfile*)existing
+                               initialKind:(omg::ProfileKind)initialKind
+{
+    const BOOL isEditing = (existing != nullptr);
+    const std::string editId = existing ? existing->id : "";
+
+    NSWindow* sheet = [[NSWindow alloc]
+        initWithContentRect:NSMakeRect(0, 0, 476, 380)
+                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    sheet.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    sheet.backgroundColor = kBgWindow();
+
+    OmgServerEditorSheetController* ctrl = [[OmgServerEditorSheetController alloc] init];
+    ctrl.sheetWindow = sheet;
+    ctrl.hostWindow = _window;
+    ctrl.isEditing = isEditing;
+    ctrl.isPassRevealed = NO;
+    _activeServerSheetCtrl = ctrl;
+
+    NSView* card = makeCardView(10.0);
+    [sheet.contentView addSubview:card];
+
+    NSStackView* stack = [[NSStackView alloc] initWithFrame:NSZeroRect];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.spacing = 10;
+
+    NSTextField* badge = makePillBadge(isEditing ? @"EDIT SERVER" : @"ADD SERVER", kAccentSoft(), kAccentColor());
+    [badge.widthAnchor constraintGreaterThanOrEqualToConstant:104].active = YES;
+    [badge.heightAnchor constraintEqualToConstant:20].active = YES;
+    [stack addArrangedSubview:badge];
+
+    NSTextField* titleLbl = [self makeLabel:(isEditing ? @"Edit Server Profile" : @"Add a New Server") size:16 bold:YES muted:NO];
+    [stack addArrangedSubview:titleLbl];
+
+    ctrl.kindSegment = [NSSegmentedControl segmentedControlWithLabels:@[@"Apache Guacamole", @"Direct VNC"]
+                                                         trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                               target:ctrl
+                                                               action:@selector(onKindChanged:)];
+    ctrl.kindSegment.translatesAutoresizingMaskIntoConstraints = NO;
+    const omg::ProfileKind startKind = existing ? existing->kind : initialKind;
+    ctrl.kindSegment.selectedSegment = (startKind == omg::ProfileKind::DirectVnc) ? 1 : 0;
+    [stack addArrangedSubview:ctrl.kindSegment];
+    [ctrl.kindSegment.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    ctrl.errorLabel = [self makeLabel:@"" size:11 bold:NO muted:NO];
+    ctrl.errorLabel.textColor = kDangerText();
+    ctrl.errorLabel.hidden = YES;
+    [stack addArrangedSubview:ctrl.errorLabel];
+
+    NSTextField* lName = [self makeLabel:@"LABEL" size:10 bold:YES muted:YES];
+    ctrl.editName = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    ctrl.editName.translatesAutoresizingMaskIntoConstraints = NO;
+    ctrl.editName.placeholderString = @"e.g. Home Server";
+    ctrl.editName.stringValue = existing ? toNS(existing->name) : @"";
+    ctrl.editName.target = ctrl;
+    ctrl.editName.action = @selector(onSave:);
+    [stack addArrangedSubview:lName];
+    [stack addArrangedSubview:ctrl.editName];
+    [ctrl.editName.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    ctrl.lblAddr = [self makeLabel:@"SERVER URL" size:10 bold:YES muted:YES];
+    ctrl.editAddr = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    ctrl.editAddr.translatesAutoresizingMaskIntoConstraints = NO;
+    ctrl.editAddr.stringValue = existing ? toNS(existing->address) : @"";
+    ctrl.editAddr.target = ctrl;
+    ctrl.editAddr.action = @selector(onSave:);
+    [stack addArrangedSubview:ctrl.lblAddr];
+    [stack addArrangedSubview:ctrl.editAddr];
+    [ctrl.editAddr.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    NSStackView* userGroup = [[NSStackView alloc] initWithFrame:NSZeroRect];
+    userGroup.translatesAutoresizingMaskIntoConstraints = NO;
+    userGroup.orientation = NSUserInterfaceLayoutOrientationVertical;
+    userGroup.alignment = NSLayoutAttributeLeading;
+    userGroup.spacing = 6;
+    NSTextField* lUser = [self makeLabel:@"USERNAME" size:10 bold:YES muted:YES];
+    ctrl.editUser = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    ctrl.editUser.translatesAutoresizingMaskIntoConstraints = NO;
+    ctrl.editUser.placeholderString = @"Username";
+    ctrl.editUser.stringValue = existing ? toNS(existing->username) : @"";
+    ctrl.editUser.target = ctrl;
+    ctrl.editUser.action = @selector(onSave:);
+    [userGroup addArrangedSubview:lUser];
+    [userGroup addArrangedSubview:ctrl.editUser];
+    [ctrl.editUser.widthAnchor constraintEqualToAnchor:userGroup.widthAnchor].active = YES;
+    ctrl.userGroup = userGroup;
+    [stack addArrangedSubview:userGroup];
+    [userGroup.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    ctrl.lblPass = [self makeLabel:@"PASSWORD" size:10 bold:YES muted:YES];
+    [stack addArrangedSubview:ctrl.lblPass];
+
+    NSView* passRow = [[NSView alloc] initWithFrame:NSZeroRect];
+    passRow.translatesAutoresizingMaskIntoConstraints = NO;
+    ctrl.editPassSecure = [[NSSecureTextField alloc] initWithFrame:NSZeroRect];
+    ctrl.editPassSecure.translatesAutoresizingMaskIntoConstraints = NO;
+    ctrl.editPassSecure.placeholderString = @"Password";
+    ctrl.editPassSecure.stringValue = existing ? toNS(existing->password) : @"";
+    ctrl.editPassSecure.target = ctrl;
+    ctrl.editPassSecure.action = @selector(onSave:);
+
+    ctrl.editPassPlain = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    ctrl.editPassPlain.translatesAutoresizingMaskIntoConstraints = NO;
+    ctrl.editPassPlain.placeholderString = @"Password";
+    ctrl.editPassPlain.hidden = YES;
+    ctrl.editPassPlain.target = ctrl;
+    ctrl.editPassPlain.action = @selector(onSave:);
+
+    ctrl.btnPassToggle = [NSButton buttonWithTitle:@"Show" target:ctrl action:@selector(onTogglePass:)];
+    ctrl.btnPassToggle.translatesAutoresizingMaskIntoConstraints = NO;
+    ctrl.btnPassToggle.bezelStyle = NSBezelStyleRounded;
+
+    [passRow addSubview:ctrl.editPassSecure];
+    [passRow addSubview:ctrl.editPassPlain];
+    [passRow addSubview:ctrl.btnPassToggle];
+    [NSLayoutConstraint activateConstraints:@[
+        [ctrl.editPassSecure.leadingAnchor constraintEqualToAnchor:passRow.leadingAnchor],
+        [ctrl.editPassSecure.topAnchor constraintEqualToAnchor:passRow.topAnchor],
+        [ctrl.editPassSecure.bottomAnchor constraintEqualToAnchor:passRow.bottomAnchor],
+        [ctrl.editPassSecure.trailingAnchor constraintEqualToAnchor:ctrl.btnPassToggle.leadingAnchor constant:-6],
+
+        [ctrl.editPassPlain.leadingAnchor constraintEqualToAnchor:ctrl.editPassSecure.leadingAnchor],
+        [ctrl.editPassPlain.trailingAnchor constraintEqualToAnchor:ctrl.editPassSecure.trailingAnchor],
+        [ctrl.editPassPlain.topAnchor constraintEqualToAnchor:ctrl.editPassSecure.topAnchor],
+        [ctrl.editPassPlain.bottomAnchor constraintEqualToAnchor:ctrl.editPassSecure.bottomAnchor],
+
+        [ctrl.btnPassToggle.trailingAnchor constraintEqualToAnchor:passRow.trailingAnchor],
+        [ctrl.btnPassToggle.centerYAnchor constraintEqualToAnchor:ctrl.editPassSecure.centerYAnchor],
+        [ctrl.btnPassToggle.widthAnchor constraintEqualToConstant:58],
+    ]];
+    [stack addArrangedSubview:passRow];
+    [passRow.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    ctrl.chkRemember = [NSButton checkboxWithTitle:@"Remember password (encrypted vault)" target:nil action:nil];
+    ctrl.chkRemember.translatesAutoresizingMaskIntoConstraints = NO;
+    ctrl.chkRemember.state = (!existing || existing->rememberPassword) ? NSControlStateValueOn : NSControlStateValueOff;
+    [stack addArrangedSubview:ctrl.chkRemember];
+
+    NSButton* btnDel = [NSButton buttonWithTitle:@"Delete" target:ctrl action:@selector(onDelete:)];
+    btnDel.translatesAutoresizingMaskIntoConstraints = NO;
+    btnDel.bezelStyle = NSBezelStyleRounded;
+    btnDel.contentTintColor = kDangerText();
+    btnDel.hidden = !isEditing;
+
+    NSButton* btnCancel = [NSButton buttonWithTitle:@"Cancel" target:ctrl action:@selector(onCancel:)];
+    btnCancel.translatesAutoresizingMaskIntoConstraints = NO;
+    btnCancel.bezelStyle = NSBezelStyleRounded;
+    btnCancel.keyEquivalent = @"\x1b";
+
+    ctrl.btnSave = [NSButton buttonWithTitle:@"Save & Sign In" target:ctrl action:@selector(onSave:)];
+    ctrl.btnSave.translatesAutoresizingMaskIntoConstraints = NO;
+    ctrl.btnSave.bezelStyle = NSBezelStyleRounded;
+    ctrl.btnSave.bezelColor = kAccentColor();
+    ctrl.btnSave.keyEquivalent = @"\r";
+
+    NSView* btnRow = [[NSView alloc] initWithFrame:NSZeroRect];
+    btnRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [btnRow addSubview:btnDel];
+    [btnRow addSubview:btnCancel];
+    [btnRow addSubview:ctrl.btnSave];
+    [NSLayoutConstraint activateConstraints:@[
+        [btnDel.leadingAnchor constraintEqualToAnchor:btnRow.leadingAnchor],
+        [btnDel.centerYAnchor constraintEqualToAnchor:ctrl.btnSave.centerYAnchor],
+
+        [ctrl.btnSave.trailingAnchor constraintEqualToAnchor:btnRow.trailingAnchor],
+        [ctrl.btnSave.topAnchor constraintEqualToAnchor:btnRow.topAnchor constant:8],
+        [ctrl.btnSave.bottomAnchor constraintEqualToAnchor:btnRow.bottomAnchor],
+        [ctrl.btnSave.widthAnchor constraintGreaterThanOrEqualToConstant:118],
+
+        [btnCancel.trailingAnchor constraintEqualToAnchor:ctrl.btnSave.leadingAnchor constant:-8],
+        [btnCancel.centerYAnchor constraintEqualToAnchor:ctrl.btnSave.centerYAnchor],
+        [btnCancel.widthAnchor constraintGreaterThanOrEqualToConstant:82],
+    ]];
+    [stack addArrangedSubview:btnRow];
+    [btnRow.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    [ctrl applyKindUi];
+
+    [card addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [card.topAnchor constraintEqualToAnchor:sheet.contentView.topAnchor constant:16],
+        [card.bottomAnchor constraintEqualToAnchor:sheet.contentView.bottomAnchor constant:-16],
+        [card.leadingAnchor constraintEqualToAnchor:sheet.contentView.leadingAnchor constant:16],
+        [card.trailingAnchor constraintEqualToAnchor:sheet.contentView.trailingAnchor constant:-16],
+        [card.widthAnchor constraintEqualToConstant:440],
+
+        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:18],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-18],
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18],
+    ]];
+
+    [sheet layoutIfNeeded];
+    [sheet makeFirstResponder:(isEditing ? ctrl.editName : ctrl.editAddr)];
+
+    __weak OmgAppDelegate* weakSelf = self;
+    [_window beginSheet:sheet completionHandler:^(NSModalResponse returnCode) {
+        __strong OmgAppDelegate* s = weakSelf;
+        omg::ServerProfile saved;
+        const BOOL didSave = (returnCode == OmgServerEditorResponseSave);
+        const BOOL didDelete = (returnCode == OmgServerEditorResponseDelete);
+        if (didSave) {
+            const omg::ProfileKind kind = (ctrl.kindSegment.selectedSegment == 1)
+                ? omg::ProfileKind::DirectVnc
+                : omg::ProfileKind::Guacamole;
+            const std::string addr = omg::trim(fromNS(ctrl.editAddr.stringValue));
+            saved.id = editId.empty() ? generateId() : editId;
+            saved.kind = kind;
+            saved.name = omg::trim(fromNS(ctrl.editName.stringValue));
+            if (saved.name.empty()) saved.name = addr;
+            saved.address = addr;
+            saved.username = (kind == omg::ProfileKind::DirectVnc) ? "" : omg::trim(fromNS(ctrl.editUser.stringValue));
+            saved.password = fromNS([ctrl currentPassword]);
+            saved.rememberPassword = (ctrl.chkRemember.state == NSControlStateValueOn);
+        }
+        [ctrl wipeSecrets];
+        if (s && s->_activeServerSheetCtrl == ctrl) {
+            s->_activeServerSheetCtrl = nil;
+        }
+        if (!s) {
+            omg::secureWipeString(saved.password);
+            return;
+        }
+        if (didDelete && !editId.empty()) {
+            [s deleteProfileById:editId];
+            return;
+        }
+        if (didSave) {
+            const std::string id = saved.id;
+            const std::string savedName = saved.name;
+            const omg::ProfileKind kind = saved.kind;
+            s->_config.upsertProfile(saved);
+            omg::secureWipeString(saved.password);
+            s->_config.saveVault();
+
+            if (s->_activeAuthProfileId == id) {
+                s->_activeAuthProfileId.clear();
+                s->_allConns.clear();
+                s->_filteredConns.clear();
+            }
+            if (s->_lastSignInErrorProfileId == id) {
+                s->_lastSignInErrorProfileId.clear();
+                s->_lastSignInError.clear();
+            }
+
+            [s syncLauncherContentView];
+            [s reloadProfileTable];
+            [s selectProfileById:id autoLoad:NO];
+
+            if (kind == omg::ProfileKind::DirectVnc) {
+                if (!isEditing) {
+                    if (const omg::ServerProfile* p = s->_config.findProfile(id)) {
+                        [s startDirectVnc:*p];
+                    }
+                } else {
+                    [s setStatus:("Saved changes to '" + savedName + "'.") isError:NO];
+                }
+            } else {
+                [s startSignInForProfile:id extraFields:{} allowHttpFallback:NO promptIfMissing:NO];
+            }
+        }
+    }];
+}
+
+- (void)onOpenSettings:(id)sender
+{
+    (void)sender;
+    if (_activeSheetCtrl || _activeServerSheetCtrl || _activeSettingsSheetCtrl) return;
+    NSWindow* sheet = [[NSWindow alloc]
+        initWithContentRect:NSMakeRect(0, 0, 500, 440)
+                  styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    sheet.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    sheet.backgroundColor = kBgWindow();
+
+    OmgSettingsSheetController* ctrl = [[OmgSettingsSheetController alloc] init];
+    ctrl.sheetWindow = sheet;
+    ctrl.hostWindow = _window;
+    _activeSettingsSheetCtrl = ctrl;
+
+    __weak OmgAppDelegate* weakSelf = self;
+    ctrl.onSpeedToggle = ^(BOOL enabled) {
+        __strong OmgAppDelegate* s = weakSelf;
+        if (!s) return;
+        s->_config.prefs().speedMode = enabled ? true : false;
+        s->_config.saveVault();
+        if (s->_session) s->_session->setSpeedMode(s->_config.prefs().speedMode);
+        [s updateSessionToolbar];
+    };
+    ctrl.onCasChanged = ^(int level) {
+        __strong OmgAppDelegate* s = weakSelf;
+        if (!s) return;
+        s->_config.prefs().casSharpness = std::clamp(level, 0, 2);
+        s->_config.saveVault();
+        [s updateSessionToolbar];
+    };
+    ctrl.onFitToggle = ^(BOOL enabled) {
+        __strong OmgAppDelegate* s = weakSelf;
+        if (!s) return;
+        s->_config.prefs().scaleFit = enabled ? true : false;
+        s->_config.saveVault();
+        [s updateSessionToolbar];
+    };
+    ctrl.onClipToggle = ^(BOOL enabled) {
+        __strong OmgAppDelegate* s = weakSelf;
+        if (!s) return;
+        s->_config.prefs().syncClipboard = enabled ? true : false;
+        s->_config.saveVault();
+    };
+    ctrl.onSwapCmdToggle = ^(BOOL enabled) {
+        __strong OmgAppDelegate* s = weakSelf;
+        if (!s) return;
+        s->_config.prefs().macSwapCmdCtrl = enabled ? true : false;
+        s->_config.saveVault();
+        [s updateSessionToolbar];
+    };
+
+    NSView* card = makeCardView(10.0);
+    [sheet.contentView addSubview:card];
+
+    NSStackView* stack = [[NSStackView alloc] initWithFrame:NSZeroRect];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.spacing = 10;
+
+    NSTextField* badge = makePillBadge(@"SETTINGS", kAccentSoft(), kAccentColor());
+    [badge.widthAnchor constraintGreaterThanOrEqualToConstant:80].active = YES;
+    [badge.heightAnchor constraintEqualToConstant:20].active = YES;
+    [stack addArrangedSubview:badge];
+
+    NSTextField* titleLbl = [self makeLabel:@"Settings & Servers" size:16 bold:YES muted:NO];
+    [stack addArrangedSubview:titleLbl];
+
+    // ---- Section 1: Servers ----
+    NSTextField* secServers = [self makeLabel:@"SERVERS" size:10 bold:YES muted:NO];
+    secServers.textColor = kAccentColor();
+    [stack addArrangedSubview:secServers];
+
+    const omg::ServerProfile* sel = _config.findProfile(_selectedProfileId);
+    const std::string selName = sel ? (sel->name.empty() ? sel->address : sel->name) : "";
+    std::string srvSummary;
+    if (_config.profiles().empty()) {
+        srvSummary = "No servers configured yet.";
+    } else {
+        srvSummary = std::to_string(_config.profiles().size())
+            + (_config.profiles().size() == 1 ? " saved server" : " saved servers");
+        if (!selName.empty()) srvSummary += "   ·   Selected: " + selName;
+    }
+    NSTextField* srvInfo = [self makeLabel:toNS(srvSummary) size:12 bold:NO muted:YES];
+    [stack addArrangedSubview:srvInfo];
+
+    NSButton* bAdd = [NSButton buttonWithTitle:@"+ Add Server" target:ctrl action:@selector(onAddServer:)];
+    bAdd.bezelStyle = NSBezelStyleRounded;
+    bAdd.bezelColor = kAccentColor();
+    NSButton* bEdit = [NSButton buttonWithTitle:@"Edit Selected" target:ctrl action:@selector(onEditServer:)];
+    bEdit.bezelStyle = NSBezelStyleRounded;
+    bEdit.enabled = (sel != nullptr);
+    NSButton* bDel = [NSButton buttonWithTitle:@"Delete Selected" target:ctrl action:@selector(onDeleteServer:)];
+    bDel.bezelStyle = NSBezelStyleRounded;
+    bDel.contentTintColor = kDangerText();
+    bDel.enabled = (sel != nullptr);
+
+    NSStackView* srvRow = [NSStackView stackViewWithViews:@[bAdd, bEdit, bDel]];
+    srvRow.translatesAutoresizingMaskIntoConstraints = NO;
+    srvRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    srvRow.distribution = NSStackViewDistributionFillEqually;
+    srvRow.spacing = 8;
+    [stack addArrangedSubview:srvRow];
+    [srvRow.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    NSView* div1 = makeDividerView();
+    [stack addArrangedSubview:div1];
+    [div1.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    // ---- Section 2: Session Defaults ----
+    NSTextField* secDef = [self makeLabel:@"SESSION DEFAULTS" size:10 bold:YES muted:NO];
+    secDef.textColor = kAccentColor();
+    [stack addArrangedSubview:secDef];
+
+    const auto& prefs = _config.prefs();
+    NSButton* chkSpeed = [NSButton checkboxWithTitle:@"Speed Mode (fast JPEG/PNG + Lossless Text Settle)" target:ctrl action:@selector(onSpeedChanged:)];
+    chkSpeed.state = prefs.speedMode ? NSControlStateValueOn : NSControlStateValueOff;
+    [stack addArrangedSubview:chkSpeed];
+
+    NSView* casRow = [[NSView alloc] initWithFrame:NSZeroRect];
+    casRow.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField* casLbl = [self makeLabel:@"CAS Sharpening" size:12 bold:NO muted:NO];
+    NSSegmentedControl* casSeg = [NSSegmentedControl segmentedControlWithLabels:@[@"Off", @"Crisp", @"Max"]
+                                                                   trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                         target:ctrl
+                                                                         action:@selector(onCasSegment:)];
+    casSeg.translatesAutoresizingMaskIntoConstraints = NO;
+    casSeg.selectedSegment = std::clamp(prefs.casSharpness, 0, 2);
+    [casRow addSubview:casLbl];
+    [casRow addSubview:casSeg];
+    [NSLayoutConstraint activateConstraints:@[
+        [casLbl.leadingAnchor constraintEqualToAnchor:casRow.leadingAnchor],
+        [casLbl.centerYAnchor constraintEqualToAnchor:casSeg.centerYAnchor],
+        [casSeg.trailingAnchor constraintEqualToAnchor:casRow.trailingAnchor],
+        [casSeg.topAnchor constraintEqualToAnchor:casRow.topAnchor],
+        [casSeg.bottomAnchor constraintEqualToAnchor:casRow.bottomAnchor],
+        [casSeg.widthAnchor constraintEqualToConstant:210],
+    ]];
+    [stack addArrangedSubview:casRow];
+    [casRow.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    NSButton* chkFit = [NSButton checkboxWithTitle:@"Fit to Window (aspect-preserving)" target:ctrl action:@selector(onFitChanged:)];
+    chkFit.state = prefs.scaleFit ? NSControlStateValueOn : NSControlStateValueOff;
+    [stack addArrangedSubview:chkFit];
+
+    NSButton* chkClip = [NSButton checkboxWithTitle:@"Clipboard Sync (bidirectional text)" target:ctrl action:@selector(onClipChanged:)];
+    chkClip.state = prefs.syncClipboard ? NSControlStateValueOn : NSControlStateValueOff;
+    [stack addArrangedSubview:chkClip];
+
+    NSButton* chkSwap = [NSButton checkboxWithTitle:@"Swap Cmd → Ctrl (Windows / Linux shortcuts)" target:ctrl action:@selector(onSwapCmdChanged:)];
+    chkSwap.state = prefs.macSwapCmdCtrl ? NSControlStateValueOn : NSControlStateValueOff;
+    [stack addArrangedSubview:chkSwap];
+
+    NSView* div2 = makeDividerView();
+    [stack addArrangedSubview:div2];
+    [div2.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    // ---- Section 3: Tools & Security ----
+    NSTextField* secTools = [self makeLabel:@"TOOLS & SECURITY" size:10 bold:YES muted:NO];
+    secTools.textColor = kAccentColor();
+    [stack addArrangedSubview:secTools];
+
+    NSTextField* vaultLbl = [self makeLabel:toNS("Storage: " + _config.storageLabel()) size:11 bold:NO muted:YES];
+    [stack addArrangedSubview:vaultLbl];
+
+    NSButton* bLog = [NSButton buttonWithTitle:@"Open Diagnostics Log" target:ctrl action:@selector(onOpenLog:)];
+    bLog.bezelStyle = NSBezelStyleRounded;
+    NSButton* bClear = [NSButton buttonWithTitle:@"Clear All Saved Data" target:ctrl action:@selector(onClearAll:)];
+    bClear.bezelStyle = NSBezelStyleRounded;
+    bClear.contentTintColor = kDangerText();
+
+    NSStackView* toolRow = [NSStackView stackViewWithViews:@[bLog, bClear]];
+    toolRow.translatesAutoresizingMaskIntoConstraints = NO;
+    toolRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    toolRow.distribution = NSStackViewDistributionFillEqually;
+    toolRow.spacing = 8;
+    [stack addArrangedSubview:toolRow];
+    [toolRow.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    // Done button
+    NSButton* bDone = [NSButton buttonWithTitle:@"Done" target:ctrl action:@selector(onDone:)];
+    bDone.translatesAutoresizingMaskIntoConstraints = NO;
+    bDone.bezelStyle = NSBezelStyleRounded;
+    bDone.bezelColor = kAccentColor();
+    bDone.keyEquivalent = @"\x1b";
+
+    NSView* doneRow = [[NSView alloc] initWithFrame:NSZeroRect];
+    doneRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [doneRow addSubview:bDone];
+    [NSLayoutConstraint activateConstraints:@[
+        [bDone.trailingAnchor constraintEqualToAnchor:doneRow.trailingAnchor],
+        [bDone.topAnchor constraintEqualToAnchor:doneRow.topAnchor constant:8],
+        [bDone.bottomAnchor constraintEqualToAnchor:doneRow.bottomAnchor],
+        [bDone.widthAnchor constraintGreaterThanOrEqualToConstant:96],
+    ]];
+    [stack addArrangedSubview:doneRow];
+    [doneRow.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
+
+    [card addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [card.topAnchor constraintEqualToAnchor:sheet.contentView.topAnchor constant:16],
+        [card.bottomAnchor constraintEqualToAnchor:sheet.contentView.bottomAnchor constant:-16],
+        [card.leadingAnchor constraintEqualToAnchor:sheet.contentView.leadingAnchor constant:16],
+        [card.trailingAnchor constraintEqualToAnchor:sheet.contentView.trailingAnchor constant:-16],
+        [card.widthAnchor constraintEqualToConstant:464],
+
+        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:18],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-18],
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18],
+    ]];
+
+    [sheet layoutIfNeeded];
+
+    [_window beginSheet:sheet completionHandler:^(NSModalResponse returnCode) {
+        __strong OmgAppDelegate* s = weakSelf;
+        if (s && s->_activeSettingsSheetCtrl == ctrl) {
+            s->_activeSettingsSheetCtrl = nil;
+        }
+        if (!s) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong OmgAppDelegate* ms = weakSelf;
+            if (!ms) return;
+            switch (static_cast<OmgSettingsResponse>(returnCode)) {
+            case OmgSettingsResponseAddServer:
+                [ms presentServerEditorSheetForProfile:nullptr initialKind:omg::ProfileKind::Guacamole];
+                break;
+            case OmgSettingsResponseEditServer:
+                if (const omg::ServerProfile* p = ms->_config.findProfile(ms->_selectedProfileId)) {
+                    [ms presentServerEditorSheetForProfile:p initialKind:p->kind];
+                }
+                break;
+            case OmgSettingsResponseDeleteServer:
+                if (!ms->_selectedProfileId.empty()) {
+                    [ms deleteProfileById:ms->_selectedProfileId];
+                }
+                break;
+            case OmgSettingsResponseOpenLog:
+                [ms onOpenDiagnostics:nil];
+                break;
+            case OmgSettingsResponseClearAll:
+                [ms clearAllSavedData];
+                break;
+            case OmgSettingsResponseClose:
+            default:
+                break;
+            }
+        });
+    }];
+}
+
 // ============================================================================
-// Launcher State & Actions
+// Onboarding & Launcher State Transitions
 // ============================================================================
+
+- (void)syncLauncherContentView
+{
+    if (_window.contentView == _sessionView) return;
+    NSView* target = _config.profiles().empty() ? _onboardingView : _launcherView;
+    if (_window.contentView != target) {
+        target.frame = _window.contentView.bounds;
+        _window.contentView = target;
+    }
+    _window.title = @"OpenMobileGuac Desktop";
+}
 
 - (void)setStatus:(const std::string&)text isError:(BOOL)isError
 {
-    _lblStatus.stringValue = toNS(text);
-    _lblStatus.textColor = isError ? kDangerText() : kTextMuted();
-}
-
-- (void)updateEmptyStates
-{
-    const bool hasProfiles = !_config.profiles().empty();
-    _lblProfilesEmpty.hidden = hasProfiles;
-    _btnDelete.enabled = hasProfiles;
-
-    const bool isVnc = (_editingKind == omg::ProfileKind::DirectVnc);
-    _lblUser.hidden = isVnc;
-    _editUser.hidden = isVnc;
-    _editFilter.hidden = isVnc;
-    _btnOpenConn.hidden = isVnc;
-
-    const bool hasConns = !isVnc && !_filteredConns.empty();
-    _connScroll.hidden = !hasConns;
-    _lblConnsEmpty.hidden = hasConns;
-    _btnOpenConn.enabled = hasConns;
-
-    _lblConnsHeader.stringValue = isVnc ? @"Direct VNC Mode (RFB 3.8)" : @"Remote Connections";
-    if (isVnc) {
-        _lblConnsEmpty.stringValue = @"Direct VNC connects straight over TCP (TCP_NODELAY) with Tight/ZRLE,\nLossless Text Settle, and Metal CAS sharpening.\n\nNote: Direct VNC is unencrypted TCP — use over Tailscale, WireGuard, or LAN.";
-    } else if (_allConns.empty()) {
-        _lblConnsEmpty.stringValue = @"Sign in to an Apache Guacamole server above to browse your remote desktops.";
-    } else {
-        _lblConnsEmpty.stringValue = @"No connections match your search filter.";
+    if (_lblStatus) {
+        _lblStatus.stringValue = toNS(text);
+        _lblStatus.textColor = isError ? kDangerText() : kTextMuted();
+    }
+    if (_obStatus) {
+        _obStatus.stringValue = toNS(text);
+        _obStatus.textColor = isError ? kDangerText() : kTextMuted();
     }
 }
 
-- (void)applyEditingKind:(omg::ProfileKind)kind
+- (void)applyOnboardingKindUi
 {
-    _editingKind = kind;
-    const bool isVnc = (kind == omg::ProfileKind::DirectVnc);
-    _kindSegment.selectedSegment = isVnc ? 1 : 0;
-    _lblAddr.stringValue = isVnc ? @"VNC HOST & PORT" : @"SERVER URL";
-    _editAddr.placeholderString = isVnc ? @"e.g. 192.168.1.50:5900" : @"e.g. home.example.ts.net:8459";
-    _lblPass.stringValue = isVnc ? @"VNC PASSWORD (OPTIONAL, MAX 8 CHARS)" : @"PASSWORD";
-    _btnConnect.title = isVnc ? @"Connect VNC" : @"Sign In";
-    [self updateEmptyStates];
+    const BOOL isVnc = (_obKindSegment.selectedSegment == 1);
+    _obLblAddr.stringValue = isVnc ? @"VNC HOST & PORT" : @"SERVER URL";
+    _obEditAddr.placeholderString = isVnc ? @"e.g. 192.168.1.50:5900" : @"e.g. home.example.ts.net:8459";
+    _obUserGroup.hidden = isVnc;
+    _obLblPass.stringValue = isVnc ? @"VNC PASSWORD (OPTIONAL)" : @"PASSWORD";
+    _obBtnPrimary.title = isVnc ? @"Save & Connect" : @"Save & Sign In";
 }
 
-- (void)loadProfileIntoEditor:(const omg::ServerProfile*)p
+- (void)onOnboardingKindChanged:(id)sender
 {
-    if (!p) {
-        _editName.stringValue = @"";
-        _editAddr.stringValue = @"";
-        _editUser.stringValue = @"";
-        _editPass.stringValue = @"";
-        _chkRemember.state = NSControlStateValueOn;
-        [self applyEditingKind:omg::ProfileKind::Guacamole];
+    (void)sender;
+    [self applyOnboardingKindUi];
+}
+
+- (void)onOnboardingTogglePass:(id)sender
+{
+    (void)sender;
+    if (_obPassRevealed) {
+        _obEditPassSecure.stringValue = _obEditPassPlain.stringValue ?: @"";
+        _obEditPassPlain.stringValue = @"";
+        _obEditPassPlain.hidden = YES;
+        _obEditPassSecure.hidden = NO;
+        _obPassRevealed = NO;
+        _obBtnPassToggle.title = @"Show";
+        [_window makeFirstResponder:_obEditPassSecure];
+    } else {
+        _obEditPassPlain.stringValue = _obEditPassSecure.stringValue ?: @"";
+        _obEditPassSecure.stringValue = @"";
+        _obEditPassSecure.hidden = YES;
+        _obEditPassPlain.hidden = NO;
+        _obPassRevealed = YES;
+        _obBtnPassToggle.title = @"Hide";
+        [_window makeFirstResponder:_obEditPassPlain];
+    }
+}
+
+- (void)onSubmitOnboarding:(id)sender
+{
+    (void)sender;
+    const BOOL isVnc = (_obKindSegment.selectedSegment == 1);
+    const std::string addr = omg::trim(fromNS(_obEditAddr.stringValue));
+    if (addr.empty()) {
+        [self setStatus:(isVnc ? "Please enter a VNC host and port (e.g. 192.168.1.50:5900)."
+                               : "Please enter your Apache Guacamole server URL.")
+                isError:YES];
+        [_window makeFirstResponder:_obEditAddr];
         return;
     }
-    _editName.stringValue = toNS(p->name);
-    _editAddr.stringValue = toNS(p->address);
-    _editUser.stringValue = toNS(p->username);
-    _editPass.stringValue = toNS(p->password);
-    _chkRemember.state = p->rememberPassword ? NSControlStateValueOn : NSControlStateValueOff;
-    [self applyEditingKind:p->kind];
+
+    omg::ServerProfile p;
+    p.id = generateId();
+    p.kind = isVnc ? omg::ProfileKind::DirectVnc : omg::ProfileKind::Guacamole;
+    p.name = omg::trim(fromNS(_obEditName.stringValue));
+    if (p.name.empty()) p.name = addr;
+    p.address = addr;
+    p.username = isVnc ? "" : omg::trim(fromNS(_obEditUser.stringValue));
+    p.password = fromNS(_obPassRevealed ? _obEditPassPlain.stringValue : _obEditPassSecure.stringValue);
+    p.rememberPassword = (_obChkRemember.state == NSControlStateValueOn);
+
+    const std::string newId = p.id;
+    const omg::ProfileKind newKind = p.kind;
+    _config.upsertProfile(p);
+    omg::secureWipeString(p.password);
+    _config.saveVault();
+
+    // Clear onboarding fields
+    _obEditName.stringValue = @"";
+    _obEditAddr.stringValue = @"";
+    _obEditUser.stringValue = @"";
+    _obEditPassSecure.stringValue = @"";
+    _obEditPassPlain.stringValue = @"";
+    _obEditPassPlain.hidden = YES;
+    _obEditPassSecure.hidden = NO;
+    _obPassRevealed = NO;
+    _obBtnPassToggle.title = @"Show";
+    _obStatus.stringValue = @"";
+
+    [self syncLauncherContentView];
+    [self reloadProfileTable];
+    [self selectProfileById:newId autoLoad:NO];
+
+    if (newKind == omg::ProfileKind::DirectVnc) {
+        if (const omg::ServerProfile* saved = _config.findProfile(newId)) {
+            [self startDirectVnc:*saved];
+        }
+    } else {
+        [self startSignInForProfile:newId extraFields:{} allowHttpFallback:NO promptIfMissing:NO];
+    }
 }
+
+- (void)reloadProfileTable
+{
+    _suppressProfileSel = YES;
+    [_profileTable reloadData];
+    const auto& profiles = _config.profiles();
+    for (size_t i = 0; i < profiles.size(); ++i) {
+        if (profiles[i].id == _selectedProfileId) {
+            [_profileTable selectRowIndexes:[NSIndexSet indexSetWithIndex:static_cast<NSUInteger>(i)] byExtendingSelection:NO];
+            break;
+        }
+    }
+    _suppressProfileSel = NO;
+}
+
+- (void)selectProfileById:(const std::string&)profileId autoLoad:(BOOL)autoLoad
+{
+    const omg::ServerProfile* p = _config.findProfile(profileId);
+    if (!p) {
+        _selectedProfileId.clear();
+        [self updateRightPane];
+        return;
+    }
+
+    const bool changed = (_selectedProfileId != p->id);
+    _selectedProfileId = p->id;
+
+    _suppressProfileSel = YES;
+    const auto& profiles = _config.profiles();
+    for (size_t i = 0; i < profiles.size(); ++i) {
+        if (profiles[i].id == _selectedProfileId) {
+            [_profileTable selectRowIndexes:[NSIndexSet indexSetWithIndex:static_cast<NSUInteger>(i)] byExtendingSelection:NO];
+            break;
+        }
+    }
+    _suppressProfileSel = NO;
+
+    if (p->kind == omg::ProfileKind::DirectVnc) {
+        _queuedSignInProfileId.clear();
+        [self updateRightPane];
+        [self setStatus:"Direct VNC host selected — click Connect Now or double-click the server." isError:NO];
+        return;
+    }
+
+    const bool alreadySignedInHere = (_activeAuthProfileId == p->id && !_activeAuth.authToken.empty());
+    if (!alreadySignedInHere) {
+        if (changed) {
+            _editFilter.stringValue = @"";
+        }
+        _allConns.clear();
+        _filteredConns.clear();
+        [_connTable reloadData];
+    } else {
+        [self applyConnectionFilter];
+    }
+
+    [self updateRightPane];
+
+    if (autoLoad && !alreadySignedInHere) {
+        if (p->rememberPassword || !p->password.empty()) {
+            [self startSignInForProfile:p->id extraFields:{} allowHttpFallback:NO promptIfMissing:NO];
+        } else {
+            [self setStatus:("Sign-in required for '" + p->name + "' — click Sign In or Edit.") isError:NO];
+        }
+    }
+}
+
+- (void)updateRightPane
+{
+    const omg::ServerProfile* p = _config.findProfile(_selectedProfileId);
+    if (!p) {
+        _rightGuacContainer.hidden = YES;
+        _rightVncContainer.hidden = YES;
+        return;
+    }
+
+    const bool isVnc = (p->kind == omg::ProfileKind::DirectVnc);
+    const std::string displayName = p->name.empty() ? p->address : p->name;
+    _rightTitle.stringValue = toNS(displayName);
+
+    std::string subLine = p->address;
+    if (!isVnc && !p->username.empty()) {
+        subLine += "   ·   " + p->username;
+    }
+    _rightAddr.stringValue = toNS(subLine);
+
+    _rightProtoPill.stringValue = isVnc ? @"VNC" : @"GUAC";
+    _rightProtoPill.textColor = isVnc ? kSkyText() : kAccentColor();
+    _rightProtoPill.layer.backgroundColor = (isVnc ? kSkySoft() : kAccentSoft()).CGColor;
+    _rightProtoPill.layer.borderColor = (isVnc ? kSkyText() : kAccentColor()).CGColor;
+
+    if (isVnc) {
+        _editFilter.hidden = YES;
+        if (_filterWidthConstraint) _filterWidthConstraint.constant = 0;
+        _btnRightRefresh.title = @"Connect";
+        _btnRightRefresh.enabled = YES;
+        _rightGuacContainer.hidden = YES;
+        _rightVncContainer.hidden = NO;
+        _vncHeroTitle.stringValue = toNS(displayName);
+        _vncHeroAddr.stringValue = toNS(p->address);
+    } else {
+        const bool isSignedIn = (_activeAuthProfileId == p->id && !_activeAuth.authToken.empty());
+        const bool isSigningIn = (_authInProgress && _authInProgressProfileId == p->id)
+            || (_queuedSignInProfileId == p->id);
+        _editFilter.hidden = NO;
+        if (_filterWidthConstraint) _filterWidthConstraint.constant = 190;
+        _btnRightRefresh.title = isSignedIn ? @"Refresh" : @"Sign In";
+        _btnRightRefresh.enabled = !isSigningIn;
+        _rightVncContainer.hidden = YES;
+        _rightGuacContainer.hidden = NO;
+
+        const bool hasConns = isSignedIn && !_filteredConns.empty();
+        _connScroll.hidden = !hasConns;
+        _lblConnsEmpty.hidden = hasConns;
+        _btnOpenConn.enabled = hasConns;
+
+        if (!hasConns) {
+            if (isSigningIn) {
+                _lblConnsEmpty.stringValue = toNS("Signing in to " + displayName + "...");
+            } else if (!isSignedIn) {
+                if (_lastSignInErrorProfileId == p->id && !_lastSignInError.empty()) {
+                    _lblConnsEmpty.stringValue = toNS(
+                        "Could not load connections: " + _lastSignInError
+                        + "\n\nClick Sign In to retry or Edit to check server settings.");
+                } else if (!p->rememberPassword && p->password.empty()) {
+                    _lblConnsEmpty.stringValue = @"Sign-in required — click Edit or Sign In";
+                } else {
+                    _lblConnsEmpty.stringValue = toNS("Click Sign In to load remote connections from " + displayName + ".");
+                }
+            } else if (_allConns.empty()) {
+                _lblConnsEmpty.stringValue = @"Signed in — no remote connections found on this Guacamole server.";
+            } else {
+                _lblConnsEmpty.stringValue = @"No connections match your filter.";
+            }
+        }
+    }
+}
+
+- (void)onAddServer:(id)sender
+{
+    (void)sender;
+    if (_activeSheetCtrl || _activeServerSheetCtrl || _activeSettingsSheetCtrl) return;
+    [self presentServerEditorSheetForProfile:nullptr initialKind:omg::ProfileKind::Guacamole];
+}
+
+- (void)onEditSelectedServer:(id)sender
+{
+    (void)sender;
+    if (_activeSheetCtrl || _activeServerSheetCtrl || _activeSettingsSheetCtrl) return;
+    if (const omg::ServerProfile* p = _config.findProfile(_selectedProfileId)) {
+        [self presentServerEditorSheetForProfile:p initialKind:p->kind];
+    }
+}
+
+- (void)onRightPrimaryAction:(id)sender
+{
+    (void)sender;
+    const omg::ServerProfile* p = _config.findProfile(_selectedProfileId);
+    if (!p) return;
+    if (p->kind == omg::ProfileKind::DirectVnc) {
+        [self startDirectVnc:*p];
+    } else {
+        [self startSignInForProfile:p->id extraFields:{} allowHttpFallback:NO promptIfMissing:YES];
+    }
+}
+
+- (void)onConnectVncSelected:(id)sender
+{
+    (void)sender;
+    if (const omg::ServerProfile* p = _config.findProfile(_selectedProfileId)) {
+        if (p->kind == omg::ProfileKind::DirectVnc) {
+            [self startDirectVnc:*p];
+        }
+    }
+}
+
+- (void)onProfileDoubleClick:(id)sender
+{
+    (void)sender;
+    const NSInteger row = _profileTable.selectedRow;
+    if (row < 0 || static_cast<size_t>(row) >= _config.profiles().size()) return;
+    const auto& p = _config.profiles()[static_cast<size_t>(row)];
+    _selectedProfileId = p.id;
+    if (p.kind == omg::ProfileKind::DirectVnc) {
+        [self startDirectVnc:p];
+    } else {
+        [self startSignInForProfile:p.id extraFields:{} allowHttpFallback:NO promptIfMissing:YES];
+    }
+}
+
+- (void)deleteProfileById:(const std::string&)profileId
+{
+    if (profileId.empty()) return;
+    const omg::ServerProfile* p = _config.findProfile(profileId);
+    const std::string label = p ? (p->name.empty() ? p->address : p->name) : profileId;
+
+    NSAlert* confirm = [[NSAlert alloc] init];
+    confirm.alertStyle = NSAlertStyleWarning;
+    confirm.messageText = @"Delete Saved Server?";
+    confirm.informativeText = toNS("Remove '" + label + "' and its saved credentials from your encrypted OS vault?");
+    [confirm addButtonWithTitle:@"Cancel"];
+    [confirm addButtonWithTitle:@"Delete"];
+    if ([confirm runModal] != NSAlertSecondButtonReturn) return;
+
+    if (_activeAuthProfileId == profileId) {
+        if (!_activeAuth.authToken.empty() && !_activeAuth.baseUrl.empty()) {
+            omg::guacLogout(_http, _activeAuth);
+        }
+        omg::secureWipeString(_activeAuth.authToken);
+        _activeAuth = {};
+        _activeAuthProfileId.clear();
+        _allConns.clear();
+        _filteredConns.clear();
+    }
+    if (_queuedSignInProfileId == profileId) _queuedSignInProfileId.clear();
+    if (_lastSignInErrorProfileId == profileId) {
+        _lastSignInErrorProfileId.clear();
+        _lastSignInError.clear();
+    }
+
+    _config.removeProfile(profileId);
+    _config.saveVault();
+    _selectedProfileId.clear();
+    [self reloadProfileTable];
+
+    if (_config.profiles().empty()) {
+        [self syncLauncherContentView];
+        [self applyOnboardingKindUi];
+        [self setStatus:("Removed server '" + label + "'.") isError:NO];
+        [_window makeFirstResponder:_obEditAddr];
+    } else {
+        [self selectProfileById:_config.profiles()[0].id autoLoad:YES];
+        [self setStatus:("Removed server '" + label + "'.") isError:NO];
+    }
+}
+
+- (void)clearAllSavedData
+{
+    NSAlert* confirm = [[NSAlert alloc] init];
+    confirm.alertStyle = NSAlertStyleCritical;
+    confirm.messageText = @"Clear All Saved Data?";
+    confirm.informativeText = @"This permanently deletes all saved servers, encrypted passwords, remembered connection credentials, and pinned TLS certificates from your Keychain vault, and returns to first-run setup.";
+    [confirm addButtonWithTitle:@"Cancel"];
+    [confirm addButtonWithTitle:@"Clear All Data"];
+    if ([confirm runModal] != NSAlertSecondButtonReturn) return;
+
+    [self stopActiveSession];
+    if (!_activeAuth.authToken.empty() && !_activeAuth.baseUrl.empty()) {
+        omg::guacLogout(_http, _activeAuth);
+    }
+    omg::secureWipeString(_activeAuth.authToken);
+    _activeAuth = {};
+    _activeAuthProfileId.clear();
+    _queuedSignInProfileId.clear();
+    _lastSignInErrorProfileId.clear();
+    _lastSignInError.clear();
+    _selectedProfileId.clear();
+    _allConns.clear();
+    _filteredConns.clear();
+
+    const int keepW = _config.prefs().windowWidth;
+    const int keepH = _config.prefs().windowHeight;
+
+    std::vector<std::string> ids;
+    ids.reserve(_config.profiles().size());
+    for (const auto& p : _config.profiles()) ids.push_back(p.id);
+    for (const auto& id : ids) _config.removeProfile(id);
+
+    if (_config.usingOsVault()) {
+        if (auto emptySealed = omg::sealVaultBlob("{\"version\":2,\"profiles\":[],\"tlsPins\":{}}")) {
+            if (omg::saveOsVaultBlob(emptySealed->data(), emptySealed->size())) {
+                _config.loadVault();
+            }
+        }
+    }
+    _config.prefs() = omg::AppPreferences{};
+    _config.prefs().windowWidth = keepW;
+    _config.prefs().windowHeight = keepH;
+    _config.saveVault();
+
+    omg::diagLog().info("vault", "Cleared all saved servers, credentials, and TLS pins");
+    [self reloadProfileTable];
+    [self syncLauncherContentView];
+    [self applyOnboardingKindUi];
+    [self setStatus:"All saved data cleared." isError:NO];
+    [_window makeFirstResponder:_obEditAddr];
+}
+
+// ============================================================================
+// Guacamole Async Sign-In
+// ============================================================================
+
+- (void)startSignInForProfile:(const std::string&)profileId
+                  extraFields:(const std::vector<std::pair<std::string, std::string>>&)extraFields
+            allowHttpFallback:(BOOL)allowHttpFallback
+              promptIfMissing:(BOOL)promptIfMissing
+{
+    omg::ServerProfile* p = _config.findProfile(profileId);
+    if (!p || p->kind != omg::ProfileKind::Guacamole) return;
+
+    if (_authInProgress) {
+        if (_authInProgressProfileId != profileId) {
+            _queuedSignInProfileId = profileId;
+            [self updateRightPane];
+        }
+        return;
+    }
+
+    if (promptIfMissing && !p->rememberPassword && p->password.empty()) {
+        omg::CredentialFieldSpec pwSpec;
+        pwSpec.name = "password";
+        pwSpec.label = "Password";
+        pwSpec.secret = true;
+        pwSpec.multiline = false;
+        const std::string pid = p->id;
+        const std::string heading = p->name.empty() ? p->address : p->name;
+        const std::string sub = "Enter the password for " + (p->username.empty() ? p->address : p->username) + ".";
+        __weak OmgAppDelegate* weakSelf = self;
+        [self presentCredentialSheetWithBadge:@"SERVER SIGN-IN"
+                                      heading:toNS(heading)
+                                     subtitle:toNS(sub)
+                                  errorBanner:nil
+                                 primaryLabel:@"Sign In"
+                                        specs:{pwSpec}
+                                 showRemember:YES
+                                   completion:^(BOOL accepted, BOOL remember, std::vector<std::pair<std::string, std::string>> vals) {
+                                       __strong OmgAppDelegate* s = weakSelf;
+                                       if (!s || !accepted || vals.empty()) {
+                                           for (auto& kv : vals) omg::secureWipeString(kv.second);
+                                           return;
+                                       }
+                                       if (omg::ServerProfile* prof = s->_config.findProfile(pid)) {
+                                           prof->password = vals[0].second;
+                                           if (remember) {
+                                               prof->rememberPassword = true;
+                                               s->_config.saveVault();
+                                           }
+                                       }
+                                       for (auto& kv : vals) omg::secureWipeString(kv.second);
+                                       [s startSignInForProfile:pid extraFields:{} allowHttpFallback:NO promptIfMissing:NO];
+                                   }];
+        return;
+    }
+
+    if (_authThread.joinable()) {
+        _authThread.join();
+    }
+
+    _authInProgress = YES;
+    _authInProgressProfileId = profileId;
+    _queuedSignInProfileId.clear();
+    if (_lastSignInErrorProfileId == profileId) {
+        _lastSignInErrorProfileId.clear();
+        _lastSignInError.clear();
+    }
+
+    omg::GuacAuthSession prevAuth = std::move(_activeAuth);
+    _activeAuth = {};
+    _activeAuthProfileId.clear();
+
+    omg::ServerProfile snap = *p;
+    auto extraCopy = extraFields;
+    const bool allowHttp = allowHttpFallback ? true : false;
+    [self setStatus:("Signing in to " + snap.address + "...") isError:NO];
+    [self updateRightPane];
+
+    __weak OmgAppDelegate* weakSelf = self;
+    _authThread = std::thread([weakSelf, snap = std::move(snap), extraCopy = std::move(extraCopy), allowHttp, prevAuth = std::move(prevAuth)]() mutable {
+        __strong OmgAppDelegate* s = weakSelf;
+        if (!s || s->_shuttingDown.load()) {
+            omg::secureWipeString(snap.password);
+            omg::secureWipeString(prevAuth.authToken);
+            for (auto& kv : extraCopy) omg::secureWipeString(kv.second);
+            return;
+        }
+
+        if (!prevAuth.authToken.empty() && !prevAuth.baseUrl.empty()) {
+            omg::guacLogout(s->_http, prevAuth);
+            omg::secureWipeString(prevAuth.authToken);
+        }
+
+        const auto resolveRes = omg::resolveGuacServerUrlSecure(s->_http, snap.address, allowHttp);
+        omg::GuacAuthSession auth;
+        std::vector<omg::GuacConnectionItem> conns;
+        bool ok = false;
+        bool needsMfa = false;
+        std::vector<omg::GuacMfaField> mfaFields;
+        std::string err;
+
+        if (resolveRes.baseUrl.empty()) {
+            err = resolveRes.errorMessage.empty()
+                ? "Could not reach Guacamole server."
+                : ("Server probe failed: " + resolveRes.errorMessage);
+        } else {
+            std::vector<std::pair<std::string, std::string>> fields = {
+                {"username", snap.username},
+                {"password", snap.password},
+            };
+            for (const auto& kv : extraCopy) fields.push_back(kv);
+
+            const auto loginRes = omg::guacLogin(s->_http, resolveRes.baseUrl, fields);
+            for (auto& kv : fields) omg::secureWipeString(kv.second);
+
+            if (!loginRes.ok) {
+                err = loginRes.errorMessage;
+                needsMfa = loginRes.needsMoreInput;
+                mfaFields = loginRes.expectedFields;
+            } else {
+                const auto treeRes = omg::guacFetchConnections(s->_http, loginRes.session);
+                if (!treeRes.ok) {
+                    err = treeRes.errorMessage;
+                } else {
+                    ok = true;
+                    auth = loginRes.session;
+                    conns = treeRes.items;
+                }
+            }
+        }
+
+        const std::string resProfileId = snap.id;
+        omg::secureWipeString(snap.password);
+
+        if (s->_shuttingDown.load()) {
+            omg::secureWipeString(auth.authToken);
+            for (auto& kv : extraCopy) omg::secureWipeString(kv.second);
+            return;
+        }
+
+        const bool httpFallbackAvail = resolveRes.httpFallbackAvailable;
+        const std::string httpCandidate = resolveRes.httpCandidateUrl;
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong OmgAppDelegate* ms = weakSelf;
+            if (!ms || ms->_shuttingDown.load()) return;
+            if (ms->_authThread.joinable()) {
+                ms->_authThread.join();
+            }
+            ms->_authInProgress = NO;
+            ms->_authInProgressProfileId.clear();
+
+            if (resProfileId != ms->_selectedProfileId) {
+                omg::GuacAuthSession staleAuth = auth;
+                omg::secureWipeString(staleAuth.authToken);
+                if (!ms->_queuedSignInProfileId.empty() && ms->_queuedSignInProfileId == ms->_selectedProfileId) {
+                    const std::string nextId = ms->_queuedSignInProfileId;
+                    ms->_queuedSignInProfileId.clear();
+                    [ms startSignInForProfile:nextId extraFields:{} allowHttpFallback:NO promptIfMissing:NO];
+                } else {
+                    [ms updateRightPane];
+                }
+                return;
+            }
+
+            if (!ok) {
+                if (httpFallbackAvail && !httpCandidate.empty()) {
+                    NSAlert* alert = [[NSAlert alloc] init];
+                    alert.alertStyle = NSAlertStyleWarning;
+                    alert.messageText = @"Connect Over Unencrypted HTTP?";
+                    alert.informativeText = toNS(
+                        "HTTPS is not available for " + httpCandidate
+                        + ".\n\nContinuing over http:// will send your Guacamole username, password, and remote session without TLS encryption. Only continue on a trusted private network (Tailscale, WireGuard, or LAN).");
+                    [alert addButtonWithTitle:@"Cancel"];
+                    [alert addButtonWithTitle:@"Connect over HTTP"];
+                    if ([alert runModal] == NSAlertSecondButtonReturn) {
+                        omg::diagLog().warn("auth", "User explicitly confirmed cleartext HTTP fallback for " + httpCandidate);
+                        [ms startSignInForProfile:resProfileId extraFields:extraCopy allowHttpFallback:YES promptIfMissing:NO];
+                        return;
+                    }
+                    ms->_lastSignInErrorProfileId = resProfileId;
+                    ms->_lastSignInError = "Sign-in cancelled (HTTPS unavailable).";
+                    [ms setStatus:ms->_lastSignInError isError:YES];
+                    [ms updateRightPane];
+                    return;
+                }
+                if (needsMfa && !mfaFields.empty()) {
+                    std::vector<omg::CredentialFieldSpec> specs;
+                    for (const auto& f : mfaFields) {
+                        if (f.name == "username" || f.name == "password") continue;
+                        omg::CredentialFieldSpec sp;
+                        sp.name = f.name;
+                        sp.label = omg::humanizeParamName(f.name);
+                        sp.secret = (omg::toLowerAscii(f.type) == "password") || omg::isSecretParamName(f.name);
+                        sp.multiline = false;
+                        specs.push_back(std::move(sp));
+                    }
+                    if (!specs.empty()) {
+                        [ms presentCredentialSheetWithBadge:@"TWO-FACTOR VERIFICATION"
+                                                    heading:@"Additional verification required"
+                                                   subtitle:@"Enter the verification code or factor requested by your Guacamole server."
+                                                errorBanner:nil
+                                               primaryLabel:@"Verify"
+                                                      specs:specs
+                                               showRemember:NO
+                                                 completion:^(BOOL accepted, BOOL remember, std::vector<std::pair<std::string, std::string>> vals) {
+                                                     (void)remember;
+                                                     __strong OmgAppDelegate* inner = weakSelf;
+                                                     if (!inner) {
+                                                         for (auto& kv : vals) omg::secureWipeString(kv.second);
+                                                         return;
+                                                     }
+                                                     if (accepted && !vals.empty()) {
+                                                         [inner startSignInForProfile:resProfileId extraFields:vals allowHttpFallback:(allowHttp ? YES : NO) promptIfMissing:NO];
+                                                     } else {
+                                                         inner->_lastSignInErrorProfileId = resProfileId;
+                                                         inner->_lastSignInError = "Two-factor verification cancelled.";
+                                                         [inner setStatus:inner->_lastSignInError isError:YES];
+                                                         [inner updateRightPane];
+                                                     }
+                                                     for (auto& kv : vals) omg::secureWipeString(kv.second);
+                                                 }];
+                        return;
+                    }
+                }
+                ms->_lastSignInErrorProfileId = resProfileId;
+                ms->_lastSignInError = err;
+                [ms setStatus:("Sign-in error: " + err) isError:YES];
+                [ms updateRightPane];
+                return;
+            }
+            omg::secureWipeString(ms->_activeAuth.authToken);
+            ms->_activeAuth = auth;
+            ms->_activeAuthProfileId = resProfileId;
+            ms->_lastSignInErrorProfileId.clear();
+            ms->_lastSignInError.clear();
+            ms->_allConns = conns;
+            [ms applyConnectionFilter];
+            [ms updateRightPane];
+            [ms setStatus:("Signed in as " + ms->_activeAuth.username + " — double-click a connection or press Return to open.") isError:NO];
+        });
+        for (auto& kv : extraCopy) omg::secureWipeString(kv.second);
+    });
+}
+
+- (void)controlTextDidChange:(NSNotification*)notification
+{
+    if (notification.object == _editFilter) {
+        [self applyConnectionFilter];
+    }
+}
+
+- (void)applyConnectionFilter
+{
+    const std::string q = omg::toLowerAscii(omg::trim(fromNS(_editFilter.stringValue)));
+    _filteredConns.clear();
+    for (const auto& c : _allConns) {
+        const std::string hay = omg::toLowerAscii(c.name + " " + c.protocol + " " + c.groupPath);
+        if (q.empty() || hay.find(q) != std::string::npos) {
+            _filteredConns.push_back(c);
+        }
+    }
+    [_connTable reloadData];
+    if (!_filteredConns.empty()) {
+        [_connTable selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
+    }
+    [self updateRightPane];
+}
+
+// ============================================================================
+// Session Lifecycle, Generation Guard, `required` Handling & Overlay
+// ============================================================================
 
 - (void)updateSessionToolbar
 {
     const auto& p = _config.prefs();
-    _btnSpeed.title = p.speedMode ? @"Speed" : @"Quality";
-    _btnCas.title = p.casSharpness == 2 ? @"CAS: Max" : (p.casSharpness == 1 ? @"CAS: Crisp" : @"CAS: Off");
-    _btnSwapCmd.title = p.macSwapCmdCtrl ? @"Cmd→Ctrl: On" : @"Cmd→Ctrl: Off";
-    _btnScale.title = p.scaleFit ? @"Fit" : @"1:1";
-    _pillUnencrypted.hidden = !_sessionUnencrypted;
-    _metalView.casLevel = p.casSharpness;
-    _metalView.scaleFit = p.scaleFit;
-    _metalView.swapCmdCtrl = p.macSwapCmdCtrl;
-    _metalView.needsDisplay = YES;
+    if (_btnSpeed) _btnSpeed.title = p.speedMode ? @"Speed" : @"Quality";
+    if (_btnCas) _btnCas.title = p.casSharpness == 2 ? @"CAS: Max" : (p.casSharpness == 1 ? @"CAS: Crisp" : @"CAS: Off");
+    if (_btnSwapCmd) _btnSwapCmd.title = p.macSwapCmdCtrl ? @"Cmd→Ctrl: On" : @"Cmd→Ctrl: Off";
+    if (_btnScale) _btnScale.title = p.scaleFit ? @"Fit" : @"1:1";
+    if (_pillUnencrypted) _pillUnencrypted.hidden = !_sessionUnencrypted;
+    if (_metalView) {
+        _metalView.casLevel = p.casSharpness;
+        _metalView.scaleFit = p.scaleFit;
+        _metalView.swapCmdCtrl = p.macSwapCmdCtrl;
+        _metalView.needsDisplay = YES;
+    }
 }
 
 - (void)updateSessionStatsText
@@ -1723,302 +3305,12 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     _btnOverlayRetry.title = _sessionIsTokenExpired ? @"Sign In Again" : @"Retry";
 }
 
-- (void)onKindSegmentChanged:(id)sender
-{
-    (void)sender;
-    [self applyEditingKind:(_kindSegment.selectedSegment == 1)
-                               ? omg::ProfileKind::DirectVnc
-                               : omg::ProfileKind::Guacamole];
-}
-
-- (void)onNewGuac:(id)sender
-{
-    (void)sender;
-    _selectedProfileId.clear();
-    omg::ServerProfile blank;
-    blank.kind = omg::ProfileKind::Guacamole;
-    [self loadProfileIntoEditor:&blank];
-    [self setStatus:"Enter your Guacamole URL and credentials, then press Return." isError:NO];
-    [_window makeFirstResponder:_editAddr];
-}
-
-- (void)onNewVnc:(id)sender
-{
-    (void)sender;
-    _selectedProfileId.clear();
-    omg::ServerProfile blank;
-    blank.kind = omg::ProfileKind::DirectVnc;
-    [self loadProfileIntoEditor:&blank];
-    [self setStatus:"Enter your VNC host:port and optional password, then press Return." isError:NO];
-    [_window makeFirstResponder:_editAddr];
-}
-
-- (void)onSaveProfile:(id)sender
-{
-    (void)sender;
-    const std::string addr = omg::trim(fromNS(_editAddr.stringValue));
-    if (addr.empty()) {
-        [self setStatus:"Please enter a server address first." isError:YES];
-        [_window makeFirstResponder:_editAddr];
-        return;
-    }
-    omg::ServerProfile p;
-    p.id = _selectedProfileId.empty() ? generateId() : _selectedProfileId;
-    p.kind = _editingKind;
-    p.name = omg::trim(fromNS(_editName.stringValue));
-    if (p.name.empty()) p.name = addr;
-    p.address = addr;
-    p.username = (_editingKind == omg::ProfileKind::DirectVnc) ? "" : omg::trim(fromNS(_editUser.stringValue));
-    p.password = fromNS(_editPass.stringValue);
-    p.rememberPassword = (_chkRemember.state == NSControlStateValueOn);
-    _config.upsertProfile(p);
-    omg::secureWipeString(p.password);
-    _selectedProfileId = p.id;
-    _config.saveVault();
-    [_profileTable reloadData];
-    [self updateEmptyStates];
-    [self setStatus:("Saved server '" + p.name + "' to encrypted vault.") isError:NO];
-}
-
-- (void)onDeleteProfile:(id)sender
-{
-    (void)sender;
-    if (_selectedProfileId.empty()) return;
-    const omg::ServerProfile* p = _config.findProfile(_selectedProfileId);
-    const std::string label = p ? p->name : _selectedProfileId;
-
-    NSAlert* confirm = [[NSAlert alloc] init];
-    confirm.alertStyle = NSAlertStyleWarning;
-    confirm.messageText = @"Delete Saved Server?";
-    confirm.informativeText = toNS("Remove '" + label + "' and its saved credentials from your encrypted OS vault?");
-    [confirm addButtonWithTitle:@"Cancel"];
-    [confirm addButtonWithTitle:@"Delete"];
-    if ([confirm runModal] != NSAlertSecondButtonReturn) return;
-
-    _config.removeProfile(_selectedProfileId);
-    _config.saveVault();
-    _selectedProfileId.clear();
-    [_profileTable reloadData];
-    if (!_config.profiles().empty()) {
-        _selectedProfileId = _config.profiles()[0].id;
-        [self loadProfileIntoEditor:&_config.profiles()[0]];
-    } else {
-        [self loadProfileIntoEditor:nullptr];
-    }
-    [self updateEmptyStates];
-}
-
-- (void)startSignInWithExtraFields:(const std::vector<std::pair<std::string, std::string>>&)extraFields
-                 allowHttpFallback:(BOOL)allowHttpFallback
-{
-    if (_authInProgress) return;
-    omg::ServerProfile* p = _config.findProfile(_selectedProfileId);
-    if (!p) return;
-
-    if (_authThread.joinable()) {
-        _authThread.join();
-    }
-
-    _authInProgress = YES;
-
-    omg::GuacAuthSession prevAuth = std::move(_activeAuth);
-    _activeAuth = {};
-
-    omg::ServerProfile snap = *p;
-    auto extraCopy = extraFields;
-    const bool allowHttp = allowHttpFallback ? true : false;
-    [self setStatus:("Signing in to " + snap.address + "...") isError:NO];
-    _btnConnect.enabled = NO;
-
-    __weak OmgAppDelegate* weakSelf = self;
-    _authThread = std::thread([weakSelf, snap = std::move(snap), extraCopy = std::move(extraCopy), allowHttp, prevAuth = std::move(prevAuth)]() mutable {
-        __strong OmgAppDelegate* s = weakSelf;
-        if (!s || s->_shuttingDown.load()) {
-            omg::secureWipeString(snap.password);
-            omg::secureWipeString(prevAuth.authToken);
-            for (auto& kv : extraCopy) omg::secureWipeString(kv.second);
-            return;
-        }
-
-        if (!prevAuth.authToken.empty() && !prevAuth.baseUrl.empty()) {
-            omg::guacLogout(s->_http, prevAuth);
-            omg::secureWipeString(prevAuth.authToken);
-        }
-
-        const auto resolveRes = omg::resolveGuacServerUrlSecure(s->_http, snap.address, allowHttp);
-        omg::GuacAuthSession auth;
-        std::vector<omg::GuacConnectionItem> conns;
-        bool ok = false;
-        bool needsMfa = false;
-        std::vector<omg::GuacMfaField> mfaFields;
-        std::string err;
-
-        if (resolveRes.baseUrl.empty()) {
-            err = resolveRes.errorMessage.empty()
-                ? "Could not reach Guacamole server."
-                : ("Server probe failed: " + resolveRes.errorMessage);
-        } else {
-            std::vector<std::pair<std::string, std::string>> fields = {
-                {"username", snap.username},
-                {"password", snap.password},
-            };
-            for (const auto& kv : extraCopy) fields.push_back(kv);
-
-            const auto loginRes = omg::guacLogin(s->_http, resolveRes.baseUrl, fields);
-            for (auto& kv : fields) omg::secureWipeString(kv.second);
-
-            if (!loginRes.ok) {
-                err = loginRes.errorMessage;
-                needsMfa = loginRes.needsMoreInput;
-                mfaFields = loginRes.expectedFields;
-            } else {
-                const auto treeRes = omg::guacFetchConnections(s->_http, loginRes.session);
-                if (!treeRes.ok) {
-                    err = treeRes.errorMessage;
-                } else {
-                    ok = true;
-                    auth = loginRes.session;
-                    conns = treeRes.items;
-                }
-            }
-        }
-
-        omg::secureWipeString(snap.password);
-
-        if (s->_shuttingDown.load()) {
-            omg::secureWipeString(auth.authToken);
-            for (auto& kv : extraCopy) omg::secureWipeString(kv.second);
-            return;
-        }
-
-        const bool httpFallbackAvail = resolveRes.httpFallbackAvailable;
-        const std::string httpCandidate = resolveRes.httpCandidateUrl;
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong OmgAppDelegate* ms = weakSelf;
-            if (!ms || ms->_shuttingDown.load()) return;
-            if (ms->_authThread.joinable()) {
-                ms->_authThread.join();
-            }
-            ms->_authInProgress = NO;
-            ms->_btnConnect.enabled = YES;
-            if (!ok) {
-                if (httpFallbackAvail && !httpCandidate.empty()) {
-                    NSAlert* alert = [[NSAlert alloc] init];
-                    alert.alertStyle = NSAlertStyleWarning;
-                    alert.messageText = @"Connect Over Unencrypted HTTP?";
-                    alert.informativeText = toNS(
-                        "HTTPS is not available for " + httpCandidate
-                        + ".\n\nContinuing over http:// will send your Guacamole username, password, and remote session without TLS encryption. Only continue on a trusted private network (Tailscale, WireGuard, or LAN).");
-                    [alert addButtonWithTitle:@"Cancel"];
-                    [alert addButtonWithTitle:@"Connect over HTTP"];
-                    if ([alert runModal] == NSAlertSecondButtonReturn) {
-                        omg::diagLog().warn("auth", "User explicitly confirmed cleartext HTTP fallback for " + httpCandidate);
-                        [ms startSignInWithExtraFields:extraCopy allowHttpFallback:YES];
-                        return;
-                    }
-                    [ms setStatus:"Sign-in cancelled (HTTPS unavailable)." isError:YES];
-                    return;
-                }
-                if (needsMfa && !mfaFields.empty()) {
-                    std::vector<omg::CredentialFieldSpec> specs;
-                    for (const auto& f : mfaFields) {
-                        if (f.name == "username" || f.name == "password") continue;
-                        omg::CredentialFieldSpec sp;
-                        sp.name = f.name;
-                        sp.label = omg::humanizeParamName(f.name);
-                        sp.secret = (omg::toLowerAscii(f.type) == "password") || omg::isSecretParamName(f.name);
-                        sp.multiline = false;
-                        specs.push_back(std::move(sp));
-                    }
-                    if (!specs.empty()) {
-                        [ms presentCredentialSheetWithBadge:@"TWO-FACTOR VERIFICATION"
-                                                    heading:@"Additional verification required"
-                                                   subtitle:@"Enter the verification code or factor requested by your Guacamole server."
-                                                errorBanner:nil
-                                               primaryLabel:@"Verify"
-                                                      specs:specs
-                                               showRemember:NO
-                                                 completion:^(BOOL accepted, BOOL remember, std::vector<std::pair<std::string, std::string>> vals) {
-                                                     (void)remember;
-                                                     __strong OmgAppDelegate* inner = weakSelf;
-                                                     if (!inner) {
-                                                         for (auto& kv : vals) omg::secureWipeString(kv.second);
-                                                         return;
-                                                     }
-                                                     if (accepted && !vals.empty()) {
-                                                         [inner startSignInWithExtraFields:vals allowHttpFallback:(allowHttp ? YES : NO)];
-                                                     } else {
-                                                         [inner setStatus:"Verification cancelled." isError:YES];
-                                                     }
-                                                     for (auto& kv : vals) omg::secureWipeString(kv.second);
-                                                 }];
-                        return;
-                    }
-                }
-                [ms setStatus:("Sign-in error: " + err) isError:YES];
-                return;
-            }
-            omg::secureWipeString(ms->_activeAuth.authToken);
-            ms->_activeAuth = auth;
-            ms->_allConns = conns;
-            [ms applyConnectionFilter];
-            [ms setStatus:("Signed in as " + ms->_activeAuth.username + " — double-click a connection or press Return to open.") isError:NO];
-        });
-        for (auto& kv : extraCopy) omg::secureWipeString(kv.second);
-    });
-}
-
-- (void)onSignInOrConnect:(id)sender
-{
-    if (_authInProgress) return;
-    [self onSaveProfile:sender];
-    omg::ServerProfile* p = _config.findProfile(_selectedProfileId);
-    if (!p) return;
-
-    if (p->kind == omg::ProfileKind::DirectVnc) {
-        [self startDirectVnc:*p];
-        return;
-    }
-    [self startSignInWithExtraFields:{} allowHttpFallback:NO];
-}
-
-- (void)controlTextDidChange:(NSNotification*)notification
-{
-    if (notification.object == _editFilter) {
-        [self applyConnectionFilter];
-    }
-}
-
-- (void)applyConnectionFilter
-{
-    const std::string q = omg::toLowerAscii(omg::trim(fromNS(_editFilter.stringValue)));
-    _filteredConns.clear();
-    for (const auto& c : _allConns) {
-        const std::string hay = omg::toLowerAscii(c.name + " " + c.protocol + " " + c.groupPath);
-        if (q.empty() || hay.find(q) != std::string::npos) {
-            _filteredConns.push_back(c);
-        }
-    }
-    [_connTable reloadData];
-    if (!_filteredConns.empty()) {
-        [_connTable selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
-    }
-    [self updateEmptyStates];
-}
-
-// ============================================================================
-// Session Lifecycle, Generation Guard, `required` Handling & Overlay
-// ============================================================================
-
 - (void)stopActiveSession
 {
     ++_sessionGen;
     _activeSessionGen.store(_sessionGen, std::memory_order_release);
     [self clearStagedRememberParams];
 
-    // Wake/abort any pending TLS trust prompt BEFORE disconnect() so readerThread_
-    // cannot deadlock on _tlsCv.wait() while the main thread joins it.
     {
         std::lock_guard<std::mutex> lk(_tlsMu);
         _tlsAbort = true;
@@ -2029,7 +3321,6 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     }
     _tlsCv.notify_all();
 
-    // Cancel any in-flight WebSocket open BEFORE disconnect() so main thread NEVER stalls!
     _http.cancelPendingWebSockets();
     if (_session) {
         _session->disconnect();
@@ -2087,8 +3378,11 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
                         ms->_sessionState = omg::SessionState::Connected;
                         ms->_sessionHeading = "Connected";
                     }
+                    // Attach _metalView.session strictly once Connected!
+                    if (ms->_sessionState == omg::SessionState::Connected) {
+                        ms->_metalView.session = ms->_session.get();
+                    }
                     ms->_lastRequiredError.clear();
-                    // Persist remembered credentials ONLY after first frame arrives!
                     if (ms->_hasPendingRememberParams && !ms->_pendingRememberProfileId.empty() && !ms->_pendingRememberConnId.empty()) {
                         ms->_config.setRememberedParams(ms->_pendingRememberProfileId, ms->_pendingRememberConnId, ms->_pendingRememberParams);
                         ms->_config.saveVault();
@@ -2100,7 +3394,10 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
                     [ms->_window makeFirstResponder:ms->_metalView];
                 }
             }
-            ms->_metalView.needsDisplay = YES;
+            if (ms->_sessionState == omg::SessionState::Connected) {
+                ms->_metalView.session = ms->_session.get();
+                ms->_metalView.needsDisplay = YES;
+            }
         });
     };
 
@@ -2115,6 +3412,13 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
             s->_sessionIsAuthError = ev.isAuthError ? YES : NO;
             s->_sessionIsTokenExpired = ev.isTokenExpired ? YES : NO;
             s->_sessionIsRetryable = ev.isRetryable ? YES : NO;
+
+            // Strictly gate MetalView input dispatch on SessionState::Connected
+            if (s->_metalView) {
+                s->_metalView.session = (ev.state == omg::SessionState::Connected && s->_session)
+                    ? s->_session.get()
+                    : nullptr;
+            }
 
             if (ev.state == omg::SessionState::Error && ev.isAuthError) {
                 [s clearStagedRememberParams];
@@ -2141,12 +3445,12 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
             if (paramNames.empty()) return;
 
             s->_sessionState = omg::SessionState::Prompting;
+            if (s->_metalView) s->_metalView.session = nullptr;
             s->_sessionHeading = "Waiting for credentials...";
             s->_sessionDetail = "The remote host requested authentication parameters.";
             [s updateSessionStatsText];
             [s updateStatusOverlay];
 
-            // Check remembered params + RequiredAnswerGuard first
             if (!s->_selectedProfileId.empty() && !s->_lastGuacConn.id.empty()) {
                 auto remembered = s->_config.getRememberedParams(s->_selectedProfileId, s->_lastGuacConn.id);
                 bool allFound = !remembered.empty();
@@ -2276,7 +3580,8 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
         _lastGuacConn.targetType);
     _sessionUnencrypted = (isHttpUrl(_activeAuth.baseUrl) || guac->isUnencrypted()) ? YES : NO;
     _session = std::move(guac);
-    _metalView.session = _session.get();
+    // Keep _metalView.session = nullptr until SessionState::Connected!
+    _metalView.session = nullptr;
     [self updateSessionToolbar];
     [self updateSessionStatsText];
     [self updateStatusOverlay];
@@ -2307,7 +3612,8 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     vnc->connect(profile.address, profile.password, _config.prefs().speedMode);
     _sessionUnencrypted = vnc->isUnencrypted() ? YES : NO;
     _session = std::move(vnc);
-    _metalView.session = _session.get();
+    // Keep _metalView.session = nullptr until SessionState::Connected!
+    _metalView.session = nullptr;
     [self updateSessionToolbar];
     [self updateSessionStatsText];
     [self updateStatusOverlay];
@@ -2333,9 +3639,13 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     _sessionState = omg::SessionState::Disconnected;
     _sessionHasFirstFrame = NO;
     [_overlaySpinner stopAnimation:nil];
-    _launcherView.frame = _window.contentView.bounds;
-    _window.contentView = _launcherView;
+    NSView* target = _config.profiles().empty() ? _onboardingView : _launcherView;
+    target.frame = _window.contentView.bounds;
+    _window.contentView = target;
     _window.title = @"OpenMobileGuac Desktop";
+    if (!_config.profiles().empty()) {
+        [self updateRightPane];
+    }
 }
 
 - (void)onReconnect:(id)sender
@@ -2354,8 +3664,13 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
     (void)sender;
     if (_sessionIsTokenExpired) {
         [self onBackToServers:nil];
-        [self setStatus:"Your Guacamole session token expired — please sign in again." isError:YES];
-        [_window makeFirstResponder:_editPass];
+        omg::secureWipeString(_activeAuth.authToken);
+        _activeAuth = {};
+        _activeAuthProfileId.clear();
+        [self setStatus:"Your Guacamole session token expired — signing in again..." isError:YES];
+        if (!_selectedProfileId.empty()) {
+            [self startSignInForProfile:_selectedProfileId extraFields:{} allowHttpFallback:NO promptIfMissing:YES];
+        }
     } else {
         [self onReconnect:nil];
     }
@@ -2416,7 +3731,7 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
 - (void)onSendCad:(id)sender
 {
     (void)sender;
-    if (!_session) return;
+    if (!_session || _sessionState != omg::SessionState::Connected) return;
     _session->sendKey(omg::keysym::ControlL, true);
     _session->sendKey(omg::keysym::AltL, true);
     _session->sendKey(omg::keysym::Delete, true);
@@ -2442,7 +3757,6 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
         if (pb.changeCount != _lastPasteboardCount) {
             _lastPasteboardCount = pb.changeCount;
 
-            // Never leak concealed/transient/auto-generated password-manager pasteboard items!
             NSArray<NSPasteboardType>* types = pb.types;
             const BOOL sensitive =
                 [types containsObject:@"org.nspasteboard.ConcealedType"]
@@ -2566,12 +3880,11 @@ NSTextField* makePillBadge(NSString* title, NSColor* bg, NSColor* fg)
 
 - (void)tableViewSelectionDidChange:(NSNotification*)notification
 {
-    if (notification.object == _profileTable) {
+    if (notification.object == _profileTable && !_suppressProfileSel) {
         const NSInteger row = _profileTable.selectedRow;
         if (row >= 0 && static_cast<size_t>(row) < _config.profiles().size()) {
             const auto& p = _config.profiles()[static_cast<size_t>(row)];
-            _selectedProfileId = p.id;
-            [self loadProfileIntoEditor:&p];
+            [self selectProfileById:p.id autoLoad:YES];
         }
     }
 }
@@ -2582,7 +3895,6 @@ int main(int argc, const char* argv[])
 {
     (void)argc;
     (void)argv;
-    // Block core dumps so decrypted credentials/tokens are never written to crash dumps
     struct rlimit rl{0, 0};
     setrlimit(RLIMIT_CORE, &rl);
 

@@ -33,7 +33,7 @@ public:
     int runMessageLoop();
 
 private:
-    enum class ViewMode { Launcher, Session };
+    enum class ViewMode { Onboarding, Launcher, Session };
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK canvasWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -47,10 +47,12 @@ private:
     void applyFonts();
     void layoutControls();
     void switchMode(ViewMode mode);
+    void syncLauncherViewMode();
     void syncKeyboardHookState();
     void releaseRemoteModifiersAndButtons();
 
     // Custom GDI+ anti-aliased dark painting
+    void paintOnboardingBackdrop(HDC hdc);
     void paintLauncherBackdrop(HDC hdc);
     void paintSessionBackdrop(HDC hdc);
     void paintOverlay(HDC hdc);
@@ -65,15 +67,21 @@ private:
     void drawOwnerProfileItem(const DRAWITEMSTRUCT& dis);
     void drawOwnerConnectionItem(const DRAWITEMSTRUCT& dis);
 
-    // Launcher actions
-    void setEditingKind(ProfileKind kind);
+    // Onboarding & Launcher actions
+    void setOnboardingKind(ProfileKind kind);
+    void submitOnboarding();
     void refreshProfileList();
-    void loadProfileIntoEditor(const ServerProfile* p);
-    void saveEditorToProfile(bool createNew, ProfileKind forcedKind);
-    void deleteSelectedProfile();
+    void selectProfileById(const std::string& id, bool autoLoad);
+    void updateRightPaneForSelection();
+    void openAddServerModal(ProfileKind initialKind = ProfileKind::Guacamole);
+    void openEditServerModal(const std::string& profileId);
+    void openSettingsModal();
+    void deleteProfileById(const std::string& profileId);
+    void clearAllSavedData();
     void signInOrConnectSelected(
         const std::vector<std::pair<std::string, std::string>>& extraFields = {},
-        bool allowHttpFallback = false);
+        bool allowHttpFallback = false,
+        bool promptPasswordIfMissing = false);
     void refreshConnectionList();
     void launchSelectedGuacConnection();
     void launchDirectVnc(const ServerProfile& profile);
@@ -132,6 +140,7 @@ private:
     HFONT fontSmall_ = nullptr;
     HFONT fontBold_ = nullptr;
     HFONT fontTitle_ = nullptr;
+    HFONT fontHero_ = nullptr;
     HFONT fontMono_ = nullptr;
     HBRUSH brWindow_ = nullptr;
     HBRUSH brLog_ = nullptr;
@@ -145,53 +154,75 @@ private:
     KeyboardHook kbHook_;
     ClipboardBridge clipboard_;
 
-    ViewMode mode_ = ViewMode::Launcher;
+    ViewMode mode_ = ViewMode::Onboarding;
     bool fullscreen_ = false;
     WINDOWPLACEMENT savedPlacement_{};
     DWORD savedStyle_ = 0;
     HWND hoveredControl_ = nullptr;
     HWND focusedEdit_ = nullptr;
-    bool rememberChecked_ = true;
     bool statusIsError_ = false;
 
-    // Painted card layout rects
+    // State A — First-Run Onboarding controls & geometry
+    ProfileKind obKind_ = ProfileKind::Guacamole;
+    bool obRememberChecked_ = true;
+    bool obPassRevealed_ = false;
+    RECT rcObCard_{};
+    RECT rcObInputBoxes_[4]{}; // Name, Addr, User, Pass
+    HWND obLblTitle_ = nullptr;
+    HWND obLblSub_ = nullptr;
+    HWND obBtnKindGuac_ = nullptr;
+    HWND obBtnKindVnc_ = nullptr;
+    HWND obLblName_ = nullptr;
+    HWND obEditName_ = nullptr;
+    HWND obLblAddr_ = nullptr;
+    HWND obEditAddr_ = nullptr;
+    HWND obLblUser_ = nullptr;
+    HWND obEditUser_ = nullptr;
+    HWND obLblPass_ = nullptr;
+    HWND obEditPass_ = nullptr;
+    HWND obBtnPassToggle_ = nullptr;
+    HWND obChkRemember_ = nullptr;
+    HWND obBtnPrimary_ = nullptr;
+
+    // State B — Everyday Launcher layout rects & controls
     RECT rcSidebarCard_{};
-    RECT rcEditorCard_{};
-    RECT rcConnsCard_{};
-    RECT rcInputBoxes_[5]{}; // Name, Addr, User, Pass, Filter
+    RECT rcVersionBadge_{};
+    RECT rcRightCard_{};
+    RECT rcRightProtoPill_{};
+    RECT rcRightDivider_{};
+    RECT rcFilterBox_{};
+    RECT rcVncHeroCard_{};
+    RECT rcVncHeroPill_{};
     RECT rcUnencryptedPill_{};
 
-    // Launcher child controls
+    // Left sidebar controls
     HWND lblBrand_ = nullptr;
-    HWND lblBrandSub_ = nullptr;
-    HWND lblSidebarEmpty_ = nullptr;
+    HWND lblServersHeader_ = nullptr;
+    HWND listProfiles_ = nullptr;
+    HWND btnAddServer_ = nullptr;
+    HWND btnSettings_ = nullptr;
+
+    // Right pane header & Guac body controls
+    HWND lblRightTitle_ = nullptr;
+    HWND lblRightAddr_ = nullptr;
+    HWND editFilter_ = nullptr;
+    HWND btnRightRefresh_ = nullptr;
+    HWND btnRightEdit_ = nullptr;
+    HWND listConns_ = nullptr;
+    HWND lblConnsEmpty_ = nullptr;
+    HWND btnLaunchConn_ = nullptr;
+
+    // Right pane Direct VNC body controls
+    HWND lblVncTitle_ = nullptr;
+    HWND lblVncAddr_ = nullptr;
+    HWND lblVncInfo_ = nullptr;
+    HWND lblVncNote_ = nullptr;
+    HWND btnVncConnect_ = nullptr;
+    HWND btnVncEdit_ = nullptr;
+
+    // Shared Onboarding / Launcher footer & status
     HWND lblPortable_ = nullptr;
     HWND btnLauncherLog_ = nullptr;
-    HWND listProfiles_ = nullptr;
-    HWND btnAddGuac_ = nullptr;
-    HWND btnAddVnc_ = nullptr;
-    HWND btnDeleteProfile_ = nullptr;
-
-    HWND lblEditHeader_ = nullptr;
-    HWND btnKindGuac_ = nullptr;
-    HWND btnKindVnc_ = nullptr;
-    HWND lblName_ = nullptr;
-    HWND editName_ = nullptr;
-    HWND lblAddr_ = nullptr;
-    HWND editAddr_ = nullptr;
-    HWND lblUser_ = nullptr;
-    HWND editUser_ = nullptr;
-    HWND lblPass_ = nullptr;
-    HWND editPass_ = nullptr;
-    HWND chkRemember_ = nullptr;
-    HWND btnSaveProfile_ = nullptr;
-    HWND btnConnectProfile_ = nullptr;
-
-    HWND lblConnsHeader_ = nullptr;
-    HWND lblConnsEmpty_ = nullptr;
-    HWND editFilter_ = nullptr;
-    HWND listConns_ = nullptr;
-    HWND btnLaunchConn_ = nullptr;
     HWND lblStatus_ = nullptr;
 
     // Session toolbar controls
@@ -228,9 +259,13 @@ private:
     int64_t diagLastEntryTs_ = 0;
     int64_t diagCopiedUntilMs_ = 0;
 
-    // Launcher state
+    // Launcher selection & auth tracking
     std::string selectedProfileId_;
-    ProfileKind editingKind_ = ProfileKind::Guacamole;
+    std::string activeAuthProfileId_;
+    std::string authInProgressProfileId_;
+    std::string queuedSignInProfileId_;
+    std::string lastSignInErrorProfileId_;
+    std::string lastSignInError_;
     GuacAuthSession activeAuth_;
     std::vector<GuacConnectionItem> allConnections_;
     std::vector<GuacConnectionItem> filteredConnections_;
