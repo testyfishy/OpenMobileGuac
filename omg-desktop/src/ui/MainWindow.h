@@ -112,6 +112,7 @@ private:
     void updateSessionStatsText();
     void toggleFullscreen();
     void sendCtrlAltDel();
+    bool shouldHideLocalCursorAt(int clientX, int clientY) const noexcept;
     void handleMouseEvent(UINT msg, WPARAM wParam, LPARAM lParam);
     void handleWheelEvent(UINT msg, WPARAM wParam, LPARAM lParam);
     void handleKeyEvent(UINT msg, WPARAM wParam, LPARAM lParam);

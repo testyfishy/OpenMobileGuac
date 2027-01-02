@@ -1,5 +1,8 @@
 #include "render/D3D11Renderer.h"
 
+#include "core/DiagnosticLog.h"
+#include "core/Utf8.h"
+
 #include <d3dcompiler.h>
 
 #include <algorithm>
@@ -125,6 +128,7 @@ void D3D11Renderer::shutdown()
 {
     resetSessionState();
     constantBuf_.Reset();
+    rasterScissor_.Reset();
     blendAlpha_.Reset();
     samplerLinear_.Reset();
     psCursor_.Reset();
@@ -146,6 +150,8 @@ bool D3D11Renderer::initialize(HWND hwnd, int width, int height)
 
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    D3D_FEATURE_LEVEL achievedLevel = D3D_FEATURE_LEVEL_11_0;
+    const char* driverLabel = "Hardware";
 
     DXGI_SWAP_CHAIN_DESC scd{};
     scd.BufferCount = 2;
@@ -161,7 +167,7 @@ bool D3D11Renderer::initialize(HWND hwnd, int width, int height)
     HRESULT hr = D3D11CreateDeviceAndSwapChain(
         nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
         levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
-        &scd, &swapChain_, &device_, nullptr, &ctx_);
+        &scd, &swapChain_, &device_, &achievedLevel, &ctx_);
 
     if (FAILED(hr)) {
         scd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
@@ -169,12 +175,44 @@ bool D3D11Renderer::initialize(HWND hwnd, int width, int height)
         hr = D3D11CreateDeviceAndSwapChain(
             nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
             levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
-            &scd, &swapChain_, &device_, nullptr, &ctx_);
+            &scd, &swapChain_, &device_, &achievedLevel, &ctx_);
     }
 
     if (FAILED(hr)) {
+        driverLabel = "WARP";
+        scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        scd.BufferCount = 2;
+        hr = D3D11CreateDeviceAndSwapChain(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags,
+            levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+            &scd, &swapChain_, &device_, &achievedLevel, &ctx_);
+    }
+
+    if (FAILED(hr)) {
+        diagLog().warn("gpu", "D3D11 initialization failed; falling back to GDI StretchDIBits");
         shutdown();
         return false;
+    }
+
+    // Prevent DXGI from hijacking Alt+Enter inside remote desktop sessions.
+    ComPtr<IDXGIDevice> dxgiDevice;
+    if (SUCCEEDED(device_.As(&dxgiDevice))) {
+        ComPtr<IDXGIAdapter> adapter;
+        if (SUCCEEDED(dxgiDevice->GetAdapter(&adapter))) {
+            DXGI_ADAPTER_DESC ad{};
+            if (SUCCEEDED(adapter->GetDesc(&ad))) {
+                const char* fl = (achievedLevel >= D3D_FEATURE_LEVEL_11_1) ? "11.1"
+                    : (achievedLevel >= D3D_FEATURE_LEVEL_11_0 ? "11.0" : "10.1");
+                diagLog().info(
+                    "gpu",
+                    std::string("D3D11 ") + driverLabel + " ready (" + toUtf8(ad.Description)
+                        + ", FL " + fl + ")");
+            }
+            ComPtr<IDXGIFactory> factory;
+            if (SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory)))) {
+                factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            }
+        }
     }
 
     ComPtr<ID3D11Texture2D> backBuf;
@@ -207,13 +245,20 @@ bool D3D11Renderer::initialize(HWND hwnd, int width, int height)
     bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     device_->CreateBlendState(&bd, &blendAlpha_);
 
+    D3D11_RASTERIZER_DESC rd{};
+    rd.FillMode = D3D11_FILL_SOLID;
+    rd.CullMode = D3D11_CULL_NONE;
+    rd.DepthClipEnable = TRUE;
+    rd.ScissorEnable = TRUE;
+    device_->CreateRasterizerState(&rd, &rasterScissor_);
+
     D3D11_BUFFER_DESC cbd{};
     cbd.ByteWidth = sizeof(DrawConstants);
     cbd.Usage = D3D11_USAGE_DEFAULT;
     cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     device_->CreateBuffer(&cbd, nullptr, &constantBuf_);
 
-    d3dReady_ = (vs_ && psCas_ && psCursor_ && samplerLinear_ && blendAlpha_ && constantBuf_);
+    d3dReady_ = (vs_ && psCas_ && psCursor_ && samplerLinear_ && blendAlpha_ && rasterScissor_ && constantBuf_);
     return d3dReady_;
 }
 
@@ -409,20 +454,32 @@ void D3D11Renderer::render(Framebuffer& fb, HWND hwnd, int topInsetPx)
                 }
             }
             if (cursorSrv_) {
-                const float scaleX = viewport_.w / static_cast<float>(remoteW_);
-                const float scaleY = viewport_.h / static_cast<float>(remoteH_);
-                const DrawConstants ccb = makeQuadConstants(
-                    viewport_.x + static_cast<float>(cur.x - cur.hotspotX) * scaleX,
-                    viewport_.y + static_cast<float>(cur.y - cur.hotspotY) * scaleY,
-                    std::max(1.0f, static_cast<float>(cur.width) * scaleX),
-                    std::max(1.0f, static_cast<float>(cur.height) * scaleY),
-                    swapW_, swapH_, cur.width, cur.height, 0.0f);
-                ctx_->UpdateSubresource(constantBuf_.Get(), 0, nullptr, &ccb, 0, 0);
-                ctx_->PSSetShader(psCursor_.Get(), nullptr, 0);
-                ctx_->PSSetShaderResources(0, 1, cursorSrv_.GetAddressOf());
-                ctx_->OMSetBlendState(blendAlpha_.Get(), nullptr, 0xFFFFFFFFu);
-                ctx_->Draw(4, 0);
-                ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+                const LONG scLeft = std::clamp(static_cast<LONG>(std::floor(viewport_.x)), 0L, static_cast<LONG>(swapW_));
+                const LONG scTop = std::clamp(static_cast<LONG>(std::floor(viewport_.y)), 0L, static_cast<LONG>(swapH_));
+                const LONG scRight = std::clamp(
+                    static_cast<LONG>(std::ceil(viewport_.x + viewport_.w)), scLeft, static_cast<LONG>(swapW_));
+                const LONG scBottom = std::clamp(
+                    static_cast<LONG>(std::ceil(viewport_.y + viewport_.h)), scTop, static_cast<LONG>(swapH_));
+                if (scRight > scLeft && scBottom > scTop) {
+                    const D3D11_RECT scissor{scLeft, scTop, scRight, scBottom};
+                    const float scaleX = viewport_.w / static_cast<float>(remoteW_);
+                    const float scaleY = viewport_.h / static_cast<float>(remoteH_);
+                    const DrawConstants ccb = makeQuadConstants(
+                        viewport_.x + static_cast<float>(cur.x - cur.hotspotX) * scaleX,
+                        viewport_.y + static_cast<float>(cur.y - cur.hotspotY) * scaleY,
+                        std::max(1.0f, static_cast<float>(cur.width) * scaleX),
+                        std::max(1.0f, static_cast<float>(cur.height) * scaleY),
+                        swapW_, swapH_, cur.width, cur.height, 0.0f);
+                    ctx_->UpdateSubresource(constantBuf_.Get(), 0, nullptr, &ccb, 0, 0);
+                    ctx_->RSSetState(rasterScissor_.Get());
+                    ctx_->RSSetScissorRects(1, &scissor);
+                    ctx_->PSSetShader(psCursor_.Get(), nullptr, 0);
+                    ctx_->PSSetShaderResources(0, 1, cursorSrv_.GetAddressOf());
+                    ctx_->OMSetBlendState(blendAlpha_.Get(), nullptr, 0xFFFFFFFFu);
+                    ctx_->Draw(4, 0);
+                    ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+                    ctx_->RSSetState(nullptr);
+                }
             }
         }
     }

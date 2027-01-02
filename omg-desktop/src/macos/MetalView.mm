@@ -116,6 +116,9 @@ DrawUniforms makeQuad(
     double _drawX, _drawY, _drawW, _drawH;
     uint32_t _buttonMask;
     NSEventModifierFlags _prevModifiers;
+    NSCursor* _blankCursor;
+    BOOL _lastHideLocalCursor;
+    NSRect _lastHiddenCursorRect;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect device:(id<MTLDevice>)device
@@ -131,6 +134,10 @@ DrawUniforms makeQuad(
         self.scaleFit = YES;
         self.casLevel = 1;
         self.swapCmdCtrl = YES;
+        NSImage* blankImg = [[NSImage alloc] initWithSize:NSMakeSize(1.0, 1.0)];
+        _blankCursor = [[NSCursor alloc] initWithImage:blankImg hotSpot:NSZeroPoint];
+        _lastHideLocalCursor = NO;
+        _lastHiddenCursorRect = NSZeroRect;
         [self setupMetal];
 
         NSTrackingArea* area = [[NSTrackingArea alloc]
@@ -198,7 +205,53 @@ DrawUniforms makeQuad(
     _drawH = 0;
     _buttonMask = 0;
     _prevModifiers = 0;
+    _lastHideLocalCursor = NO;
+    _lastHiddenCursorRect = NSZeroRect;
+    if (self.window) {
+        [self.window invalidateCursorRectsForView:self];
+    }
     self.needsDisplay = YES;
+}
+
+- (NSRect)remoteDesktopViewRect
+{
+    if (_drawW <= 0.0 || _drawH <= 0.0) return NSZeroRect;
+    const double dw = std::max(1.0, static_cast<double>(self.drawableSize.width));
+    const double dh = std::max(1.0, static_cast<double>(self.drawableSize.height));
+    const double bw = static_cast<double>(self.bounds.size.width);
+    const double bh = static_cast<double>(self.bounds.size.height);
+    if (bw <= 0.0 || bh <= 0.0) return NSZeroRect;
+    const double sx = bw / dw;
+    const double sy = bh / dh;
+    const double vx = _drawX * sx;
+    const double vw = _drawW * sx;
+    const double vh = _drawH * sy;
+    const double vy = bh - (_drawY + _drawH) * sy;
+    return NSIntersectionRect(self.bounds, NSMakeRect(vx, vy, vw, vh));
+}
+
+- (void)resetCursorRects
+{
+    [super resetCursorRects];
+    if (_blankCursor && self.session && self.session->framebuffer().hasVisibleCursor()) {
+        const NSRect deskRect = [self remoteDesktopViewRect];
+        if (!NSIsEmptyRect(deskRect)) {
+            [self addCursorRect:deskRect cursor:_blankCursor];
+        }
+    }
+}
+
+- (void)syncLocalCursorVisibility:(BOOL)hasRemoteCursor
+{
+    const NSRect deskRect = hasRemoteCursor ? [self remoteDesktopViewRect] : NSZeroRect;
+    const BOOL shouldHide = hasRemoteCursor && !NSIsEmptyRect(deskRect);
+    if (shouldHide != _lastHideLocalCursor || !NSEqualRects(deskRect, _lastHiddenCursorRect)) {
+        _lastHideLocalCursor = shouldHide;
+        _lastHiddenCursorRect = deskRect;
+        if (self.window) {
+            [self.window invalidateCursorRectsForView:self];
+        }
+    }
 }
 
 - (void)releaseAllInputs
@@ -338,9 +391,11 @@ DrawUniforms makeQuad(
         [enc setFragmentSamplerState:_sampler atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 
+        BOOL renderedRemoteCursor = NO;
         if (self.session && _cursorPipeline) {
             const auto cur = self.session->framebuffer().cursorSnapshot();
             if (cur.visible && cur.width > 0 && cur.height > 0 && !cur.bgra.empty()) {
+                renderedRemoteCursor = YES;
                 if (cur.revision != _cursorRevision) {
                     [self ensureCursorTextureW:cur.width H:cur.height];
                     if (_cursorTex) {
@@ -352,21 +407,34 @@ DrawUniforms makeQuad(
                     }
                 }
                 if (_cursorTex) {
-                    const double sx = _drawW / _remoteW;
-                    const double sy = _drawH / _remoteH;
-                    DrawUniforms cu = makeQuad(
-                        _drawX + (cur.x - cur.hotspotX) * sx,
-                        _drawY + (cur.y - cur.hotspotY) * sy,
-                        std::max(1.0, cur.width * sx),
-                        std::max(1.0, cur.height * sy),
-                        dw, dh, cur.width, cur.height, 0.0f);
-                    [enc setRenderPipelineState:_cursorPipeline];
-                    [enc setVertexBytes:&cu length:sizeof(cu) atIndex:0];
-                    [enc setFragmentTexture:_cursorTex atIndex:0];
-                    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                    const NSUInteger maxW = static_cast<NSUInteger>(std::max(1.0, dw));
+                    const NSUInteger maxH = static_cast<NSUInteger>(std::max(1.0, dh));
+                    const NSUInteger scX = static_cast<NSUInteger>(std::clamp(std::floor(_drawX), 0.0, static_cast<double>(maxW)));
+                    const NSUInteger scY = static_cast<NSUInteger>(std::clamp(std::floor(_drawY), 0.0, static_cast<double>(maxH)));
+                    const NSUInteger scR = static_cast<NSUInteger>(
+                        std::clamp(std::ceil(_drawX + _drawW), static_cast<double>(scX), static_cast<double>(maxW)));
+                    const NSUInteger scB = static_cast<NSUInteger>(
+                        std::clamp(std::ceil(_drawY + _drawH), static_cast<double>(scY), static_cast<double>(maxH)));
+                    if (scR > scX && scB > scY) {
+                        MTLScissorRect sc{scX, scY, scR - scX, scB - scY};
+                        const double sx = _drawW / _remoteW;
+                        const double sy = _drawH / _remoteH;
+                        DrawUniforms cu = makeQuad(
+                            _drawX + (cur.x - cur.hotspotX) * sx,
+                            _drawY + (cur.y - cur.hotspotY) * sy,
+                            std::max(1.0, cur.width * sx),
+                            std::max(1.0, cur.height * sy),
+                            dw, dh, cur.width, cur.height, 0.0f);
+                        [enc setScissorRect:sc];
+                        [enc setRenderPipelineState:_cursorPipeline];
+                        [enc setVertexBytes:&cu length:sizeof(cu) atIndex:0];
+                        [enc setFragmentTexture:_cursorTex atIndex:0];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                    }
                 }
             }
         }
+        [self syncLocalCursorVisibility:renderedRemoteCursor];
     }
 
     [enc endEncoding];

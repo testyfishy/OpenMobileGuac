@@ -71,6 +71,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader> psCursor_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> samplerLinear_;
     Microsoft::WRL::ComPtr<ID3D11BlendState> blendAlpha_;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterScissor_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constantBuf_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> remoteTex_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> remoteSrv_;

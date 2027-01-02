@@ -65,6 +65,7 @@ public:
     void setCursorFromLayer(int hotspotX, int hotspotY, int srcLayer, int sx, int sy, int w, int h);
     void setCursorRgba(int hotspotX, int hotspotY, int w, int h, const uint8_t* rgba);
     void setCursorPosition(int x, int y);
+    bool hasVisibleCursor() const noexcept;
 
     int width() const noexcept;
     int height() const noexcept;

@@ -95,6 +95,150 @@ inline void applyRopPixel(int rop, const uint8_t* s, uint8_t* d) noexcept
     }
 }
 
+// Strips an opaque #000000 rectangular background matte from a premultiplied BGRA cursor bitmap
+// when TightVNC / guacd drops cursor alpha transparency (all pixels alpha >= 250 with a
+// near-black perimeter). Flood-fills connected exterior dark pixels to transparent (0,0,0,0)
+// and restores a crisp 1 px premultiplied dark outline (0,0,0,230) around bright foreground
+// pixels so white arrows remain sharp on light backgrounds. Leaves cursors with existing
+// transparency completely untouched.
+bool sanitizeOpaqueCursorBgra(std::vector<uint8_t>& bgra, int width, int height)
+{
+    if (width < 4 || height < 4 || width > 256 || height > 256) return false;
+    const size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (bgra.size() < total * 4u) return false;
+
+    // Any existing transparent/translucent pixel means alpha is already intact: do not touch.
+    for (size_t i = 3; i < total * 4u; i += 4u) {
+        if (bgra[i] < 250u) return false;
+    }
+
+    auto isDark = [&](size_t idx) noexcept -> bool {
+        const size_t o = idx * 4u;
+        return bgra[o + 0] <= 16u && bgra[o + 1] <= 16u && bgra[o + 2] <= 16u;
+    };
+
+    size_t borderTotal = 0;
+    size_t borderDark = 0;
+    std::vector<size_t> seeds;
+    seeds.reserve(static_cast<size_t>(width + height) * 2u);
+    auto checkBorder = [&](int x, int y) {
+        const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
+        ++borderTotal;
+        if (isDark(idx)) {
+            ++borderDark;
+            seeds.push_back(idx);
+        }
+    };
+    for (int x = 0; x < width; ++x) {
+        checkBorder(x, 0);
+        checkBorder(x, height - 1);
+    }
+    for (int y = 1; y < height - 1; ++y) {
+        checkBorder(0, y);
+        checkBorder(width - 1, y);
+    }
+    if (borderTotal == 0 || (borderDark * 2u) < borderTotal || seeds.empty()) {
+        return false;
+    }
+
+    // 4-connected BFS flood fill from dark border pixels to identify exterior matte.
+    std::vector<uint8_t> exterior(total, 0u);
+    std::vector<size_t> queue(total, 0u);
+    size_t head = 0;
+    size_t tail = 0;
+    for (size_t idx : seeds) {
+        if (exterior[idx] == 0u) {
+            exterior[idx] = 1u;
+            queue[tail++] = idx;
+        }
+    }
+    const size_t uw = static_cast<size_t>(width);
+    const size_t uh = static_cast<size_t>(height);
+    while (head < tail) {
+        const size_t cur = queue[head++];
+        const size_t x = cur % uw;
+        const size_t y = cur / uw;
+        if (x > 0) {
+            const size_t n = cur - 1u;
+            if (exterior[n] == 0u && isDark(n)) {
+                exterior[n] = 1u;
+                queue[tail++] = n;
+            }
+        }
+        if (x + 1u < uw) {
+            const size_t n = cur + 1u;
+            if (exterior[n] == 0u && isDark(n)) {
+                exterior[n] = 1u;
+                queue[tail++] = n;
+            }
+        }
+        if (y > 0) {
+            const size_t n = cur - uw;
+            if (exterior[n] == 0u && isDark(n)) {
+                exterior[n] = 1u;
+                queue[tail++] = n;
+            }
+        }
+        if (y + 1u < uh) {
+            const size_t n = cur + uw;
+            if (exterior[n] == 0u && isDark(n)) {
+                exterior[n] = 1u;
+                queue[tail++] = n;
+            }
+        }
+    }
+
+    bool hasForeground = false;
+    for (size_t idx = 0; idx < total; ++idx) {
+        if (exterior[idx] == 1u) {
+            const size_t o = idx * 4u;
+            bgra[o + 0] = 0;
+            bgra[o + 1] = 0;
+            bgra[o + 2] = 0;
+            bgra[o + 3] = 0;
+        } else {
+            hasForeground = true;
+        }
+    }
+
+    // Restore a crisp 1 px premultiplied dark outline on exterior pixels 8-adjacent to
+    // bright foreground pixels so white arrows stay legible over light desktop windows.
+    if (hasForeground) {
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const size_t idx = static_cast<size_t>(y) * uw + static_cast<size_t>(x);
+                if (exterior[idx] != 1u) continue;
+                bool touchesBright = false;
+                for (int dy = -1; dy <= 1 && !touchesBright; ++dy) {
+                    const int ny = y + dy;
+                    if (ny < 0 || ny >= height) continue;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int nx = x + dx;
+                        if (nx < 0 || nx >= width) continue;
+                        const size_t nIdx = static_cast<size_t>(ny) * uw + static_cast<size_t>(nx);
+                        if (exterior[nIdx] == 0u) {
+                            const size_t no = nIdx * 4u;
+                            if (bgra[no + 0] > 40u || bgra[no + 1] > 40u || bgra[no + 2] > 40u) {
+                                touchesBright = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (touchesBright) {
+                    const size_t o = idx * 4u;
+                    bgra[o + 0] = 0;
+                    bgra[o + 1] = 0;
+                    bgra[o + 2] = 0;
+                    bgra[o + 3] = 230;
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 void DirtyRect::unite(int rx, int ry, int rw, int rh) noexcept
@@ -644,6 +788,7 @@ void Framebuffer::setCursorFromLayer(int hotspotX, int hotspotY, int srcLayer, i
             std::memcpy(d, s, 4);
         }
     }
+    sanitizeOpaqueCursorBgra(cursor_.bgra, w, h);
     cursor_.visible = true;
     ++cursor_.revision;
 }
@@ -672,6 +817,7 @@ void Framebuffer::setCursorRgba(int hotspotX, int hotspotY, int w, int h, const 
         cursor_.bgra[i * 4 + 2] = static_cast<uint8_t>((static_cast<uint32_t>(r) * a + 127u) / 255u);
         cursor_.bgra[i * 4 + 3] = a;
     }
+    sanitizeOpaqueCursorBgra(cursor_.bgra, w, h);
     cursor_.visible = true;
     ++cursor_.revision;
 }
@@ -681,6 +827,12 @@ void Framebuffer::setCursorPosition(int x, int y)
     std::lock_guard<std::mutex> lock(mu_);
     cursor_.x = x;
     cursor_.y = y;
+}
+
+bool Framebuffer::hasVisibleCursor() const noexcept
+{
+    std::lock_guard<std::mutex> lock(mu_);
+    return cursor_.visible && cursor_.width > 0 && cursor_.height > 0 && !cursor_.bgra.empty();
 }
 
 int Framebuffer::width() const noexcept

@@ -2575,6 +2575,18 @@ LRESULT CALLBACK MainWindow::canvasWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         case WM_ERASEBKGND:
             if (self->renderer_.isHardwareAccelerated()) return 1;
             break;
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                POINT pt{};
+                if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt)
+                    && self->shouldHideLocalCursorAt(pt.x, pt.y)) {
+                    SetCursor(nullptr);
+                    return TRUE;
+                }
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                return TRUE;
+            }
+            break;
         case WM_MOUSEMOVE:
         case WM_LBUTTONDOWN:
         case WM_LBUTTONUP:
@@ -5355,6 +5367,23 @@ void MainWindow::sendCtrlAltDel()
     session_->sendKey(keysym::Delete, false);
     session_->sendKey(keysym::AltL, false);
     session_->sendKey(keysym::ControlL, false);
+}
+
+bool MainWindow::shouldHideLocalCursorAt(int clientX, int clientY) const noexcept
+{
+    if (mode_ != ViewMode::Session || !session_
+        || sessionState_ != SessionState::Connected || !sessionHasFirstFrame_) {
+        return false;
+    }
+    if (!session_->framebuffer().hasVisibleCursor()) {
+        return false;
+    }
+    const ViewportRect vp = renderer_.currentViewport();
+    return vp.w > 0.0f && vp.h > 0.0f
+        && static_cast<float>(clientX) >= vp.x
+        && static_cast<float>(clientX) < (vp.x + vp.w)
+        && static_cast<float>(clientY) >= vp.y
+        && static_cast<float>(clientY) < (vp.y + vp.h);
 }
 
 void MainWindow::handleMouseEvent(UINT msg, WPARAM, LPARAM lParam)

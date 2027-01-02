@@ -1109,6 +1109,71 @@ void testGuacSessionStreamIdsAndPreConnectSafety()
     EXPECT_EQ(*zeroCode, omg::guac_status::kSuccess);
 }
 
+void testOpaqueCursorMatteSanitization()
+{
+    omg::Framebuffer fb;
+    EXPECT_TRUE(!fb.hasVisibleCursor());
+
+    // 1. Opaque #000000 matte (TightVNC/guacd style) around a 4x4 white block in a 12x12 cursor
+    constexpr int W = 12;
+    constexpr int H = 12;
+    fb.resizeLayer(-1, W, H);
+    fb.fillRectOnLayer(-1, 0, 0, W, H, 0, 0, 0, 255, false);
+    fb.fillRectOnLayer(-1, 4, 4, 4, 4, 255, 255, 255, 255, false);
+    fb.setCursorFromLayer(4, 4, -1, 0, 0, W, H);
+
+    EXPECT_TRUE(fb.hasVisibleCursor());
+    auto cur = fb.cursorSnapshot();
+    EXPECT_EQ(cur.width, W);
+    EXPECT_EQ(cur.height, H);
+    auto pxAlpha = [&](int x, int y) -> uint8_t {
+        return cur.bgra[(static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 4u + 3u];
+    };
+    auto pxBlue = [&](int x, int y) -> uint8_t {
+        return cur.bgra[(static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 4u + 0u];
+    };
+    // Far exterior matte must be stripped to fully transparent (0,0,0,0)
+    EXPECT_EQ(pxAlpha(0, 0), static_cast<uint8_t>(0));
+    EXPECT_EQ(pxAlpha(11, 11), static_cast<uint8_t>(0));
+    // 1 px outline around bright white block must be crisp dark (0,0,0,230)
+    EXPECT_EQ(pxAlpha(3, 3), static_cast<uint8_t>(230));
+    EXPECT_EQ(pxBlue(3, 3), static_cast<uint8_t>(0));
+    EXPECT_EQ(pxAlpha(8, 5), static_cast<uint8_t>(230));
+    // White foreground interior must remain untouched opaque white
+    EXPECT_EQ(pxAlpha(5, 5), static_cast<uint8_t>(255));
+    EXPECT_EQ(pxBlue(5, 5), static_cast<uint8_t>(255));
+
+    // 2. Direct VNC setCursorRgba path must also strip opaque black matte
+    std::vector<uint8_t> rgba(static_cast<size_t>(W) * static_cast<size_t>(H) * 4u, 0u);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t o = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 4u;
+            const bool inside = (x >= 4 && x < 8 && y >= 4 && y < 8);
+            rgba[o + 0] = inside ? 255 : 0;
+            rgba[o + 1] = inside ? 255 : 0;
+            rgba[o + 2] = inside ? 255 : 0;
+            rgba[o + 3] = 255;
+        }
+    }
+    fb.setCursorRgba(4, 4, W, H, rgba.data());
+    cur = fb.cursorSnapshot();
+    EXPECT_EQ(cur.bgra[3], static_cast<uint8_t>(0));
+    EXPECT_EQ(cur.bgra[(3u * W + 3u) * 4u + 3u], static_cast<uint8_t>(230));
+    EXPECT_EQ(cur.bgra[(5u * W + 5u) * 4u + 3u], static_cast<uint8_t>(255));
+
+    // 3. Cursor with existing alpha transparency must be left 100% untouched
+    rgba[3] = 0; // Corner already transparent
+    rgba[(0u * W + 1u) * 4u + 3u] = 255; // Adjacent black border pixel intentionally opaque
+    fb.setCursorRgba(0, 0, W, H, rgba.data());
+    cur = fb.cursorSnapshot();
+    EXPECT_EQ(cur.bgra[3], static_cast<uint8_t>(0));
+    EXPECT_EQ(cur.bgra[(0u * W + 1u) * 4u + 3u], static_cast<uint8_t>(255));
+
+    // 4. Clearing cursor via invalid dimensions hides it cleanly
+    fb.setCursorRgba(0, 0, 0, 0, nullptr);
+    EXPECT_TRUE(!fb.hasVisibleCursor());
+}
+
 } // namespace
 
 int main()
@@ -1132,6 +1197,7 @@ int main()
     runTest("RfbRefusesSilentNoneDowngrade", testRfbRefusesSilentNoneDowngrade);
     runTest("DiagnosticLogRedaction", testDiagnosticLogRedaction);
     runTest("GuacSessionStreamIdsAndPreConnectSafety", testGuacSessionStreamIdsAndPreConnectSafety);
+    runTest("OpaqueCursorMatteSanitization", testOpaqueCursorMatteSanitization);
 
     std::printf("\nResult: %d passed, %d failed\n", gPassed, gFailed);
     return (gFailed == 0) ? 0 : 1;
